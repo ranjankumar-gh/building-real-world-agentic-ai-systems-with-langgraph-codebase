@@ -58,6 +58,8 @@ def charge_refund(key: str, ticket_id: str, amount: float) -> str:
             if _LEDGER[key] != receipt:
                 raise RefundRefused(f"{key} was used for a different refund")
             return receipt  # already paid: the first result again
+        if ticket_id not in _REFUNDS:
+            raise RefundRefused(f"no payment for {ticket_id}")
         record = _REFUNDS[ticket_id]
         refunded = record.get("refunded", 0.0)
         if refunded + amount > record["amount"]:

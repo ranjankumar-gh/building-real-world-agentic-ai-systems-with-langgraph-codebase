@@ -88,8 +88,12 @@ def retrieve(state: AtlasState) -> dict:
 
 
 def escalate(state: AtlasState) -> dict:
-    """Marks the ticket and keeps the rest of it: whoever picks it up needs its ID."""
-    return {"ticket": {**(state.get("ticket") or {}), "status": "escalated"}}
+    """Marks the ticket and keeps the rest of it: whoever picks it up needs its ID.
+    If no step has answered the customer yet, it does."""
+    update: dict = {"ticket": {**(state.get("ticket") or {}), "status": "escalated"}}
+    if not isinstance(state["messages"][-1], AIMessage):
+        update["messages"] = [AIMessage("I'm passing you to a person.")]
+    return update
 
 
 def refund(state: AtlasState) -> dict:
@@ -109,25 +113,28 @@ def hand_over(state: AtlasState, error: NodeError) -> Command[Literal["escalate"
     )
 
 
+UNSURE = "I couldn't confirm your refund. It may have been made, so a person will check."
+
+
+def receipt_for(ticket: dict) -> str | None:
+    """The receipt, if the service can show one. Looking changes nothing."""
+    try:
+        return find_refund(idempotency_key(ticket["id"]))
+    except RefundError:
+        return None  # still nobody knows
+
+
 def refund_unsure(
     state: AtlasState, error: NodeError
 ) -> Command[Literal["escalate", "__end__"]]:
     key = idempotency_key(state["ticket"]["id"])
     log.error("%s: no receipt", key, exc_info=error.error)
-    refused = isinstance(error.error, RefundRefused)
-    receipt = None
-    if not refused:
-        try:
-            receipt = find_refund(key)  # looking changes nothing
-        except RefundError:
-            pass  # still nobody knows
-    if receipt:  # it was paid, and only the replies were lost
+    note, sorry = "may or may not have been paid", UNSURE
+    if isinstance(error.error, RefundRefused):
+        note, sorry = "was refused", "I can't make that refund, so a person will help."
+    elif receipt := receipt_for(state["ticket"]):  # paid, and the replies were lost
         done = {"messages": [AIMessage(receipt)], "refund_done": True}
         return Command(update=done, goto=END)
-    note = "may or may not have been paid"
-    sorry = "I couldn't confirm your refund, so a person will check it."
-    if refused:
-        note, sorry = "was refused", "I can't make that refund, so a person will help."
     return Command(
         update={"error": f"{key} {note}", "messages": [AIMessage(sorry)]},
         goto="escalate",
@@ -162,10 +169,17 @@ def refunding_atlas(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
 
 
 def give_up(atlas: CompiledStateGraph, config: dict, step: str) -> None:
-    """End a run that keeps dying in one step, and say so. The save is written as if
-    Escalate had made it, so the run is finished and the step won't run again."""
+    """End a run that keeps dying in one step, and tell the customer what's known. The
+    save is written as if Escalate had made it (or the refund step, if the service has
+    a receipt), so the run is finished and the step won't run again."""
     ticket = atlas.get_state(config).values.get("ticket") or {}
     sorry = "Sorry, I couldn't finish this, so I'm passing you to a person."
+    if step == "refund":
+        if receipt := receipt_for(ticket):
+            done = {"messages": [AIMessage(receipt)], "refund_done": True}
+            atlas.update_state(config, done, as_node="refund")
+            return
+        sorry = UNSURE
     left = {
         "error": f"stuck in {step}, which may have acted",
         "messages": [AIMessage(sorry)],
@@ -185,7 +199,7 @@ def carry_on(
     save = stopped.config["configurable"]["checkpoint_id"]
     tries[save] = tries.get(save, 0) + 1  # written before the try, not after
     if tries[save] > limit:
-        give_up(atlas, config, stopped.next[0])
+        give_up(atlas, config, stopped.tasks[0].name)
         return "stuck"
     atlas.invoke(None, config, durability="sync")
     return standing(atlas.get_state(config))

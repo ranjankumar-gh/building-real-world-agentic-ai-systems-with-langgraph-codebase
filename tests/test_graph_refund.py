@@ -17,8 +17,11 @@ from collections.abc import Iterator
 from operator import add
 from typing import Annotated, Any, TypedDict
 
+import anthropic
 import httpx
+import openai
 import pytest
+import requests
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphDrained, GraphRecursionError, NodeTimeoutError
@@ -27,7 +30,7 @@ from langgraph.runtime import RunControl
 from langgraph.types import Command, RetryPolicy, TimeoutPolicy
 from pydantic import BaseModel, ValidationError
 
-from atlas import effects, graph_refund
+from atlas import effects, graph_refund, tools
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
 from atlas.graph_refund import carry_on, question, refunding_atlas
 from atlas.graph_saved import standing
@@ -238,6 +241,33 @@ def test_a_refund_with_no_ticket_goes_to_a_person_without_a_try(
     service = Service(monkeypatch)
     result = refunding_atlas(InMemorySaver()).invoke(question("Refund me"), on("t"))
     assert result["ticket"] == {"status": "escalated"} and not service.keys
+    assert said(result) == "I'm passing you to a person."
+
+
+def test_a_customer_who_is_handed_over_by_triage_is_told(route) -> None:
+    route["route"] = "escalate"
+    atlas = refunding_atlas(InMemorySaver())
+    result = atlas.invoke(question("Give me a person", TICKET), on("t"))
+    assert said(result) == "I'm passing you to a person."
+    assert result["ticket"] == {**TICKET, "status": "escalated"}
+
+
+def test_an_unknown_ticket_is_refused_after_one_try(route, monkeypatch) -> None:
+    service = Service(monkeypatch)
+    result = refunding_atlas(InMemorySaver()).invoke(
+        question("Refund me", {"id": "T-9999", "amount": 20.0}), on("t")
+    )
+    assert "can't make that refund" in said(result) and len(service.keys) == 1
+    assert result["error"] == "refund:T-9999 was refused"
+
+
+def test_a_name_forgotten_before_the_customer_asks_again_pays_twice(route) -> None:
+    """No crash at all: two chats, and a service that forgot in between."""
+    atlas = refunding_atlas(InMemorySaver())
+    atlas.invoke(question("Refund me", TICKET), on("monday"))
+    effects._LEDGER.clear()
+    atlas.invoke(question("Refund me", TICKET), on("thursday"))
+    assert paid() == 40.0
 
 
 def test_a_ticket_left_out_is_the_last_question_s_ticket(route, monkeypatch) -> None:
@@ -272,7 +302,14 @@ FAST = RetryPolicy(max_attempts=3, initial_interval=0.01, jitter=False)
 
 
 @pytest.mark.parametrize(
-    ("error", "payments"), [(httpx.ReadTimeout("no reply"), 3), (TimeoutError(), 1)]
+    ("error", "payments"),
+    [
+        (httpx.ReadTimeout("no reply"), 3),
+        (anthropic.APITimeoutError(httpx.Request("POST", "http://localhost")), 3),
+        (openai.APITimeoutError(httpx.Request("POST", "http://localhost")), 3),
+        (requests.ReadTimeout("no reply"), 1),
+        (TimeoutError(), 1),
+    ],
 )
 def test_the_default_policy_repeats_a_payment_whose_reply_was_lost(
     error, payments
@@ -466,6 +503,25 @@ def test_a_new_question_after_a_drain_drops_the_rest() -> None:
     assert line.did == ["first", "second", "first", "second", "third"]
 
 
+def test_a_question_that_arrives_before_a_drained_refund_drops_it(
+    route, monkeypatch
+) -> None:
+    control = RunControl()
+
+    def classify_and_ask(messages: list) -> TriageResult:
+        control.request_drain()
+        return TriageResult(reason="r", **route)
+
+    monkeypatch.setattr(graph_refund, "classify", classify_and_ask)
+    atlas = refunding_atlas(InMemorySaver())
+    with pytest.raises(GraphDrained):
+        atlas.invoke(question("Refund me", TICKET), on("t"), control=control)
+    assert atlas.get_state(on("t")).next == ("refund",)
+    route["route"] = "escalate"
+    atlas.invoke(question("Are you there?"), on("t"))
+    assert paid() == 0.0
+
+
 def test_a_drained_control_stays_drained() -> None:
     line = Line()
     line.ask_to_stop_midway()
@@ -507,10 +563,82 @@ def test_a_run_that_kills_its_program_is_carried_on_three_times(
     assert len(service.keys) == 4 and paid() == 20.0
 
     left = atlas.get_state(on("t"))
-    assert standing(left) == "finished" and "passing you to a person" in said(left.values)
+    assert standing(left) == "finished"
+    assert said(left.values) == "Refund of $20.00 issued for T-1001."  # looked up
+    assert left.values["refund_done"] is True
+    assert carry_on(atlas, on("t"), tries) == "finished"
+
+
+def test_a_stuck_refund_that_cannot_be_found_may_have_been_made(
+    route, monkeypatch
+) -> None:
+    def dies(*args: Any) -> str:
+        raise Killed
+
+    monkeypatch.setattr(graph_refund, "charge_refund", dies)
+    atlas, tries = refunding_atlas(InMemorySaver()), {}
+    with pytest.raises(Killed):
+        atlas.invoke(question("Refund me", TICKET), on("t"), durability="sync")
+    for _ in range(3):
+        with pytest.raises(Killed):
+            carry_on(atlas, on("t"), tries)
+    assert carry_on(atlas, on("t"), tries) == "stuck"
+    left = atlas.get_state(on("t"))
+    assert standing(left) == "finished" and "It may have been made" in said(left.values)
     assert left.values["error"] == "stuck in refund, which may have acted"
     assert left.values["ticket"] == {**TICKET, "status": "escalated"}
-    assert carry_on(atlas, on("t"), tries) == "finished"
+
+
+def test_a_stuck_step_that_only_reads_says_nothing_about_a_refund(monkeypatch) -> None:
+    def dies(messages: list) -> None:
+        raise Killed
+
+    monkeypatch.setattr(graph_refund, "classify", dies)
+    atlas, tries = refunding_atlas(InMemorySaver()), {}
+    with pytest.raises(Killed):
+        atlas.invoke(question("Hello"), on("t"), durability="sync")
+    for _ in range(3):
+        with pytest.raises(Killed):
+            carry_on(atlas, on("t"), tries)
+    assert carry_on(atlas, on("t"), tries) == "stuck"
+    left = atlas.get_state(on("t"))
+    assert standing(left) == "finished"
+    assert said(left.values).endswith("passing you to a person.")
+
+
+class DiesBeforeSave(InMemorySaver):
+    """One step's result is stored, and the program dies before the next save."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__()
+        self.step, self.armed = step, True
+
+    def put(self, config, checkpoint, metadata, new_versions):
+        if self.armed and self.step in checkpoint["versions_seen"]:
+            raise Killed
+        return super().put(config, checkpoint, metadata, new_versions)
+
+
+@pytest.mark.parametrize(
+    ("step", "limit", "ends"),
+    [("triage", 3, "finished"), ("refund", 3, "finished"), ("refund", 0, "stuck")],
+)
+def test_a_stored_result_whose_save_never_landed_is_carried_on(
+    route, monkeypatch, step, limit, ends
+) -> None:
+    service, saver = Service(monkeypatch), DiesBeforeSave(step)
+    atlas = refunding_atlas(saver)
+    with pytest.raises(Killed):
+        atlas.invoke(question("Refund me", TICKET), on("t"), durability="sync")
+    stopped = atlas.get_state(on("t"))
+    assert stopped.next == () and standing(stopped) == "unfinished"
+    assert len(service.keys) == (step == "refund")  # nothing says it waits to pay
+
+    saver.armed = False
+    assert carry_on(atlas, on("t"), {}, limit) == ends
+    left = atlas.get_state(on("t"))
+    assert standing(left) == "finished" and "issued" in said(left.values)
+    assert len(service.keys) == 1 and paid() == 20.0
 
 
 def test_a_run_that_gets_further_starts_a_new_count(monkeypatch) -> None:
@@ -754,7 +882,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 from atlas.resolve_guarded import guarded_resolve
 from tests.test_shared_point import scripted
-dsn, thread, book = sys.argv[1:]
+dsn, thread, book, mode = sys.argv[1:]
 @tool
 def set_ticket_status(ticket_id: str, status: str) -> str:
     "Change a ticket's status."
@@ -765,22 +893,31 @@ with PostgresSaver.from_conn_string(dsn) as saver:
     agent = guarded_resolve(scripted("ok"), [set_ticket_status], saver)
     yes = Command(resume={"decisions": [{"type": "approve"}]})
     config = {"configurable": {"thread_id": thread}}
-    agent.invoke(yes, config, durability="exit")
+    agent.invoke(yes, config, durability=mode)
 """
 
 
 @requires_postgres
-def test_saving_at_the_end_forgets_an_approval_that_was_acted_on(
-    postgres, tmp_path
+@pytest.mark.parametrize(("mode", "reads"), [("exit", "paused"), ("sync", "unfinished")])
+def test_what_is_left_when_an_approved_change_kills_its_program(
+    postgres, tmp_path, monkeypatch, mode, reads
 ) -> None:
+    monkeypatch.setitem(tools._TICKETS["T-1001"], "status", "open")  # put back after
     thread, book = str(uuid.uuid4()), tmp_path / "book.txt"
     wants = call("set_ticket_status", ticket_id="T-1001", status="pending")
     agent = guarded_resolve(scripted(wants, "ok"), checkpointer=postgres)
     agent.invoke({"messages": [("user", "Mark it pending")]}, on(thread))
-    args = [DSN, thread, str(book)]
+    args = [DSN, thread, str(book), mode]
     assert subprocess.run([sys.executable, "-c", APPROVE, *args]).returncode == 9
     assert book.read_text() == "pending\n"  # the change was made
-    assert standing(agent.get_state(on(thread))) == "paused"  # and it asks again
+    left = agent.get_state(on(thread))
+    assert standing(left) == reads  # saved at the end, it asks for approval again
+    if mode == "sync":
+        assert left.next == ("tools",)  # approved, so carrying on makes it again
+        done = agent.invoke(None, on(thread))  # with a tool that doesn't kill anything
+        answers = [m for m in done["messages"] if m.type == "tool"]
+        assert len(answers) == 1 and answers[0].status == "success"
+        assert standing(agent.get_state(on(thread))) == "finished"  # nobody was asked
 
 
 def test_the_policy_names_the_one_error_that_a_repeat_can_help() -> None:

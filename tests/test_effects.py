@@ -56,6 +56,11 @@ def test_more_than_was_paid_is_refused_and_leaves_no_trace():
     assert effects._REFUNDS["T-1"]["status"] == "pending"
 
 
+def test_a_ticket_with_no_payment_is_refused():
+    with pytest.raises(RefundRefused, match="no payment for T-9"):
+        charge_refund("k", "T-9", 1.0)
+
+
 def test_the_cap_counts_what_other_names_have_already_refunded():
     charge_refund("a", "T-1", 30.0)
     with pytest.raises(RefundRefused, match="30.00 already refunded"):
