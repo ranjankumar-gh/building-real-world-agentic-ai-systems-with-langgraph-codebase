@@ -46,16 +46,33 @@ class KnowledgeBaseUnavailable(RuntimeError):
     """Raised when the KB backend cannot be reached."""
 
 
+class KnowledgeBaseBusy(Exception):
+    """The backend said "too many requests" (HTTP 429). LangGraph's default retry
+    policy gives up on that from httpx, but repeats an error it doesn't know, such
+    as this one, which derives straight from Exception (Chapter 4)."""
+
+
+def _find_article(query: str) -> str | None:
+    """Where a hosted knowledge base would make its web request."""
+    for key, article in _KB.items():
+        if key in query.lower():
+            return article
+    return None
+
+
 @tool
 def search_kb(query: str) -> str:
     """Search the support knowledge base for an article answering the query.
 
     Use this for any factual product question before answering the user.
     Returns the article text, or a clear 'no match' message."""
-    for key, article in _KB.items():
-        if key in query.lower():
-            return article
-    return "No knowledge-base article matched."
+    try:
+        article = _find_article(query)
+    except Exception as exc:  # httpx and requests both hang the response on it
+        if getattr(getattr(exc, "response", None), "status_code", None) == 429:
+            raise KnowledgeBaseBusy("The knowledge base is busy.") from exc
+        raise
+    return article or "No knowledge-base article matched."
 
 
 TicketStatus = Literal["open", "pending", "resolved", "escalated"]
