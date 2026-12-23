@@ -68,6 +68,7 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Overwrite
 
 from atlas import graph as graph_module
+from atlas import graph_approved
 from atlas.breaks import ScriptedModel
 from atlas.context import BUDGET, trim_history
 from atlas.effects import RefundError
@@ -206,7 +207,7 @@ def test_triage_with_command_also_falls_back_to_escalate_on_an_off_menu_route(
 
 def test_route_from_triage_reads_the_route_key_and_decides_nothing_else():
     for route in ALLOWED_ROUTES:
-        assert route_from_triage(_state(route=route)) == route
+        assert route_from_triage(_state(route=route, ticket={"id": "T-1"})) == route
 
 
 def test_route_after_retrieve_answers_once_results_come_back():
@@ -996,9 +997,9 @@ def test_approval_gate_surfaces_the_proposed_refund_and_approves_to_refund(
     state update of its own."""
     seen_payloads = []
     monkeypatch.setattr(
-        graph_module,
+        graph_approved,
         "interrupt",
-        lambda payload: seen_payloads.append(payload)
+        lambda payload, response_schema: seen_payloads.append(payload)
         or {"type": "approve", "by": "lead@support"},
     )
     state = _state(ticket={"id": "T-1001", "amount": 49.0})
@@ -1011,6 +1012,7 @@ def test_approval_gate_surfaces_the_proposed_refund_and_approves_to_refund(
             "ticket_id": "T-1001",
             "customer_id": None,  # the ticket names no customer
             "amount": 49.0,
+            "customer_wrote": [],
         }
     ]
     assert isinstance(result, Command)
@@ -1023,9 +1025,9 @@ def test_approval_gate_rejects_and_routes_to_escalate_with_the_reason_recorded(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        graph_module,
+        graph_approved,
         "interrupt",
-        lambda payload: {
+        lambda payload, response_schema: {
             "type": "reject",
             "reason": "duplicate refund request",
             "by": "lead@support",
@@ -1047,9 +1049,9 @@ def test_approval_gate_accepts_an_edit_within_policy_and_updates_the_ticket_amou
     here it passes (the edited amount is within the original amount) and the
     gate updates `ticket` before routing to refund."""
     monkeypatch.setattr(
-        graph_module,
+        graph_approved,
         "interrupt",
-        lambda payload: {"type": "edit", "amount": 24.0, "by": "lead@support"},
+        lambda payload, response_schema: {"type": "edit", "amount": 24.0, "by": "lead@support"},
     )
     state = _state(ticket={"id": "T-1001", "amount": 49.0})
 
@@ -1067,9 +1069,9 @@ def test_approval_gate_rejects_an_out_of_policy_edit_and_escalates_instead(
     caught the same way a hallucinated tool argument is - it never reaches
     refund."""
     monkeypatch.setattr(
-        graph_module,
+        graph_approved,
         "interrupt",
-        lambda payload: {"type": "edit", "amount": 4900.0, "by": "lead@support"},
+        lambda payload, response_schema: {"type": "edit", "amount": 4900.0, "by": "lead@support"},
     )
     state = _state(ticket={"id": "T-1001", "amount": 49.0})
 
@@ -1080,14 +1082,24 @@ def test_approval_gate_rejects_an_out_of_policy_edit_and_escalates_instead(
     assert result.update["approval"]["decision"] == "edit"
 
 
-def test_approval_gate_raises_on_an_unrecognized_decision_type(monkeypatch):
-    monkeypatch.setattr(
-        graph_module, "interrupt", lambda payload: {"type": "shrug"}
+def test_an_unrecognized_decision_is_refused_and_the_question_stays_open(monkeypatch):
+    """The gate's schema checks an answer before it's saved, so a wrong one can be
+    followed by a right one (tests/test_graph_approved.py has the case without)."""
+    config = _suspend_refund(
+        monkeypatch, "test-thread-shrug", {"id": "T-1001", "amount": 49.0}
     )
-    state = _state(ticket={"id": "T-1001", "amount": 49.0})
+    with pytest.raises(ValueError, match="shrug"):
+        graph.invoke(Command(resume={"type": "shrug"}), config)
+    result = graph.invoke(Command(resume={"type": "approve"}), config)
+    assert result["refund_done"] is True
 
-    with pytest.raises(ValueError, match="unknown decision"):
-        approval_gate(state)
+
+def test_a_refund_with_no_ticket_goes_to_a_person_and_asks_nobody(monkeypatch):
+    monkeypatch.setattr(graph_module, "classify", lambda messages: _decision("refund"))
+    config = {"configurable": {"thread_id": "test-thread-no-ticket"}}
+    result = graph.invoke({"messages": [("user", "refund please")]}, config)
+    assert "__interrupt__" not in result
+    assert result["ticket"]["status"] == "escalated"
 
 
 def test_the_graph_drawing_shows_both_of_the_approval_gates_destinations():
@@ -1127,6 +1139,7 @@ def test_the_refund_route_suspends_at_the_approval_gate_end_to_end(monkeypatch):
         "ticket_id": "T-1001",
         "customer_id": None,
         "amount": 49.0,
+        "customer_wrote": ["refund please"],
     }
 
 

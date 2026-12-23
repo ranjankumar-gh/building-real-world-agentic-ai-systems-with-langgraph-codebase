@@ -665,10 +665,10 @@ def test_a_run_that_gets_further_starts_a_new_count(monkeypatch) -> None:
 
 def test_a_paused_run_is_left_alone() -> None:
     model = scripted(
-        call("set_ticket_status", ticket_id="T-1001", status="pending"), "ok"
+        call("set_ticket_status", ticket_id="T-1001", status="resolved"), "ok"
     )
     agent = guarded_resolve(model, checkpointer=InMemorySaver())
-    agent.invoke({"messages": [("user", "Mark it pending")]}, on("t"))
+    agent.invoke({"messages": [("user", "Close it")]}, on("t"))
     assert carry_on(agent, on("t"), {}) == "paused"
 
 
@@ -686,11 +686,11 @@ def test_a_failed_change_is_answered_and_ends_with_a_person(careful) -> None:
         raise ConnectionError("no reply")
 
     model = scripted(
-        call("set_ticket_status", ticket_id="T-1001", status="pending"), "Hello again."
+        call("set_ticket_status", ticket_id="T-1001", status="resolved"), "Hello again."
     )
     rules = {"rules": CAREFUL_RULES} if careful else {}
     agent = guarded_resolve(model, [set_ticket_status], InMemorySaver(), **rules)
-    agent.invoke({"messages": [("user", "Mark it pending")]}, on("t"))
+    agent.invoke({"messages": [("user", "Close it")]}, on("t"))
     yes = Command(resume={"decisions": [{"type": "approve"}]})
     if not careful:
         with pytest.raises(ConnectionError):
@@ -703,7 +703,7 @@ def test_a_failed_change_is_answered_and_ends_with_a_person(careful) -> None:
     ]
     assert len(model.seen) == 1  # the model wasn't asked what to do
     agent.invoke({"messages": [("user", "Another question")]}, on("t"))
-    assert unanswered(model.seen[-1]) == set() and ran == ["pending"]
+    assert unanswered(model.seen[-1]) == set() and ran == ["resolved"]
 
 
 # --- Changing the record while runs are waiting --------------------------------
@@ -904,12 +904,12 @@ def test_what_is_left_when_an_approved_change_kills_its_program(
 ) -> None:
     monkeypatch.setitem(tools._TICKETS["T-1001"], "status", "open")  # put back after
     thread, book = str(uuid.uuid4()), tmp_path / "book.txt"
-    wants = call("set_ticket_status", ticket_id="T-1001", status="pending")
+    wants = call("set_ticket_status", ticket_id="T-1001", status="resolved")
     agent = guarded_resolve(scripted(wants, "ok"), checkpointer=postgres)
-    agent.invoke({"messages": [("user", "Mark it pending")]}, on(thread))
+    agent.invoke({"messages": [("user", "Close it")]}, on(thread))
     args = [DSN, thread, str(book), mode]
     assert subprocess.run([sys.executable, "-c", APPROVE, *args]).returncode == 9
-    assert book.read_text() == "pending\n"  # the change was made
+    assert book.read_text() == "resolved\n"  # the change was made
     left = agent.get_state(on(thread))
     assert standing(left) == reads  # saved at the end, it asks for approval again
     if mode == "sync":

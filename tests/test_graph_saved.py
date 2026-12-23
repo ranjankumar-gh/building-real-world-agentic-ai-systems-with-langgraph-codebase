@@ -312,10 +312,10 @@ class Change:
                 raise ConnectionError("no reply")
             return "changed"
 
-        wants = call("set_ticket_status", ticket_id="T-1001", status="pending")
+        wants = call("set_ticket_status", ticket_id="T-1001", status="resolved")
         self.model = scripted(wants, "Hello again.")
         self.agent = guarded_resolve(self.model, [set_ticket_status], InMemorySaver())
-        self.agent.invoke(ask("Please mark it pending"), on("t"))
+        self.agent.invoke(ask("Please close it"), on("t"))
 
     def approve(self) -> None:
         yes = Command(resume={"decisions": [{"type": "approve"}]})
@@ -349,7 +349,7 @@ def test_after_a_failed_change_carrying_on_makes_it_again() -> None:
     change = Change()
     change.approve()
     change.agent.invoke(None, on("t"))
-    assert change.ran == ["pending", "pending"]
+    assert change.ran == ["resolved", "resolved"]
 
 
 def test_the_saved_conversation_can_be_repaired() -> None:
@@ -359,7 +359,7 @@ def test_the_saved_conversation_can_be_repaired() -> None:
     change.agent.update_state(on("t"), {"messages": [note]}, as_node="tools")
     change.agent.invoke(ask("Another question"), on("t"))
     assert unanswered(change.model.seen[-1]) == set()
-    assert change.ran == ["pending"]
+    assert change.ran == ["resolved"]
 
 
 def test_a_result_written_after_the_next_question_is_too_late() -> None:
@@ -751,10 +751,10 @@ def set_ticket_status(ticket_id: str, status: str) -> str:
     "Change a ticket's status."
     os._exit(1)  # it must not run here
 dsn, thread = sys.argv[1:]
-wants = call("set_ticket_status", ticket_id="T-1001", status="pending")
+wants = call("set_ticket_status", ticket_id="T-1001", status="resolved")
 with PostgresSaver.from_conn_string(dsn) as saver:
     guarded_resolve(scripted(wants), [set_ticket_status], saver).invoke(
-        {"messages": [("user", "Please mark it pending")]},
+        {"messages": [("user", "Please close it")]},
         {"configurable": {"thread_id": thread}})
     os._exit(9)
 """
@@ -776,7 +776,7 @@ def test_a_pause_outlives_the_program_and_the_change_is_made_once(postgres) -> N
     assert standing(agent.get_state(on(thread))) == "paused"
     yes = Command(resume={"decisions": [{"type": "approve"}]})
     assert agent.invoke(yes, on(thread))["messages"][-1].content == "Done."
-    assert ran == [("T-1001", "pending")]
+    assert ran == [("T-1001", "resolved")]
     assert standing(agent.get_state(on(thread))) == "finished"
 
 

@@ -84,20 +84,15 @@ compiled topology yet, so `retrieve_async` - already defined-but-unused
 since Chapter 6 - is what the chapter's `TimeoutPolicy` example is exercised
 against in tests, rather than inventing a node Atlas does not have.
 
-Chapter 11, "Human-in-the-Loop", places the `approval_gate` node BEFORE the
-checkpoint membrane the `refund` node crosses. Triage's "refund" route no
-longer goes straight to `refund` - it goes to `approval_gate` first (see the
-`path_map` on `triage`'s conditional edges below), and `approval_gate` is
-the only node that decides whether `refund` ever runs. It calls
-`interrupt()` with the proposed action, which suspends the run to the
-checkpointer, and resumes with the human's decision as the return value of
-that same call. Approve and a re-validated edit route onward to `refund`
-via `Command(goto=...)`; reject routes to `escalate`. Each routed decision
-writes the `approval` audit record (decision, decider, timestamp), and an
-edit's amount replaces the ticket's, which `refund` then charges. Because a resumed node
-re-runs from the top (see the chapter's "gotcha" callout), `approval_gate`
-does nothing but interrupt and route - no side effect lives here, the same
-membrane discipline Chapter 10 established for `refund` itself.
+Chapter 11, "Human-in-the-Loop", places `approval_gate` in front of `refund`:
+Triage's "refund" route goes there (see the `path_map` on `triage`'s conditional
+edges), and only the gate decides whether `refund` runs. The gate itself, with
+the shapes of the question and of the answers it takes, is in
+atlas/graph_approved.py, beside the chapter's own graph. It pauses the run with
+`interrupt()`, records the decision in `approval`, and routes: approve, and an
+edit that passes its check, to `refund`, and everything else to `escalate`. It
+does nothing else, because a paused step runs again from the top when the
+answer comes. A refund with no ticket goes straight to `escalate`.
 
 Chapter 12, "Context Engineering", puts the graph's model call and its
 documents on the budget. `triage` hands `classify` the view
@@ -196,12 +191,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.pregel import Pregel
 from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
-from langgraph.types import Command, Overwrite, RetryPolicy, TimeoutPolicy, interrupt
+from langgraph.types import Command, Overwrite, RetryPolicy, TimeoutPolicy
 
 from atlas.audit import approval_on_record, charged_rows, record_approval
 from atlas.auth import role_of
 from atlas.context import BUDGET, select_docs, trim_history
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
+from atlas.graph_approved import approval_gate
 from atlas.graph_refund import hand_over
 from atlas.helpers import compose_answer, search_kb
 from atlas.memory import profile_ns, relevant_memories
@@ -270,6 +266,8 @@ def triage_with_command(
 def route_from_triage(
     state: AtlasState,
 ) -> Literal["answer", "retrieve", "escalate", "refund"]:
+    if state["route"] == "refund" and not (state.get("ticket") or {}).get("id"):
+        return "escalate"  # Chapter 11: nothing to approve, so a person sorts it out
     return state["route"]
 
 
@@ -357,62 +355,6 @@ def refund_already_done(state: AtlasState) -> bool:
     the refund (only the refund node writes it) - `state["refund_done"]` would
     raise KeyError on both; `.get` with a default does not."""
     return state.get("refund_done", False)  # resumes old checkpoints safely
-
-
-def approval_gate(state: AtlasState) -> Command[Literal["refund", "escalate"]]:
-    """Chapter 11: the approval gate, sitting BEFORE the membrane `refund`
-    crosses. `interrupt()` suspends the run to the checkpointer and surfaces
-    the proposed refund; the human's decision comes back as `decision`, the
-    return value of that same `interrupt()` call, once someone resumes the
-    thread with `Command(resume=...)`.
-
-    Approve and a re-validated edit route onward to `refund`; reject routes
-    to `escalate`. This node does nothing else - on resume, LangGraph
-    re-runs it from the top, so any side effect placed before `interrupt()`
-    would fire again on every resume. See "A resumed node re-runs from the
-    top". Every routed decision also writes `approval` (decision, `by`,
-    timestamp) - computed after `interrupt()` returns, so only the resumed
-    run records it, and the refund's checkpoint carries it."""
-    ticket = state["ticket"]
-    decision = interrupt(
-        {
-            "action": "issue_refund",
-            "ticket_id": ticket["id"],
-            "customer_id": ticket.get("customer_id"),
-            "amount": ticket["amount"],
-        }
-    )
-    record = {  # the audit record: who decided what, and when
-        "decision": decision["type"],
-        "by": decision.get("by"),
-        "at": datetime.now(UTC).isoformat(),
-        "shown": decision.get("shown"),  # what the approver saw, echoed back
-    }
-    if decision["type"] == "approve":
-        return Command(update={"approval": record}, goto="refund")
-    if decision["type"] == "edit":
-        amount = decision["amount"]
-        if not 0 < amount <= ticket["amount"]:  # re-validate the human's edit
-            return Command(
-                update={
-                    "approval": record,
-                    "error": f"edited amount {amount} out of policy",
-                },
-                goto="escalate",
-            )
-        return Command(
-            update={"approval": record, "ticket": {**ticket, "amount": amount}},
-            goto="refund",
-        )
-    if decision["type"] == "reject":
-        return Command(
-            update={
-                "approval": record,
-                "error": f"refund rejected: {decision.get('reason', '')}",
-            },
-            goto="escalate",
-        )
-    raise ValueError(f"unknown decision: {decision['type']}")
 
 
 def served_approver(runtime: Runtime) -> tuple[str | None, str | None]:

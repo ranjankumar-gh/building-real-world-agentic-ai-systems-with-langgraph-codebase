@@ -63,6 +63,11 @@ without one - they are not required for the rest of the suite to pass.
   `CAREFUL_RULES` in `atlas/resolve_guarded.py` answers a failed change with "Nobody knows whether
   this was done." and ends the run. Nothing here needs an external service. The tests that kill a
   program need `ATLAS_POSTGRES_TEST_DSN`, as in Chapter 9, and are skipped without it.
+- **Chapter 11, Human-in-the-Loop.** The chapter's own code is `atlas/graph_approved.py`: Chapter
+  10's Atlas with a person in front of the refund. `decide` takes an answer for the one question it
+  names, and `hear` puts a customer's message on the slip while somebody is deciding. The finished
+  agent in `atlas/graph.py` uses the same `approval_gate`. `approval` in `atlas/middleware.py` now
+  asks only before a ticket is closed. Until Chapter 23, the name in an answer is a claim.
 - **Chapter 22, Deployment and Scaling.** `langgraph up` comes from the separate `langgraph-cli`
   package, which is NOT a dependency of this repo and which `uv sync` does not install. Install it
   as a tool: `uv tool install langgraph-cli`. Note that the `pip install langgraph-cli` form in the

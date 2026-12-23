@@ -519,7 +519,7 @@ def test_a_failed_change_still_ends_the_run():
         """Fails, and nobody knows whether it wrote."""
         raise TimeoutError("no reply")
 
-    model = scripted(call("set_ticket_status", ticket_id="T-1001", status="pending"))
+    model = scripted(call("set_ticket_status", ticket_id="T-1001", status="resolved"))
     agent = guarded_resolve(model, [broken], checkpointer=InMemorySaver())
     ask(agent, "go", THREAD)
     with pytest.raises(TimeoutError):
@@ -535,7 +535,7 @@ def test_the_next_question_goes_out_with_the_failed_changes_loose_end():
         raise TimeoutError("no reply")
 
     model = scripted(
-        call("set_ticket_status", ticket_id="T-1001", status="pending"), "ok"
+        call("set_ticket_status", ticket_id="T-1001", status="resolved"), "ok"
     )
     agent = guarded_resolve(model, [broken], checkpointer=InMemorySaver())
     ask(agent, "go", THREAD)
@@ -682,13 +682,6 @@ def test_an_approval_covers_one_call_and_not_the_next_question():
     assert out["approved_calls"] == []
 
 
-def test_the_pause_covers_every_status_and_the_gate_only_resolved():
-    model = scripted(call("set_ticket_status", ticket_id="T-1001", status="pending"))
-    agent = guarded_resolve(model, checkpointer=InMemorySaver())
-    out = agent.invoke({"messages": [("user", "go")]}, THREAD)
-    assert "__interrupt__" in out
-
-
 def test_a_model_that_never_stops_asking_is_stopped_at_eight_each_question():
     replies = [call("lookup_ticket", f"c{i}", ticket_id="T-1001") for i in range(20)]
     model = scripted(*replies)
@@ -749,7 +742,7 @@ def test_the_ready_made_call_limit_counts_requests_wherever_it_stands(outside):
 def test_the_call_limit_starts_again_when_an_approval_resumes_the_run():
     """One question, 20 approvals, 21 model calls, and a limit of eight."""
     asks = [
-        call("set_ticket_status", f"c{n}", ticket_id="T-1001", status="pending")
+        call("set_ticket_status", f"c{n}", ticket_id="T-1001", status="resolved")
         for n in range(20)
     ]
     model = scripted(*asks, "done")

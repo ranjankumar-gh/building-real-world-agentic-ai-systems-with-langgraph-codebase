@@ -15,7 +15,7 @@ Each rule covers every model call or every tool call, so it lives here and not i
 - `summarizer` replaces old messages with a summary past a token threshold. A
   stopgap until Chapter 12's context budget.
 - `approval` is a `RecordingApproval`, a `HumanInTheLoopMiddleware` that pauses
-  after the model on any `set_ticket_status` call, and writes the ids of the calls
+  after the model on a call that would close a ticket, and writes the ids of the calls
   a human approved (or edited) to the `approved_calls` state key. An edit's new
   arguments travel in a private state key `HumanInTheLoopMiddleware` declares, so
   `ApprovalState` extends that middleware's own schema: with a plain `AgentState`
@@ -66,7 +66,7 @@ from langchain.agents.middleware import (
     hook_config,
 )
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
@@ -180,11 +180,30 @@ call_limit = ModelCallLimitMiddleware(run_limit=8)
 
 # --- Human approval: pause, then record what the human let through. --------
 # Without a checkpointer the pause stops the run but can never resume it
-# (Ch 9 adds the checkpointer; Ch 11 operates the pause).
+# (Ch 9 adds the checkpointer; Ch 11 decides what to ask about, and which edits
+# count). Until v1.3's Chapter 11, `approval` asked about every change of status.
 
 
 class ApprovalState(HumanInTheLoopMiddleware.state_schema):  # carries edits too
     approved_calls: NotRequired[list[str]]  # tool-call ids a human let through
+
+
+_EDITS = "hitl_edited_tool_calls"  # where the ready-made rule keeps a reviewer's edits
+
+
+def same_job(call: ToolCall, edit: dict[str, Any]) -> bool:
+    """A reviewer may change what is done to a ticket, not which tool or ticket."""
+    ticket = call["args"].get("ticket_id")
+    return edit["name"] == call["name"] and edit["args"].get("ticket_id") == ticket
+
+
+def other_job(call: ToolCall) -> ToolMessage:
+    return ToolMessage(
+        "Not done: the reviewer's change was for another tool or another ticket.",
+        name=call["name"],
+        tool_call_id=call["id"],
+        status="error",
+    )
 
 
 class RecordingApproval(HumanInTheLoopMiddleware):
@@ -195,21 +214,41 @@ class RecordingApproval(HumanInTheLoopMiddleware):
     def after_model(
         self, state: ApprovalState, runtime: Runtime
     ) -> dict[str, Any] | None:
-        update = super().after_model(state, runtime)  # <1>
-        if update is None:
-            return None
-        ai_msg, *answered = update["messages"]  # <2>
+        update = super().after_model(state, runtime)
+        if "messages" not in (update or {}):
+            return update  # nobody was asked, though an old edit may need dropping
+        ai_msg, *answered = update["messages"]
+        edits = update[_EDITS]
+        for call in ai_msg.tool_calls:
+            if call["id"] in edits and not same_job(call, edits[call["id"]]):
+                del edits[call["id"]]  # answered here, so the call never runs
+                answered.append(other_job(call))
         answered_ids = {m.tool_call_id for m in answered}
         approved = [
             call["id"]
             for call in ai_msg.tool_calls
-            if call["name"] in self.interrupt_on and call["id"] not in answered_ids
+            if (config := self.interrupt_on.get(call["name"]))
+            and self._should_interrupt(call, config, state, runtime)  # it was asked
+            and call["id"] not in answered_ids
         ]
-        return {**update, "approved_calls": approved}  # <3>
+        return {**update, "messages": [ai_msg, *answered], "approved_calls": approved}
 
 
+def closes_the_ticket(request: ToolCallRequest) -> bool:
+    return request.tool_call["args"].get("status") == "resolved"
+
+
+# Chapter 11: a person is asked only before a ticket is closed. The other statuses
+# leave it with somebody who will look at it again. "respond" isn't on the list,
+# because it would tell the model that the change was made when it wasn't.
 approval = RecordingApproval(
-    interrupt_on={"set_ticket_status": True},  # pause before this tool runs
+    interrupt_on={
+        "set_ticket_status": {
+            "allowed_decisions": ["approve", "edit", "reject"],
+            "when": closes_the_ticket,
+        }
+    },
+    interrupt_mode="batched",  # what `after_model` above is written for
 )
 
 
