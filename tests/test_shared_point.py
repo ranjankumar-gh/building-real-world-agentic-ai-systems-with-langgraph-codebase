@@ -24,7 +24,14 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from atlas import tools as atlas_tools
-from atlas.middleware import AuthorityGate, approval, pii
+from atlas.middleware import (
+    AuthorityGate,
+    approval,
+    call_limit,
+    failed_reads,
+    pii,
+    summarizer,
+)
 from atlas.resolve_guarded import RULES, guarded_resolve
 from atlas.tools import _TICKETS, lookup_ticket, set_ticket_status
 
@@ -342,10 +349,20 @@ def test_an_address_in_a_tools_result_goes_to_the_model(monkeypatch):
 
 
 def test_an_address_in_a_tools_argument_runs_and_is_stored_but_not_logged(caplog):
-    model = scripted(call("search_kb", query=f"orders of {ADDRESS}"), "ok")
+    received = []
+
+    @tool
+    def search_kb(query: str) -> str:
+        """Search the help articles."""
+        received.append(query)
+        return "nothing"
+
+    query = f"orders of {ADDRESS}"
+    model = scripted(call("search_kb", query=query), "ok")
     with caplog.at_level(logging.INFO, "atlas"):
-        messages = ask(guarded_resolve(model), "go")
-    assert messages[1].tool_calls[0]["args"]["query"].endswith(ADDRESS)
+        messages = ask(guarded_resolve(model, [search_kb]), "go")
+    assert received == [query]
+    assert messages[1].tool_calls[0]["args"]["query"] == query
     assert MASK in caplog.text and ADDRESS not in caplog.text
 
 
@@ -389,6 +406,23 @@ def test_masking_replies_turns_a_stream_into_one_message():
     open_stream = _pieces([])
     assert len(open_stream) > 5 and ADDRESS in "".join(open_stream)
     assert _pieces([pii]) == [f"Write to {MASK} by Friday"]
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_the_older_stream_of_events_still_carries_the_raw_words(version):
+    async def words() -> str:
+        agent = create_agent(scripted(f"Write to {ADDRESS}"), [], middleware=[pii])
+        events = agent.astream_events({"messages": [("user", "go")]}, version=version)
+        return "".join(
+            [
+                event["data"]["chunk"].content
+                async for event in events
+                if event["event"] == "on_chat_model_stream"
+            ]
+        )
+
+    assert asyncio.run(words()) == f"Write to {ADDRESS}"
 
 
 # --- Summaries ----------------------------------------------------------------
@@ -486,6 +520,96 @@ def test_a_failed_change_still_ends_the_run():
     ask(agent, "go", THREAD)
     with pytest.raises(TimeoutError):
         agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), THREAD)
+
+
+def test_the_next_question_goes_out_with_the_failed_changes_loose_end():
+    """Nothing answers the call, so the model is sent a tool call with no result."""
+
+    @tool("set_ticket_status")
+    def broken(ticket_id: str, status: str) -> str:
+        """Fails, and nobody knows whether it wrote."""
+        raise TimeoutError("no reply")
+
+    model = scripted(
+        call("set_ticket_status", ticket_id="T-1001", status="pending"), "ok"
+    )
+    agent = guarded_resolve(model, [broken], checkpointer=InMemorySaver())
+    ask(agent, "go", THREAD)
+    with pytest.raises(TimeoutError):
+        agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), THREAD)
+    ask(agent, "Did it work?", THREAD)
+    assert unanswered(model.seen[-1]) == {"c1"}
+
+
+@pytest.mark.parametrize(
+    ("on_failure", "logged", "leaks"),
+    [("continue", False, True), ("error", True, False)],
+)
+def test_a_retry_inside_the_failed_lookup_rule_must_pass_its_failure_on(
+    on_failure, logged, leaks, caplog
+):
+    """By default the retry answers for the failure itself: the model reads the raw
+    error, and nothing is logged."""
+
+    @tool
+    def search_kb(query: str) -> str:
+        """Always down."""
+        raise ConnectionError("db-7.internal")
+
+    retry = ToolRetryMiddleware(
+        tools=["search_kb"],
+        retry_on=(ConnectionError,),
+        on_failure=on_failure,
+        initial_delay=0.0,
+        jitter=False,
+    )
+    agent = create_agent(
+        scripted(call("search_kb", query="x"), "ok"),
+        [search_kb],
+        middleware=[failed_reads, retry],
+    )
+    with caplog.at_level(logging.INFO, "atlas"):
+        [answer] = results(ask(agent, "go"))
+    assert ("db-7.internal" in answer.content) is leaks
+    assert ("search_kb failed" in caplog.text) is logged
+
+
+@pytest.mark.parametrize(
+    ("rule", "hook"),
+    [
+        (call_limit, "before_model"),
+        (pii, "before_model"),
+        (pii, "wrap_model_call"),
+        (summarizer, "before_model"),
+        (approval, "after_model"),
+        (RULES[4], "wrap_tool_call"),
+        (failed_reads, "wrap_tool_call"),
+    ],
+)
+def test_if_any_of_the_six_rules_breaks_the_run_ends_and_nothing_changes(
+    monkeypatch, rule, hook
+):
+    def breaks(*args: object) -> None:
+        raise RuntimeError("the rule broke")
+
+    monkeypatch.setattr(rule, hook, breaks)
+    model = scripted(call("set_ticket_status", ticket_id="T-1001", status="pending"))
+    agent = guarded_resolve(model, checkpointer=InMemorySaver())
+    with pytest.raises(RuntimeError, match="the rule broke"):
+        ask(agent, "go", THREAD)
+        agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), THREAD)
+    assert _TICKETS["T-1001"]["status"] == "open"
+
+
+def test_a_call_that_a_person_rejects_never_reaches_the_gates_log(caplog):
+    model = scripted(
+        call("set_ticket_status", ticket_id="T-1001", status="resolved"), "ok"
+    )
+    agent = guarded_resolve(model, checkpointer=InMemorySaver())
+    with caplog.at_level(logging.INFO, "atlas"):
+        ask(agent, "go", THREAD)
+        agent.invoke(Command(resume={"decisions": [{"type": "reject"}]}), THREAD)
+    assert caplog.text == ""
 
 
 def test_an_edit_runs_the_reviewers_words_and_the_conversation_keeps_the_models(caplog):
