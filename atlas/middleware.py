@@ -3,7 +3,8 @@
 Each rule covers every model call or every tool call, so it lives here and not in
 `atlas/tools.py`. `atlas/resolve_guarded.py` puts them around Resolve, in order.
 
-- `call_limit` ends a question after eight model calls.
+- `call_limit` ends a run after eight model calls. A paused run that resumes counts
+  from zero again.
 - `pii` is a `PIIMiddleware` that replaces email addresses in what customers write
   and in the text of the model's replies. It doesn't touch tool results, tool
   arguments, the model's thinking, traces, or the checkpoint saved when a message
@@ -166,10 +167,11 @@ def say_it_failed(exc: Exception, request: ToolCallRequest) -> str:
 
 failed_reads = ToolErrorMiddleware(say_it_failed, tools=READS)
 
-# --- A limit on one question. ------------------------------------------------
+# --- A limit on one run. -----------------------------------------------------
 # create_agent's own backstop is about 5,000 model calls (Chapter 6). Eight is a
-# judgment: the longest run this agent should need is four or five. At the limit
-# the run ends with LangChain's own message, "Model call limits exceeded: ...".
+# judgment: the longest run this agent should need is four or five. Resuming after an
+# approval starts the count again, so it doesn't bound a question. At the limit the
+# run ends with LangChain's own message, "Model call limits exceeded: ...".
 call_limit = ModelCallLimitMiddleware(run_limit=8)
 
 

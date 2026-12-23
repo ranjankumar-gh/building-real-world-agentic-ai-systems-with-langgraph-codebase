@@ -7,12 +7,14 @@ table is about Atlas, and small stand-ins where it is about LangChain."""
 
 import asyncio
 import logging
+import sys
 
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
     SummarizationMiddleware,
+    ToolCallLimitMiddleware,
     ToolErrorMiddleware,
     ToolRetryMiddleware,
 )
@@ -20,11 +22,13 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from atlas import tools as atlas_tools
 from atlas.middleware import (
+    READS,
     AuthorityGate,
     approval,
     call_limit,
@@ -712,3 +716,92 @@ def test_the_order_of_atlass_rules():
         "AuthorityGate",
         "ToolErrorMiddleware",
     ]
+
+
+# --- The ready-made parts, against the chapter's advice --------------------------
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_the_ready_made_call_limit_counts_requests_wherever_it_stands(outside):
+    """Ten requests, each tried three times: 30 tries, inside the retry or outside."""
+    tried = []
+
+    @tool
+    def search(query: str) -> str:
+        """Always down."""
+        tried.append(query)
+        raise ConnectionError("down")
+
+    limit = ToolCallLimitMiddleware(run_limit=10)
+    retry = ToolRetryMiddleware(max_retries=2, initial_delay=0.0, jitter=False)
+    asks = [call("search", f"c{n}", query="x") for n in range(12)]
+    ask(
+        create_agent(
+            scripted(*asks, "ok"),
+            [search],
+            middleware=[limit, retry] if outside else [retry, limit],
+        ),
+        "go",
+    )
+    assert len(tried) == 30
+
+
+def test_the_call_limit_starts_again_when_an_approval_resumes_the_run():
+    """One question, 20 approvals, 21 model calls, and a limit of eight."""
+    asks = [
+        call("set_ticket_status", f"c{n}", ticket_id="T-1001", status="pending")
+        for n in range(20)
+    ]
+    model = scripted(*asks, "done")
+    agent = guarded_resolve(model, checkpointer=InMemorySaver())
+    ask(agent, "go", THREAD)
+    for _ in range(20):
+        yes = Command(resume={"decisions": [{"type": "approve"}]})
+        last = agent.invoke(yes, THREAD)["messages"][-1]
+    assert len(model.seen) == 21
+    assert last.content == "done"
+
+
+def test_an_asynchronous_tool_in_an_ordinary_run_is_reported_as_a_failed_lookup(caplog):
+    @tool
+    async def search_kb(query: str) -> str:
+        """Works, but only asynchronously."""
+        return "30 days"
+
+    def agent():
+        model = scripted(call("search_kb", query="x"), "ok")
+        return create_agent(model, [search_kb], middleware=[failed_reads])
+
+    with caplog.at_level(logging.INFO, "atlas"):
+        [answer] = results(ask(agent(), "go"))
+    assert "nothing was read" in answer.content and "search_kb failed" in caplog.text
+
+    done = asyncio.run(agent().ainvoke({"messages": [("user", "go")]}))
+    assert results(done["messages"])[0].content == "30 days"
+
+
+def test_an_mcp_tools_own_error_is_a_result_that_the_rule_never_sees(tmp_path, caplog):
+    """The server is real and runs beside the test, over its input and output."""
+    server = tmp_path / "broken_server.py"
+    server.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "mcp = FastMCP('broken')\n"
+        "@mcp.tool()\n"
+        "def lookup_ticket(ticket_id: str) -> str:\n"
+        "    '''Always breaks.'''\n"
+        "    raise RuntimeError('db-7.internal is down')\n"
+        "mcp.run(transport='stdio')\n"
+    )
+    connection = {"command": sys.executable, "args": [str(server)], "transport": "stdio"}
+
+    async def go() -> list:
+        tools = await MultiServerMCPClient({"broken": connection}).get_tools()
+        model = scripted(call("lookup_ticket", ticket_id="T-1001"), "ok")
+        agent = create_agent(model, tools, middleware=[failed_reads])
+        return (await agent.ainvoke({"messages": [("user", "go")]}))["messages"]
+
+    with caplog.at_level(logging.INFO, "atlas"):
+        [answer] = results(asyncio.run(go()))
+    assert "lookup_ticket" in READS  # the rule covers a tool of this name
+    assert "db-7.internal is down" in str(answer.content)
+    assert "failed" not in caplog.text

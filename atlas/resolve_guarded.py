@@ -27,7 +27,7 @@ from atlas.middleware import (
 )
 
 RULES = [
-    call_limit,  # at most eight model calls for one question
+    call_limit,  # at most eight model calls in one run
     pii,  # ahead of whatever reads the conversation
     summarizer,
     approval,  # outside the gate, so the gate sees what will really run
