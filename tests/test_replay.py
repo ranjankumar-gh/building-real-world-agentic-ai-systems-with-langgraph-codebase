@@ -52,7 +52,11 @@ def test_the_first_run_pauses_at_the_approval_gate():
     assert snapshot.values["route"] == "refund"
 
 
-def test_a_refund_fixture_without_a_ticket_raises_at_the_gate():
+def test_a_refund_fixture_without_a_ticket_goes_to_a_person():
+    """Until Chapter 11's v1.3 it raised a KeyError at the gate."""
     fixture_graph = build_graph(model=ScriptedModel([AIMessage(content="refund")]))
-    with pytest.raises(KeyError, match="ticket"):
-        fixture_graph.invoke({"messages": [{"role": "user", "content": "x"}]}, config)
+    out = fixture_graph.invoke(
+        {"messages": [{"role": "user", "content": "x"}]}, config
+    )
+    assert fixture_graph.get_state(config).next == ()
+    assert out["ticket"]["status"] == "escalated"
