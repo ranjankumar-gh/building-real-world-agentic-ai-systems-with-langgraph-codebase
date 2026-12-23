@@ -42,8 +42,9 @@ _KB: dict[str, str] = {
 }
 
 
-class KnowledgeBaseUnavailable(RuntimeError):
-    """Raised when the KB backend cannot be reached."""
+class KnowledgeBaseUnavailable(Exception):
+    """The backend can't be reached. Straight from Exception, so that LangGraph's
+    default policy repeats it; it gives up on a RuntimeError (Chapter 4)."""
 
 
 class KnowledgeBaseBusy(Exception):

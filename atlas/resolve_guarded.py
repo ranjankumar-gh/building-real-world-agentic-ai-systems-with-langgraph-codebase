@@ -11,6 +11,7 @@ model: `python -m atlas.resolve_guarded`. The tests put a scripted model in its 
 from collections.abc import Sequence
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -19,8 +20,10 @@ from langgraph.graph.state import CompiledStateGraph
 from atlas.agent import RESOLVE_PROMPT, RESOLVE_TOOLS, model
 from atlas.middleware import (
     AuthorityGate,
+    StopWhenUnsure,
     approval,
     call_limit,
+    failed_changes,
     failed_reads,
     pii,
     summarizer,
@@ -35,19 +38,23 @@ RULES = [
     failed_reads,  # next to the tools, so it answers only for their failures
 ]
 
+# Chapter 10: a change that fails is answered, and the run ends with a person.
+CAREFUL_RULES = [StopWhenUnsure(), *RULES, failed_changes]
+
 
 def guarded_resolve(
     model: BaseChatModel = model,
     tools: Sequence[BaseTool] = RESOLVE_TOOLS,
     checkpointer: BaseCheckpointSaver | None = None,
+    rules: Sequence[AgentMiddleware] = RULES,
 ) -> CompiledStateGraph:
     """Resolve with its rules. The pause for approval needs a checkpointer to
-    resume, which Chapter 9 introduces."""
+    resume, which Chapter 9 introduces. Chapter 10 passes `CAREFUL_RULES`."""
     return create_agent(
         model=model,
         tools=tools,
         system_prompt=RESOLVE_PROMPT,
-        middleware=RULES,
+        middleware=rules,
         checkpointer=checkpointer,
     )
 

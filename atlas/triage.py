@@ -49,10 +49,11 @@ class TriageResult(BaseModel):
 
 
 TRIAGE_PROMPT = (
-    "You are the triage step for Atlas. Decide where the conversation goes "
-    "next. Choose 'retrieve' for factual questions, 'answer' for simple "
-    "replies, 'escalate' when a human is needed, and 'refund' when the "
-    "customer asks for money back on a ticket."
+    "Decide what happens to the customer's newest message. "
+    "Choose 'answer' only for thanks, a greeting, or a goodbye. "
+    "Choose 'retrieve' for any question a help article could answer. "
+    "Choose 'refund' only if they ask for their money back on a ticket. "
+    "Choose 'escalate' if they ask for a person, or if none of those fits."
 )
 
 # The step tries three times, so the client under it doesn't. `max_tokens` covers

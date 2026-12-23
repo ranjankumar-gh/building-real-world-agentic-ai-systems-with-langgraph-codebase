@@ -234,7 +234,7 @@ def test_without_the_anonymizer_the_same_turn_exports_the_address(
 def test_an_exception_that_quotes_the_address_is_masked_in_the_span(
     langsmith_api, monkeypatch
 ):
-    """A failed run's `error` field holds the message and the traceback."""
+    """A failed step's `error` field holds the message and the traceback."""
     client = configure_tracing("dev")
     graph = _production_graph(monkeypatch)
 
@@ -242,8 +242,7 @@ def test_an_exception_that_quotes_the_address_is_masked_in_the_span(
         raise ValueError(f"cannot classify a turn from {ADDRESS}")
 
     monkeypatch.setattr(graph_module, "classify", refuse)
-    with pytest.raises(ValueError, match="cannot classify"):
-        _run(graph, "invoke")
+    _run(graph, "invoke")  # Chapter 10's handler passes the customer to a person
     sent = _sent(langsmith_api, client)
 
     assert b"cannot classify a turn from [REDACTED_EMAIL]" in sent

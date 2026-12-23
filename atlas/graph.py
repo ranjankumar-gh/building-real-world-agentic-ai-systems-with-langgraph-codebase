@@ -70,7 +70,10 @@ forbade side-effecting nodes ("don't retry side-effecting nodes" meant "earn
 the retry via idempotency first," not "never retry") plus an `error_handler`
 (`refund_failed`) that compensates by routing to `escalate` once the retry
 policy stops (attempts exhausted, or an exception `retry_on` does not
-cover). `ALLOWED_ROUTES` grows to include `"refund"`. The idempotency key
+cover). Triage and the search carry `hand_over` for the same reason: when their
+tries run out, the customer is told and passed to a person. The chapter's own
+graph, before the later chapters' steps, is in atlas/graph_refund.py.
+`ALLOWED_ROUTES` grows to include `"refund"`. The idempotency key
 and the idempotent operation itself live in `atlas/effects.py`, isolated
 from the graph so the side-effecting code is testable on its own -
 `refund_already_done` is the additive-migration-safe read
@@ -199,6 +202,7 @@ from atlas.audit import approval_on_record, charged_rows, record_approval
 from atlas.auth import role_of
 from atlas.context import BUDGET, select_docs, trim_history
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
+from atlas.graph_refund import hand_over
 from atlas.helpers import compose_answer, search_kb
 from atlas.memory import profile_ns, relevant_memories
 from atlas.naive import ChatModel
@@ -545,9 +549,7 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
             "approval_key": approval.get("audit_key"),
         }
         earlier = (
-            charged_rows(
-                runtime.store, customer_id, thread=thread_id, ticket=ticket.get("id")
-            )
+            charged_rows(runtime.store, customer_id, ticket=ticket.get("id"))
             if refusal is None and runtime.store is not None
             else []
         )  # <7>
@@ -561,7 +563,7 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
                 goto="escalate",
             )
         try:
-            out = refund({**state, "ticket": {**ticket, "amount": amount}}, config)
+            out = refund({**state, "ticket": {**ticket, "amount": amount}})
         except RefundRefused as exc:  # <8>
             _audit(runtime, config, customer_id,
                    {**row, "outcome": f"provider refused: {exc}"}, event="refund")
@@ -666,12 +668,12 @@ def row_refusal(record: dict | None, ticket: dict, thread_id: str | None) -> str
 #    identity. One charge per row: an approval that already has a "charged"
 #    row authorizes nothing more. The refusal goes in a message, not
 #    `error`: the gate may be refusing in the same step.
-# 7. The provider dedupes on thread + ticket, so a second approval on this
-#    thread for this ticket can never move money again. At the same amount
-#    (a fork re-approving what was charged) the row says "replayed", with
+# 7. The provider dedupes on the ticket, so a second approval for it, on this
+#    thread or another, can never move money again. At the same amount
+#    (a fork, or another conversation, re-approving what was charged) the row says "replayed", with
 #    the amount actually charged, and a reader summing "charged" rows counts
 #    the money once. At a different amount it is refused and escalated:
-#    the provider would replay the earlier charge, not the one approved.
+#    the provider refuses a known name that asks for another amount.
 # 8. The provider's cap (`RefundRefused`) can never succeed on retry, so the
 #    node compensates on the spot with `refund_failed`, the same result the
 #    error handler gives a `RefundError` once its retries run out.
@@ -679,26 +681,28 @@ def row_refusal(record: dict | None, ticket: dict, thread_id: str | None) -> str
 #    would be a money movement the audit log cannot account for.
 
 
-def refund(state: AtlasState, config: RunnableConfig) -> dict:
+def refund(state: AtlasState) -> dict:
     """Atlas's first crossing of the checkpoint membrane. The idempotency
-    key is derived from durable state (`thread_id` + `ticket_id`), so a
-    retry or a resume recomputes the SAME key and `charge_refund` dedupes at
-    the backend instead of charging twice. The amount comes from state, so
+    key names the job, the ticket's refund, so a retry, a resume, or another
+    conversation about the ticket asks for the SAME refund and `charge_refund`
+    answers with the first result instead of paying twice. The amount comes from state, so
     an approver's edit at the Chapter 11 gate is what gets charged."""
     ticket_id = state["ticket"]["id"]
     amount = state["ticket"]["amount"]  # read from state, not the backend
-    thread_id = config["configurable"]["thread_id"]
-    key = idempotency_key(thread_id, ticket_id)
+    key = idempotency_key(ticket_id)
     result = charge_refund(key, ticket_id, amount)  # safe to re-run: keyed
     return {"messages": [AIMessage(result)], "refund_done": True}
 
 
 def refund_failed(state: AtlasState) -> Command:
-    # Compensation routes to a human and records the failure. If this
-    # reversed a prior action, that reversal would need its own
-    # idempotency key - compensation is a side effect too.
+    # No receipt, so nobody here can say whether the refund was made. It says
+    # that much to the customer, and a person looks the refund up by its key.
+    sorry = "I couldn't confirm your refund, so a person will check it."
     return Command(
-        update={"error": "refund failed; needs manual review"},
+        update={
+            "error": "refund not confirmed; needs manual review",
+            "messages": [AIMessage(sorry)],
+        },
         goto="escalate",
     )
 
@@ -792,6 +796,8 @@ def _make_builder(
         # that judgement with a whitelist of one, and a 429 arrives as
         # anthropic.RateLimitError, which is not a ConnectionError.
         retry_policy=RetryPolicy(max_attempts=3),
+        # Chapter 10: a model that stays busy hands the customer to a person.
+        error_handler=hand_over,
     )
     b.add_node(
         "retrieve",
@@ -803,6 +809,7 @@ def _make_builder(
         # the default predicate also retries a knowledge-base 5xx and a
         # provider SDK error, which that whitelist of one would decline.
         retry_policy=RetryPolicy(max_attempts=3),
+        error_handler=hand_over,  # Chapter 10: a search that stays busy
     )
     b.add_node("answer", resolve_node)  # the seam: defaults to the model-free stub
     b.add_node("escalate", escalate)

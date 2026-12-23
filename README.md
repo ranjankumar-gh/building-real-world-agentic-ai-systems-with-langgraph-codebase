@@ -55,13 +55,14 @@ without one - they are not required for the rest of the suite to pass.
   `.setup()` is a migration, so `run_durable` never calls it. On Windows the script also selects a
   selector event loop, because psycopg's async driver refuses the default `ProactorEventLoop`;
   your own code calling `run_durable` there needs the same two lines.
-- **Chapter 10, Durable Execution, Long-Running Workflows, and State Migration.** Atlas's first
-  crossing of the checkpoint membrane: `atlas/effects.py` (new) holds the stable idempotency key
-  and the idempotent `charge_refund` operation; `atlas/graph.py`'s `refund` node calls them and
-  carries a `retry_policy` plus an `error_handler` (`refund_failed`) that compensates by routing to
-  `escalate`. `atlas/state.py` adds `refund_done` additively. No external service or skip guard is
-  needed - everything runs against the seeded, in-memory refund/ticket backends already in the
-  repo.
+- **Chapter 10, Durable Execution, Long-Running Workflows, and State Migration.** The chapter's own
+  code is `atlas/graph_refund.py`: Chapter 9's Atlas with a refund that's safe to repeat, a way out
+  for a step that keeps failing, and a limit on how often a run is carried on. `atlas/effects.py`
+  holds the refund's name, made from the ticket alone, and a stand-in for the refund service. The
+  finished agent in `atlas/graph.py` uses the same name and puts Chapter 11's approval in front.
+  `CAREFUL_RULES` in `atlas/resolve_guarded.py` answers a failed change with "Nobody knows whether
+  this was done." and ends the run. Nothing here needs an external service. The tests that kill a
+  program need `ATLAS_POSTGRES_TEST_DSN`, as in Chapter 9, and are skipped without it.
 - **Chapter 22, Deployment and Scaling.** `langgraph up` comes from the separate `langgraph-cli`
   package, which is NOT a dependency of this repo and which `uv sync` does not install. Install it
   as a tool: `uv tool install langgraph-cli`. Note that the `pip install langgraph-cli` form in the

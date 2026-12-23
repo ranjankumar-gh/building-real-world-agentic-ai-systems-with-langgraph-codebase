@@ -28,6 +28,8 @@ Each rule covers every model call or every tool call, so it lives here and not i
   exactly as it leaves one it never paused on, so without the record the gate
   could not tell them apart.
 - `failed_reads` turns a failed lookup into an error the model can read.
+- `failed_changes` and `StopWhenUnsure` (Chapter 10) do the same for a failed
+  change, except that the run then ends and a person takes over.
 
 List order is nesting order (first = outermost). `approval` sits outside the gate
 so that the gate logs and checks the arguments a reviewer edited in, which
@@ -61,9 +63,10 @@ from langchain.agents.middleware import (
     SummarizationMiddleware,
     ToolCallRequest,
     ToolErrorMiddleware,
+    hook_config,
 )
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
@@ -208,3 +211,38 @@ class RecordingApproval(HumanInTheLoopMiddleware):
 approval = RecordingApproval(
     interrupt_on={"set_ticket_status": True},  # pause before this tool runs
 )
+
+
+# --- A failed change: nobody knows whether it was made. ----------------------
+# Chapter 10. `failed_reads` leaves a failed change to end the run, with its call
+# unanswered in the saved conversation. These two rules answer the call truthfully
+# and end the run themselves, before the model can choose what to do next. They
+# cover a tool that fails while the program lives. A killed program still leaves
+# the call open, and carrying on makes the change again.
+UNSURE = "Nobody knows whether this was done."
+
+
+def say_nobody_knows(exc: Exception, request: ToolCallRequest) -> str:
+    log.error("%s: no answer", request.tool_call["name"], exc_info=exc)
+    return UNSURE
+
+
+class FailedChanges(ToolErrorMiddleware):
+    """An agent takes one rule of each name, and `failed_reads` has the other."""
+
+
+failed_changes = FailedChanges(say_nobody_knows, tools=["set_ticket_status"])
+
+
+class StopWhenUnsure(AgentMiddleware):
+    """End the run after such an answer, and say that a person will check."""
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
+        for message in reversed(state["messages"]):
+            if not isinstance(message, ToolMessage):
+                return None  # past the newest results, and none of them was unsure
+            if message.content == UNSURE:
+                sorry = "I couldn't confirm that change, so a person will check it."
+                return {"messages": [AIMessage(sorry)], "jump_to": "end"}
+        return None

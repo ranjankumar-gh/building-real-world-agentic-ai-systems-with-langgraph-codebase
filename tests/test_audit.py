@@ -414,7 +414,7 @@ def test_an_over_cap_charge_routes_to_refund_failed(charged):
 
     assert charged == []
     assert out.get("refund_done") is not True
-    assert out["error"] == "refund failed; needs manual review"
+    assert out["error"] == "refund not confirmed; needs manual review"
     [row] = _rows(g, event="refund")
     assert row["by"] == "lead-3" and row["outcome"].startswith("provider refused")
 
@@ -845,7 +845,7 @@ def test_a_charge_clears_a_stale_error(charged):
     config = _cfg("srv-stale-error", LEAD)
     _start(g, config, {**TICKET, "amount": 60.0})
     out = g.invoke(approve(shown={**SHOWN, "amount": 60.0}), config)
-    assert out["error"] == "refund failed; needs manual review"
+    assert out["error"] == "refund not confirmed; needs manual review"
 
     _start(g, config)
     out = g.invoke(approve(), config)
@@ -892,11 +892,11 @@ def test_other_bypass_shapes_still_charge_nothing(charged, probe):
 # --- Chapter 10's cap is cumulative per ticket; a re-approval cannot re-price
 
 
-def test_two_threads_cannot_refund_more_than_was_paid_in_total(monkeypatch):
+def test_two_threads_about_one_ticket_refund_it_once(monkeypatch):
     """With the real seeded provider: T-1001 was paid 49. A lead
-    genuinely approves $30 on each of two threads. The idempotency key is
-    per thread, so the provider sees two refunds; the cumulative cap
-    refuses the second, and the node compensates with refund_failed."""
+    genuinely approves $30 on each of two threads. The idempotency key names
+    the ticket, so the provider answers the second with the first receipt,
+    and the audit row says it was a replay."""
     from atlas import effects  # conftest gives each test the seeded provider
 
     monkeypatch.setattr(graph_module, "charge_refund", effects.charge_refund)
@@ -912,13 +912,12 @@ def test_two_threads_cannot_refund_more_than_was_paid_in_total(monkeypatch):
         outs.append(g.invoke(approve(shown={**SHOWN, "amount": 30.0}), config))
 
     assert outs[0]["refund_done"] is True
-    assert outs[1].get("refund_done") is not True
-    assert outs[1]["error"] == "refund failed; needs manual review"
+    assert outs[1]["refund_done"] is True
+    assert outs[0]["messages"][-1].content == outs[1]["messages"][-1].content
     assert effects._REFUNDS["T-1001"]["refunded"] == 30.0
     assert [r[3] for r in _refund_rows(g, "C-90")] == [
         "charged",
-        "provider refused: 30.00 plus 30.00 already refunded exceeds the "
-        "original 49.00",
+        "replayed: already charged",
     ]
 
 

@@ -855,7 +855,7 @@ def test_refund_already_done_reads_true_once_the_refund_node_has_run():
 def test_refund_computes_a_stable_key_and_returns_a_message_plus_refund_done(
     monkeypatch,
 ):
-    """The node reads ticket_id + thread_id, calls the idempotent operation,
+    """The node names the job after the ticket, calls the idempotent operation,
     and records `refund_done` in state so the rest of the graph can see the
     membrane was crossed."""
     seen_keys = []
@@ -867,17 +867,16 @@ def test_refund_computes_a_stable_key_and_returns_a_message_plus_refund_done(
     monkeypatch.setattr(graph_module, "charge_refund", _fake_charge)
 
     state = _state(ticket={"id": "T-1001", "amount": 49.0})
-    config = {"configurable": {"thread_id": "thread-refund-1"}}
 
-    delta = refund(state, config)
+    delta = refund(state)
 
-    assert seen_keys == [("refund:thread-refund-1:T-1001", "T-1001", 49.0)]
+    assert seen_keys == [("refund:T-1001", "T-1001", 49.0)]
     assert delta["refund_done"] is True
     assert isinstance(delta["messages"][0], AIMessage)
     assert delta["messages"][0].content == "Refund issued for T-1001."
 
 
-def test_refund_recomputes_the_same_key_across_two_calls_on_the_same_thread_and_ticket(
+def test_refund_recomputes_the_same_key_across_two_calls_for_one_ticket(
     monkeypatch,
 ):
     """The whole point of a stable key: a retry or a resume recomputes it
@@ -892,10 +891,9 @@ def test_refund_recomputes_the_same_key_across_two_calls_on_the_same_thread_and_
     )
 
     state = _state(ticket={"id": "T-1001", "amount": 49.0})
-    config = {"configurable": {"thread_id": "thread-refund-resume"}}
 
-    refund(state, config)
-    refund(state, config)  # simulates a retry/resume of the same logical step
+    refund(state)
+    refund(state)  # simulates a retry/resume of the same logical step
 
     assert seen_keys == [seen_keys[0], seen_keys[0]]
 
@@ -907,9 +905,8 @@ def test_refund_failed_compensates_by_recording_the_error_and_routing_to_escalat
     result = refund_failed(_state())
 
     assert isinstance(result, Command)
-    assert result.update == {
-        "error": "refund failed; needs manual review"
-    }
+    assert result.update["error"] == "refund not confirmed; needs manual review"
+    assert "a person will check it" in result.update["messages"][0].content
     assert result.goto == "escalate"
 
 
@@ -985,7 +982,7 @@ def test_a_refund_that_keeps_failing_exhausts_retries_then_escalates_end_to_end(
 
     assert len(attempts) == 3  # max_attempts on the refund node's RetryPolicy
     assert result["ticket"] == {"status": "escalated"}
-    assert result["error"] == "refund failed; needs manual review"
+    assert result["error"] == "refund not confirmed; needs manual review"
 
 
 # --- Chapter 11: the approval gate ----------------------------------------
@@ -1207,7 +1204,7 @@ def test_a_resume_with_the_same_key_still_charges_once(monkeypatch):
     charged = dict(effects._LEDGER)
 
     # Re-run the refund node against the checkpointed state, same thread.
-    again = refund(graph.get_state(config).values, config)
+    again = refund(graph.get_state(config).values)
 
     assert again["messages"][0].content == "Refund of $240.00 issued for T-2401."
     assert effects._LEDGER == charged  # no second entry, no second charge
@@ -1242,7 +1239,7 @@ def test_an_amount_above_the_original_is_refused_and_escalates_end_to_end(
     assert attempts == [4900.0]  # deterministic refusal: not retried
     assert result.get("refund_done") is not True
     assert result["ticket"] == {"status": "escalated"}
-    assert result["error"] == "refund failed; needs manual review"
+    assert result["error"] == "refund not confirmed; needs manual review"
     assert effects._REFUNDS["T-0049"]["status"] == "pending"
 
 
