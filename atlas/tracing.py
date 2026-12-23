@@ -38,7 +38,8 @@ from langsmith.client import TracingMode
 from atlas.middleware import EMAIL_PATTERN
 
 mask_email = create_anonymizer(
-    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}]  # <1>
+    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}],  # <1>
+    max_depth=1000,  # the default, 10, sends deeper strings unmasked
 )
 
 
