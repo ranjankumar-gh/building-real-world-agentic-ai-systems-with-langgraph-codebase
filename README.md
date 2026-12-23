@@ -42,7 +42,8 @@ without one - they are not required for the rest of the suite to pass.
 
 ### Chapter-specific notes
 
-- **Chapter 9, Persistence and Checkpointing.** `atlas/graph.py`'s `graph` now compiles onto
+- **Chapter 9, Persistence and Checkpointing.** The chapter's own code is `atlas/graph_saved.py`: Chapter 7's graph with
+  somewhere to save, and names made from the login and the chat. In the finished agent, `atlas/graph.py`'s `graph` now compiles onto
   `InMemorySaver` for tests/dev; `atlas/graph.py`'s `run_durable` compiles the same graph onto
   `AsyncPostgresSaver` for production, needing the `langgraph-checkpoint-postgres` package with
   psycopg's `binary` extra (`uv add "langgraph-checkpoint-postgres" "psycopg[binary,pool]"` -
