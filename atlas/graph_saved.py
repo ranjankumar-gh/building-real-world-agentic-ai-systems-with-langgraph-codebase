@@ -34,7 +34,7 @@ def conversation(customer_id: str, chat_id: str) -> dict:
 def standing(snapshot: StateSnapshot) -> Literal["paused", "unfinished", "finished"]:
     """What a saved conversation is waiting for, if anything."""
     if snapshot.interrupts:
-        return "paused"  # a person owes it an answer
+        return "paused"  # it asked a person something
     if snapshot.next:
         return "unfinished"  # it died, or it is still running somewhere
     return "finished"

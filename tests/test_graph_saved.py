@@ -17,12 +17,13 @@ from typing import Annotated, Any, TypedDict
 
 import pytest
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import RemoveMessage, ToolMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.errors import EmptyInputError
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from atlas import graph_triage
@@ -345,6 +346,48 @@ def test_a_result_written_after_the_next_question_is_too_late() -> None:
     assert [m.type for m in saved] == ["human", "human", "ai"]
 
 
+def test_an_answered_question_still_reads_as_a_pause_if_its_step_then_fails() -> None:
+    answers, broken = [], [True]
+
+    def asks(state: Log) -> dict:
+        answers.append(interrupt("Shall I?"))
+        if broken[0]:
+            raise ConnectionError("down")
+        return {"log": answers[-1:]}
+
+    builder = StateGraph(Log)
+    builder.add_node("asks", asks)
+    builder.add_edge(START, "asks")
+    builder.add_edge("asks", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    graph.invoke({"log": []}, on("t"))
+    with pytest.raises(ConnectionError):
+        graph.invoke(Command(resume="yes"), on("t"))
+    assert standing(graph.get_state(on("t"))) == "paused"  # though it was answered
+
+    broken[0] = False
+    assert graph.invoke(None, on("t"))["log"] == ["yes"]  # the saved answer
+    assert answers == ["yes", "yes"]
+    assert standing(graph.get_state(on("t"))) == "finished"
+
+
+@pytest.mark.parametrize("as_node", [None, "tools"])
+def test_a_note_ends_a_pause_only_if_it_is_written_as_the_tools_step(as_node) -> None:
+    change = Change()
+    note = ToolMessage("A person said no.", tool_call_id="c1")
+    change.agent.update_state(on("t"), {"messages": [note]}, as_node=as_node)
+    change.agent.invoke(None, on("t"))
+    snapshot = change.agent.get_state(on("t"))
+    assert not change.ran
+    if as_node:
+        assert standing(snapshot) == "finished"
+        assert snapshot.values["messages"][-1].text == "Hello again."
+    else:
+        assert standing(snapshot) == "paused"
+        asked = snapshot.interrupts[0].value["action_requests"]
+        assert [a["name"] for a in asked] == ["set_ticket_status"]  # the same call
+
+
 def test_a_pause_holds_the_tool_and_its_arguments() -> None:
     pause = Change().agent.get_state(on("t")).interrupts[0].value
     assert pause["action_requests"][0]["name"] == "set_ticket_status"
@@ -462,6 +505,41 @@ def test_run_context_is_not_saved() -> None:
     graph = builder.compile(checkpointer=saver)
     result = graph.invoke({"log": []}, on("t"), context={"api_key": "sk-invented"})
     assert result["log"] == [1] and "sk-invented" not in _stored(saver)
+
+
+def test_carrying_on_without_the_context_gives_the_step_none() -> None:
+    seen, broken = [], [True]
+
+    def reads(state: Log, runtime: Runtime) -> dict:
+        seen.append(runtime.context)
+        if broken[0]:
+            raise ConnectionError("down")
+        return {"log": ["done"]}
+
+    builder = StateGraph(Log, context_schema=dict)
+    builder.add_node("reads", reads)
+    builder.add_edge(START, "reads")
+    builder.add_edge("reads", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    for key in ("with", "without"):
+        with pytest.raises(ConnectionError):
+            graph.invoke({"log": []}, on(key), context={"key": "k"})
+    broken[0] = False
+    graph.invoke(None, on("with"), context={"key": "k"})
+    graph.invoke(None, on("without"))
+    assert seen[2:] == [{"key": "k"}, None]
+
+
+@pytest.mark.parametrize(("same_id", "left"), [(True, 1), (False, 2)])
+def test_masking_replaces_a_message_only_under_its_own_id(route, same_id, left) -> None:
+    route["route"] = "escalate"
+    atlas = saved_atlas(InMemorySaver())
+    [first] = atlas.invoke(ask(f"I'm {ADDRESS}"), on("t"))["messages"]
+    masked = HumanMessage(redact_email(first.text), id=first.id if same_id else None)
+    atlas.update_state(on("t"), {"messages": [masked]}, as_node="escalate")
+    texts = [m.text for m in atlas.get_state(on("t")).values["messages"]]
+    assert len(texts) == left
+    assert any(ADDRESS in text for text in texts) is not same_id
 
 
 class Anything(TypedDict):
