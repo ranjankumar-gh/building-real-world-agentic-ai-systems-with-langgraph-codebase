@@ -17,7 +17,7 @@ from langchain.agents.middleware import (
     ModelResponse,
     SummarizationMiddleware,
 )
-from langchain_anthropic.chat_models import _format_messages
+from langchain_anthropic import ChatAnthropic
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -192,7 +192,9 @@ def test_reference_reaches_the_model_after_the_summarizer_and_the_budget() -> No
     assert count_tokens_approximately(rest) <= 300  # the slice is the history's
     out = agent.invoke({"messages": state["messages"], "reference": "R"})
     assert len(out["messages"]) < len(state["messages"])  # the summarizer fired
-    anthropic_system, turns = _format_messages(received)
+    chat = ChatAnthropic(model="claude-sonnet-4-6", api_key="not-a-real-key")
+    payload = chat._get_request_payload(received)  # built, never sent
+    anthropic_system, turns = payload["system"], payload["messages"]
     assert isinstance(anthropic_system, str) and "Orders ship" in anthropic_system
     assert turns[0]["role"] == "user"
     assert [m.content for m in delta["messages"]] == ["resolved"]

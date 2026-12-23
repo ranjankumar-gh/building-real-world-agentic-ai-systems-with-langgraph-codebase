@@ -11,8 +11,8 @@ import sys
 from importlib.metadata import version
 
 EXPECTED = {
-    "langgraph": "1.2.6",
-    "langchain": "1.3.0",
+    "langgraph": "1.3.6",
+    "langchain": "1.7.1",
 }
 
 

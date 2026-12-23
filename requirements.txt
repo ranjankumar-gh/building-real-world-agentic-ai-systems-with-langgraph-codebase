@@ -2,15 +2,16 @@
 #    uv export --format requirements-txt --no-hashes --frozen --no-emit-project --offline
 agentevals==0.0.9
     # via atlas
-annotated-types==0.7.0
+annotated-types==0.8.0
     # via pydantic
-anthropic==0.116.0
+anthropic==2.25.0
     # via langchain-anthropic
-anyio==4.14.1
+anyio==4.16.0
     # via
     #   anthropic
     #   google-genai
     #   httpx
+    #   httpx2
     #   langsmith
     #   mcp
     #   openai
@@ -20,95 +21,105 @@ attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
-bracex==3.0
+bracex==3.2.4 ; python_full_version < '3.11.5'
     # via wcmatch
-certifi==2026.6.17
+bracex==3.4 ; python_full_version >= '3.11.5'
+    # via wcmatch
+certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
+    #   langchain-core
+    #   langchain-openai
     #   requests
-cffi==2.1.0 ; platform_python_implementation != 'PyPy'
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
     # via cryptography
-charset-normalizer==3.4.9
+charset-normalizer==3.5.3
     # via requests
-click==8.4.2 ; sys_platform != 'emscripten'
+click==8.5.1 ; sys_platform != 'emscripten'
     # via uvicorn
 colorama==0.4.6 ; sys_platform == 'win32'
-    # via
-    #   click
-    #   pytest
-    #   tqdm
-cryptography==49.0.0
+    # via pytest
+cryptography==51.0.1
     # via
     #   google-auth
     #   pyjwt
-deepagents==0.6.3
+deepagents==0.7.56
     # via atlas
 distro==1.9.0
     # via
-    #   anthropic
     #   google-genai
     #   langsmith
-    #   openai
 docstring-parser==0.18.0
     # via anthropic
 dydantic==0.0.8
     # via trustcall
 filetype==1.2.0
     # via langchain-google-genai
-google-auth==2.55.2
+google-auth==2.63.7
     # via google-genai
-google-genai==2.11.0
+google-genai==3.12.0
     # via langchain-google-genai
 h11==0.16.0
     # via
     #   httpcore
+    #   httpcore2
     #   uvicorn
 httpcore==1.0.9
     # via httpx
-httpx==0.28.1
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
+    # via httpx2
+httpx==0.29.0
+    # via
+    #   langchain-core
+    #   langgraph-sdk
+    #   mcp
+httpx-sse==0.4.3
+    # via mcp
+httpx2==2.18.1
     # via
     #   anthropic
     #   google-genai
-    #   langgraph-sdk
     #   langsmith
-    #   mcp
     #   openai
-httpx-sse==0.4.3
-    # via mcp
-idna==3.18
+httpx2-jsfetch==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten'
+    # via httpx2
+idna==3.22
     # via
     #   anyio
     #   httpx
+    #   httpx2
     #   requests
-iniconfig==2.3.0
+iniconfig==2.3.1
     # via pytest
-jiter==0.16.0
+jiter==0.21.0
     # via
     #   anthropic
     #   openai
-jsonpatch==1.33
+jsonpatch==1.49
     # via
     #   langchain-core
     #   trustcall
-jsonpointer==3.1.1
-    # via jsonpatch
+jsonpointer==3.12
+    # via
+    #   jsonpatch
+    #   langchain-core
 jsonschema==4.26.0
     # via mcp
 jsonschema-specifications==2025.9.1
     # via jsonschema
-langchain==1.3.0
+langchain==1.7.1
     # via
     #   atlas
     #   deepagents
     #   langmem
     #   openevals
-langchain-anthropic==1.4.8
+langchain-anthropic==1.9.3
     # via
     #   atlas
     #   deepagents
     #   langmem
-langchain-core==1.4.9
+langchain-core==1.9.6
     # via
     #   deepagents
     #   langchain
@@ -121,92 +132,99 @@ langchain-core==1.4.9
     #   langgraph-prebuilt
     #   langgraph-sdk
     #   langmem
-langchain-google-genai==4.2.7
+    #   openevals
+langchain-google-genai==4.6.1
     # via deepagents
-langchain-mcp-adapters==0.3.0
+langchain-mcp-adapters==0.3.2
     # via atlas
-langchain-openai==1.3.4
+langchain-openai==1.8.11
     # via
     #   langmem
     #   openevals
-langchain-protocol==0.0.18
+langchain-protocol==0.0.22
     # via
     #   langchain-core
     #   langgraph-sdk
-langgraph==1.2.6
+langgraph==1.3.6
     # via
     #   atlas
+    #   deepagents
     #   langchain
     #   langmem
     #   trustcall
-langgraph-checkpoint==4.1.1
+langgraph-checkpoint==4.4.2
     # via
     #   langgraph
     #   langgraph-checkpoint-postgres
     #   langgraph-prebuilt
     #   langmem
-langgraph-checkpoint-postgres==3.1.0
+langgraph-checkpoint-postgres==3.3.0
     # via atlas
-langgraph-prebuilt==1.1.0
+langgraph-prebuilt==1.2.0
     # via langgraph
-langgraph-sdk==0.4.2
+langgraph-sdk==0.4.17
     # via
     #   atlas
     #   langgraph
 langmem==0.0.30
     # via atlas
-langsmith==0.10.0
+langsmith==0.18.2
     # via
     #   atlas
     #   deepagents
     #   langchain-core
     #   langmem
     #   openevals
-markdown-it-py==4.2.0
+markdown-it-py==4.4.0
     # via rich
-mcp==1.28.1
+mcp==1.30.0
     # via
     #   atlas
     #   langchain-mcp-adapters
 mdurl==0.1.2
     # via markdown-it-py
-openai==2.44.0
-    # via langchain-openai
-openevals==0.2.0
-    # via
-    #   agentevals
-    #   atlas
-orjson==3.11.9
+meteorjson==3.13.0
     # via
     #   langgraph-checkpoint-postgres
     #   langgraph-sdk
     #   langsmith
-ormsgpack==1.12.2
-    # via langgraph-checkpoint
-packaging==26.2
+openai==3.76.1
+    # via langchain-openai
+openevals==0.2.6
     # via
+    #   agentevals
+    #   atlas
+opentelemetry-api==1.46.2
+    # via anthropic
+orjson==3.13.0
+    # via atlas
+ormsgpack==1.13.1
+    # via langgraph-checkpoint
+packaging==26.4
+    # via
+    #   deepagents
     #   langchain-core
     #   langsmith
     #   pytest
-pluggy==1.6.0
+pluggy==1.7.0
     # via pytest
-psycopg==3.3.4
+psycopg==3.3.10
     # via
     #   atlas
     #   langgraph-checkpoint-postgres
-psycopg-binary==3.3.4 ; implementation_name != 'pypy'
+psycopg-binary==3.3.10 ; implementation_name != 'pypy'
     # via psycopg
-psycopg-pool==3.3.1
+psycopg-pool==3.3.4
     # via
     #   langgraph-checkpoint-postgres
     #   psycopg
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via pyasn1-modules
 pyasn1-modules==0.4.2
     # via google-auth
-pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
     # via cffi
-pydantic==2.13.4
+pydantic==2.14.4
     # via
     #   anthropic
     #   dydantic
@@ -220,30 +238,30 @@ pydantic==2.13.4
     #   mcp
     #   openai
     #   pydantic-settings
-pydantic-core==2.46.4
+pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.14.2
+pydantic-settings==2.16.4
     # via mcp
-pygments==2.20.0
+pygments==2.21.1
     # via
     #   pytest
     #   rich
-pyjwt==2.13.0
+pyjwt==2.15.1
     # via mcp
-pytest==9.1.1
-python-dotenv==1.2.2
+pytest==9.2.0
+python-dotenv==1.2.4
     # via pydantic-settings
-python-multipart==0.0.32
+python-multipart==0.0.37
     # via mcp
 pywin32==312 ; sys_platform == 'win32'
     # via mcp
-pyyaml==6.0.3
+pyyaml==6.0.5
     # via langchain-core
 referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
-regex==2026.6.28
+regex==2026.12.19
     # via tiktoken
 requests==2.34.2
     # via
@@ -256,7 +274,7 @@ requests-toolbelt==1.0.0
     # via langsmith
 rich==15.0.0
     # via openevals
-rpds-py==2026.6.3
+rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
@@ -266,9 +284,9 @@ sniffio==1.3.1
     #   google-genai
     #   langsmith
     #   openai
-sse-starlette==3.4.5
+sse-starlette==4.0.1
     # via mcp
-starlette==1.3.1
+starlette==1.11.2
     # via
     #   mcp
     #   sse-starlette
@@ -276,55 +294,63 @@ tenacity==9.1.4
     # via
     #   google-genai
     #   langchain-core
-tiktoken==0.13.0
+tiktoken==0.14.0
     # via langchain-openai
-tqdm==4.68.4
-    # via openai
 trustcall==0.0.39
     # via langmem
+truststore==0.10.5 ; sys_platform != 'emscripten'
+    # via
+    #   anthropic
+    #   httpcore2
+    #   httpx2
 typing-extensions==4.16.0
     # via
     #   anthropic
     #   anyio
     #   google-genai
+    #   httpx2
     #   langchain-core
     #   langchain-mcp-adapters
     #   langchain-protocol
     #   langsmith
     #   mcp
     #   openai
+    #   opentelemetry-api
     #   psycopg
     #   psycopg-pool
     #   pydantic
     #   pydantic-core
+    #   pydantic-settings
     #   referencing
     #   starlette
     #   typing-inspection
-typing-inspection==0.4.2
+typing-inspection==0.4.5
     # via
     #   mcp
     #   pydantic
     #   pydantic-settings
-tzdata==2026.2 ; sys_platform == 'win32'
+tzdata==2026.6 ; sys_platform == 'win32'
     # via psycopg
-urllib3==2.7.0
+urllib3==2.8.1
     # via requests
-uuid-utils==0.16.2
+uuid-utils==1.3.0
     # via
     #   langchain-core
     #   langsmith
-uvicorn==0.51.0 ; sys_platform != 'emscripten'
+uvicorn==0.58.0 ; sys_platform != 'emscripten'
     # via mcp
-wcmatch==10.2.1
+wcmatch==13.0 ; python_full_version < '3.11.5'
     # via deepagents
-websockets==15.0.1
+wcmatch==13.0.2 ; python_full_version >= '3.11.5'
+    # via deepagents
+websockets==17.4
     # via
     #   google-genai
     #   langgraph-sdk
     #   langsmith
-xxhash==3.8.1
+xxhash==4.1.0
     # via
     #   langgraph
     #   langsmith
-zstandard==0.25.0
+zstandard==0.26.0
     # via langsmith

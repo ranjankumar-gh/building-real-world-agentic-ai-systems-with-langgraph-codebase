@@ -178,7 +178,7 @@ real_uv = pytest.mark.skipif(
     not os.environ.get("ATLAS_UV_CANDIDATE_TEST"),
     reason="opt-in: builds real uv environments (ATLAS_UV_CANDIDATE_TEST=1)",
 )
-CANDIDATE = os.environ.get("ATLAS_UV_CANDIDATE_VERSION", "1.2.8")  # a cached wheel
+CANDIDATE = os.environ.get("ATLAS_UV_CANDIDATE_VERSION", "1.3.5")  # a cached wheel
 NO_OP = ("python", "-c", "raise SystemExit(0)")
 
 
@@ -188,7 +188,7 @@ def offline_uv(monkeypatch):
     lock_before = (PROJECT_ROOT / "uv.lock").read_bytes()
     yield
     assert (PROJECT_ROOT / "uv.lock").read_bytes() == lock_before
-    assert importlib.metadata.version("langgraph") == "1.2.6"
+    assert importlib.metadata.version("langgraph") == "1.3.6"
 
 
 @real_uv
@@ -214,9 +214,9 @@ def test_the_candidate_runs_alone_in_its_own_environment(offline_uv):
 
 @real_uv
 def test_a_candidate_the_pins_cannot_resolve_is_refused(offline_uv):
-    """langgraph 1.0.8 is cached, but langchain 1.3.0 needs langgraph>=1.2:
+    """langgraph 1.0.8 is cached, but langchain 1.7.1 needs a later one:
     no environment is built, nothing runs, and the verdict is "do not
-    upgrade" - not a 1.0.8 layered over 1.2.6."""
+    upgrade" - not a 1.0.8 layered over 1.3.6."""
     assert check_candidate_upgrade("langgraph", "1.0.8", command=NO_OP) is False
 
 
@@ -258,7 +258,7 @@ def test_the_real_suite_fails_closed_without_langsmith(offline_uv, monkeypatch):
 @real_uv
 def test_the_overlay_this_check_does_not_use_would_mask_a_missing_module():
     """Why there is no `--with`: langgraph 1.0.8 has no `langgraph.callbacks`,
-    yet layered over the pinned 1.2.6 environment it still imports one, from
+    yet layered over the pinned 1.3.6 environment it still imports one, from
     the pin, because `langgraph` is a namespace package."""
     code = (
         "import importlib.metadata as m, langgraph.callbacks as c; "

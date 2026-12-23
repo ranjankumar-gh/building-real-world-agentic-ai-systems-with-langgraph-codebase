@@ -57,10 +57,24 @@ rewritten.
 
 ## Library drift
 
-Nothing confirmed since publication. The book pins LangGraph 1.2.6 and LangChain 1.3.0
-deliberately - a tested snapshot, not a claim about the latest release. A newer release behaving
-differently is expected, not an erratum, unless the book's stated behaviour was wrong for the
-pinned version.
+The v1.3 branch of this repo pins LangGraph 1.3.6 and LangChain 1.7.1; v1.2 pinned LangGraph 1.2.6
+and LangChain 1.3.0. Each is a tested snapshot, not a claim about the latest release. If you run
+v1.2 code on the newer releases, these change:
+
+- **An edited approval.** LangChain 1.7 keeps a reviewer's edit in a private state key and applies it
+  as the call runs. A state schema that extends `AgentState` instead of
+  `HumanInTheLoopMiddleware.state_schema` drops the edit, and the model's own arguments run.
+- **`PIIMiddleware(apply_to_output=True)`.** Since LangChain 1.7.0 it holds a reply back until it is
+  redacted, so that agent's reply arrives as one message, not as tokens.
+- **Planning in Deep Agents.** Since `deepagents` 0.7, `write_todos` is there only if you add
+  `TodoListMiddleware`.
+- **Stream transformers.** `stream_events(version="v3")` and `transformers=` are deprecated and go
+  away in LangGraph 1.4.
+- **`PostgresStore` prefixes.** Since `langgraph-checkpoint-postgres` 3.1.1, a search for customer 12
+  no longer matches customer 123.
+
+A newer release behaving differently is expected, not an erratum, unless the book's stated behaviour
+was wrong for the pinned version.
 
 Two things verified as **correct** against the pinned build, in case a newer version or a
 secondary source suggests otherwise:

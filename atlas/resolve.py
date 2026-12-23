@@ -27,8 +27,8 @@ tool result. `mount_resolve_agent` appends `UNTRUSTED_NOTE` to the prompt,
 so the model is told what those tags and a withheld notice mean.
 
 What the wrapper returns: the agent's new turn, found by message id, not by
-length. Verified against the pinned build (langgraph==1.2.6,
-langchain==1.3.0): `create_agent`'s `messages` channel merges through
+length. Verified against the pinned build (langgraph==1.3.6,
+langchain==1.7.1): `create_agent`'s `messages` channel merges through
 `add_messages`, but once the summarizer in `RESOLVE_MIDDLEWARE` fires, the
 agent returns a shorter list that opens with a summary, so a slice at the
 input's length can come back empty and drop the reply. Everything after the
