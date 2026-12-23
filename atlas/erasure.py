@@ -20,12 +20,14 @@ insists on is that the retention be deliberate and visible rather than an
 accident of nobody having written a deletion path.
 
 Every namespace and item is checked against the exact customer before it is
-deleted or reported. PostgresStore matches a namespace prefix as SQL text:
-`list_namespaces(prefix=("customer", "12"))` becomes `prefix LIKE
-'customer.12%'`, which also lists customer 123's namespaces, and a search on
-`("audit", "12")` also returns `("audit", "123")` items. Without the checks,
-erasing customer 12 would delete customer 123's data (Chapter 13 closed the
-same leak for search). InMemoryStore matches whole labels and hides it; see
+deleted or reported. Through langgraph-checkpoint-postgres 3.1.0,
+PostgresStore matched a namespace prefix as SQL text:
+`list_namespaces(prefix=("customer", "12"))` became `prefix LIKE
+'customer.12%'`, which also listed customer 123's namespaces, and a search on
+`("audit", "12")` also returned `("audit", "123")` items. Without the checks,
+erasing customer 12 on such a version deletes customer 123's data. The pinned
+version matches whole labels, as InMemoryStore does, and the checks stay: a
+deletion should not depend on how a store reads a prefix. See
 tests/test_erasure.py's 12-vs-123 tests.
 """
 
@@ -90,7 +92,7 @@ def is_customers(namespace: tuple[str, ...], customer_id: str) -> bool:
 
 def _own_items(store: BaseStore, namespace: tuple[str, ...]) -> list[Item]:
     """Items in exactly this namespace: a search also returns its children,
-    and ("audit", "12") is a text prefix of ("audit", "123") on Postgres."""
+    and PostgresStore before 3.1.1 returned ("audit", "123") for "12" too."""
     found = _every(lambda offset: store.search(namespace, limit=_PAGE, offset=offset))
     return [item for item in found if item.namespace == namespace]
 

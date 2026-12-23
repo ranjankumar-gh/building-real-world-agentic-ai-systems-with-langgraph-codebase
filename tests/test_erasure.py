@@ -104,7 +104,7 @@ def test_erasing_an_unknown_customer_is_a_no_op_rather_than_an_error():
     assert report.complete is True
 
 
-# --- 12 vs 123: PostgresStore matches namespace prefixes as text ----------
+# --- 12 vs 123: a store that matches namespace prefixes as text ------------
 
 def _like(pattern: str, text: str) -> bool:
     rx = "".join(
@@ -114,10 +114,11 @@ def _like(pattern: str, text: str) -> bool:
 
 
 class LikePrefixStore:
-    """InMemoryStore with PostgresStore's prefix semantics for the three
-    calls erase_customer makes: `prefix LIKE '<dotted prefix>%'`, the
-    pattern the pinned PostgresStore builds for both list_namespaces
-    (postgres/base.py:598-600) and search (:445-447)."""
+    """InMemoryStore with the prefix matching PostgresStore had through
+    langgraph-checkpoint-postgres 3.1.0, for the three calls erase_customer
+    makes: `prefix LIKE '<dotted prefix>%'`, in both list_namespaces and
+    search. The pinned version matches whole labels (tests/test_memory.py);
+    erasure must not delete another customer's data on either."""
 
     def __init__(self) -> None:
         self.inner = InMemoryStore()
@@ -154,7 +155,7 @@ def _twelve_and_123() -> LikePrefixStore:
 
 
 def test_the_old_prefix_loop_deletes_customer_123_when_erasing_12():
-    """The pre-fix loop, verbatim, on a store with Postgres's matching:
+    """The pre-fix loop, verbatim, on a store with the old matching:
     erasing customer 12 deletes customer 123's profile too."""
     store = _twelve_and_123()
 
@@ -165,7 +166,7 @@ def test_the_old_prefix_loop_deletes_customer_123_when_erasing_12():
     assert store.get(("customer", "123", "profile"), "plan") is None  # data loss
 
 
-def test_erasing_12_leaves_customer_123_untouched_on_postgres_matching():
+def test_erasing_12_leaves_customer_123_untouched_on_text_matching():
     store = _twelve_and_123()
 
     report = erase_customer(store, "12", thread_ids=[], retain_audit=False)

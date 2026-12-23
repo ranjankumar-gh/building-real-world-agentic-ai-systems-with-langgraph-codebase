@@ -43,7 +43,7 @@ from typing import Annotated, Any, TypedDict
 
 import pytest
 from langchain.agents import create_agent
-from langchain_anthropic.chat_models import _format_messages
+from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -382,9 +382,15 @@ def _wired(monkeypatch, script: list[AIMessage]):
     return model, build_supervisor_graph(coordinator)
 
 
+def _anthropic_payload(messages: list) -> dict:
+    """The request body langchain-anthropic would send. Built, never sent."""
+    chat = ChatAnthropic(model="claude-sonnet-4-6", api_key="not-a-real-key")
+    return chat._get_request_payload(messages)
+
+
 def _anthropic_turns(messages: list[BaseMessage]) -> list[tuple[str, list[str]]]:
     """The history as langchain-anthropic formats it for the Messages API."""
-    _, formatted = _format_messages(messages)
+    formatted = _anthropic_payload(messages)["messages"]
     return [
         (m["role"], [b["type"] for b in m["content"]] if isinstance(m["content"], list)
          else ["text"])
@@ -657,9 +663,10 @@ def test_research_ns_does_not_share_the_deep_agent_namespace():
 
 
 def test_no_other_namespace_prefix_matches_the_findings_cache():
-    """PostgresStore searches a namespace prefix as `LIKE '<dot-joined>%'`,
-    so a label is only private if no other label under ("customer", id) is
-    a string prefix of it, or has it as one."""
+    """On a store that searches a namespace prefix as `LIKE '<dot-joined>%'`
+    (PostgresStore before langgraph-checkpoint-postgres 3.1.1), a label is
+    only private if no other label under ("customer", id) is a string prefix
+    of it, or has it as one."""
     from atlas.cost import budget_ns
     from atlas.memory import profile_ns
 

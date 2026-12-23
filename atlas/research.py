@@ -376,11 +376,12 @@ DEFAULT_TTL_DAYS = 30
 
 def research_ns(customer_id: str) -> tuple[str, ...]:
     """Cached findings for one customer. The label "findings-cache" shares
-    no prefix with any other namespace under ("customer", id): PostgresStore
-    matches a search prefix as `LIKE '<dot-joined>%'`, so a label that began
-    "research" would turn up in a search of Chapter 18's deep-agent
-    namespace ("customer", id, "research"). Plus `profile_ns`'s SAFE_ID
-    check: an id that could widen a match is refused."""
+    no prefix with any other namespace under ("customer", id). PostgresStore
+    before langgraph-checkpoint-postgres 3.1.1 matched a search prefix as
+    `LIKE '<dot-joined>%'`, so there a label that began "research" would turn
+    up in a search of Chapter 18's deep-agent namespace ("customer", id,
+    "research"). Plus `profile_ns`'s SAFE_ID check: an id that could widen a
+    match is refused."""
     if not SAFE_ID.fullmatch(customer_id):
         raise ValueError(f"unsafe customer id: {customer_id!r}")
     return ("customer", customer_id, "findings-cache")

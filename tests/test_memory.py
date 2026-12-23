@@ -25,24 +25,26 @@ one), but `ReflectionExecutor.__init__` starts a live, non-daemon worker
 thread immediately - the test calls `.shutdown()` in a `finally` so the
 pytest process doesn't hang waiting on that thread.
 
-The 12-vs-123 tests reproduce the namespace-prefix leak PostgresStore's
-text matching causes. No Postgres is needed for the default suite: one test
-builds the real search SQL with the pinned `PostgresStore` (conn=None, no
-query is ever executed) and evaluates its LIKE pattern; another runs
-`relevant_memories` against `LikePrefixStore`, an InMemoryStore wrapper
-whose `search` applies that same pattern the way Postgres does. A third,
-skip-guarded on `ATLAS_POSTGRES_TEST_DSN`, runs both against a live
-PostgresStore."""
+The 12-vs-123 tests cover the namespace-prefix leak PostgresStore had through
+langgraph-checkpoint-postgres 3.1.0. No Postgres is needed for the default
+suite. One group builds the real SQL with the pinned `PostgresStore`
+(conn=None, no query reaches Postgres) and evaluates its namespace condition
+in SQLite, whose LIKE ... ESCAPE reads these patterns the same way: the pinned
+version does not leak. Another runs `relevant_memories` against
+`LikePrefixStore`, an InMemoryStore wrapper with the old version's matching:
+Atlas's own checks hold even there. A third, skip-guarded on
+`ATLAS_POSTGRES_TEST_DSN`, runs against a live PostgresStore."""
 
 import os
 import re
+import sqlite3
 import uuid
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.config import get_config, get_store
 from langgraph.runtime import Runtime
-from langgraph.store.base import SearchOp
+from langgraph.store.base import ListNamespacesOp, MatchCondition, SearchOp
 from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres.base import PostgresStore, _namespace_to_text
 from pydantic import ValidationError
@@ -103,7 +105,7 @@ def test_namespaces_isolate_two_customers_from_each_other():
     assert [item.value for item in results_b] == [{"value": "free"}]
 
 
-# --- 12 vs 123: PostgresStore matches a namespace prefix as text ----------
+# --- 12 vs 123: how PostgresStore matches a namespace prefix ---------------
 
 
 def _like(pattern: str, text: str) -> bool:
@@ -115,20 +117,41 @@ def _like(pattern: str, text: str) -> bool:
     return re.fullmatch(rx, text, flags=re.DOTALL) is not None
 
 
-def _postgres_like_pattern(namespace_prefix: tuple[str, ...]) -> str:
-    """The exact LIKE parameter the pinned PostgresStore builds for a
-    search on this prefix. Built offline: conn=None, nothing is executed."""
+def _pinned_search_finds(prefix: tuple[str, ...], stored: tuple[str, ...]) -> bool:
+    """Whether the pinned PostgresStore's search on `prefix` returns an item
+    stored under `stored`: the namespace condition out of the SQL it builds,
+    with the parameters it binds, evaluated by SQLite."""
+    op = SearchOp(namespace_prefix=prefix, filter=None, limit=5, offset=0)
+    queries, _ = PostgresStore(conn=None)._prepare_batch_search_queries([(0, op)])
+    [(sql, params)] = queries
+    condition = re.search(r"\(store\.prefix = .*? ESCAPE '.'\)", sql).group()
+    db = sqlite3.connect(":memory:")
+    db.execute("PRAGMA case_sensitive_like = ON")  # as Postgres's LIKE is
+    db.execute("CREATE TABLE store (prefix TEXT)")
+    db.execute("INSERT INTO store VALUES (?)", [_namespace_to_text(stored)])
+    marks = condition.count("%s")
+    query = f"SELECT count(*) FROM store WHERE {condition.replace('%s', '?')}"
+    [found] = db.execute(query, params[:marks]).fetchone()
+    db.close()
+    return found == 1
+
+
+def _pinned_listing_finds(prefix: tuple[str, ...], stored: tuple[str, ...]) -> bool:
+    """The same for `list_namespaces(prefix=...)`, which erasure uses. It
+    binds a regular expression to Postgres's `~` operator."""
+    match = MatchCondition(match_type="prefix", path=prefix)
+    op = ListNamespacesOp(match_conditions=(match,), limit=5)
     store = PostgresStore(conn=None)
-    op = SearchOp(namespace_prefix=namespace_prefix, filter=None, limit=5, offset=0)
-    [(sql, params)], _ = store._prepare_batch_search_queries([(0, op)])
-    assert "store.prefix LIKE %s" in sql
-    return params[0]
+    [(sql, params)] = store._get_batch_list_namespaces_queries([(0, op)])
+    assert "prefix ~ %s" in sql
+    [pattern] = [p for p in params if isinstance(p, str)]
+    return re.search(pattern, _namespace_to_text(stored)) is not None
 
 
 class LikePrefixStore:
-    """InMemoryStore with PostgresStore's prefix semantics: `search` keeps
-    every item whose dotted namespace text matches the prefix's LIKE
-    pattern, built by the pinned `_namespace_to_text`."""
+    """InMemoryStore with the prefix matching PostgresStore had through
+    langgraph-checkpoint-postgres 3.1.0: `search` keeps every item whose
+    dotted namespace text matches `LIKE '<dotted prefix>%'`."""
 
     def __init__(self) -> None:
         self.inner = InMemoryStore()
@@ -143,25 +166,31 @@ class LikePrefixStore:
         return hits[:limit]
 
 
-def test_postgres_prefix_search_sql_matches_customer_123_for_customer_12():
-    """The leak, reproduced against the pinned query construction: the old
-    two-label prefix ("customer", "12") becomes LIKE 'customer.12%', which
-    customer 123's profile text satisfies. The full profile namespace does
-    not, and an id carrying a LIKE wildcard would widen the match again -
-    which is why profile_ns refuses it."""
-    old = _postgres_like_pattern(("customer", "12"))
-    new = _postgres_like_pattern(profile_ns("12"))
+@pytest.mark.parametrize("finds", [_pinned_search_finds, _pinned_listing_finds])
+def test_the_pinned_postgres_store_matches_a_prefix_label_by_label(finds):
+    """The leak is closed in the library this repo pins: customer 12's prefix
+    finds customer 12's namespaces, at any depth, and never customer 123's.
+    `_` and `%` in an id are ordinary characters, not wildcards."""
+    assert finds(("customer", "12"), ("customer", "12"))
+    assert finds(("customer", "12"), ("customer", "12", "profile"))
+    assert not finds(("customer", "12"), ("customer", "123"))
+    assert not finds(("customer", "12"), ("customer", "123", "profile"))
+    assert not finds(("customer", "1_"), ("customer", "12", "profile"))
+    assert not finds(("customer", "1%"), ("customer", "12", "profile"))
+    assert finds(("customer", "1_"), ("customer", "1_", "profile"))
 
-    assert old == "customer.12%"
-    assert _like(old, "customer.123.profile")  # the leak
-    assert new == "customer.12.profile%"
-    assert not _like(new, "customer.123.profile")  # closed
-    assert _like(new, "customer.12.profile")
-    assert _like("customer.1_.profile%", "customer.12.profile")  # why "_" is refused
+
+def test_the_old_prefix_pattern_matched_customer_123_for_customer_12():
+    """What langgraph-checkpoint-postgres 3.1.0 and earlier bound: LIKE
+    'customer.12%'. The full profile namespace was already safe there, and an
+    id with a LIKE wildcard was not, which is why profile_ns refuses one."""
+    assert _like("customer.12%", "customer.123.profile")  # the leak
+    assert not _like("customer.12.profile%", "customer.123.profile")
+    assert _like("customer.1_.profile%", "customer.12.profile")
 
 
 def test_old_prefix_search_leaks_customer_123_and_relevant_memories_does_not():
-    """Same leak, end to end through a store with Postgres's matching. The
+    """Same leak, end to end through a store with the old matching. The
     pre-fix search, `store.search(("customer", customer_id), ...)`, returns
     customer 123's memory to customer 12; `relevant_memories` returns only
     customer 12's. InMemoryStore matches label by label, so it hides the
@@ -218,10 +247,10 @@ def test_relevant_memories_over_fetches_so_sub_namespace_hits_cannot_starve_it()
 
 
 @requires_postgres
-def test_live_postgres_prefix_leak_and_the_fix():
-    """Skipped by default. On a live PostgresStore (no index needed), the
-    two-label prefix returns customer 123's row for customer 12, and
-    `relevant_memories` does not. Unique ids per run, cleaned up after."""
+def test_live_postgres_prefix_search_keeps_customers_apart():
+    """Skipped by default. On a live PostgresStore (no index needed), neither
+    the two-label prefix nor `relevant_memories` returns customer 123's row
+    for customer 12. Unique ids per run, cleaned up after."""
     dsn = os.environ["ATLAS_POSTGRES_TEST_DSN"]
     run = uuid.uuid4().hex[:8]
     a, b = f"12{run}", f"12{run}3"  # b extends a's text, as 123 extends 12
@@ -230,8 +259,8 @@ def test_live_postgres_prefix_leak_and_the_fix():
         store.put(profile_ns(a), "k", {"value": "mine"})
         store.put(profile_ns(b), "k", {"value": "theirs"})
         try:
-            old = {i.namespace[1] for i in store.search(("customer", a))}
-            assert old == {a, b}
+            found = {i.namespace[1] for i in store.search(("customer", a))}
+            assert found == {a}
             assert [i.namespace[1] for i in relevant_memories(store, a, "q")] == [a]
         finally:
             store.delete(profile_ns(a), "k")

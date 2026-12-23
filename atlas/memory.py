@@ -20,12 +20,15 @@ checkpointer swap: same interface, different backend, and `setup()` run
 once per release as a migration (`scripts/setup_store.py`), never on every
 process start.
 
-Namespace matching is the privacy boundary, and the backends differ.
-InMemoryStore matches a namespace prefix label by label. PostgresStore
-matches it as text: `search(("customer", "12"))` becomes `prefix LIKE
-'customer.12%'`, which also matches customer 123, and `_` or `%` inside an
-id are LIKE wildcards. So `profile_ns` refuses ids outside letters, digits,
-and hyphens, `relevant_memories` searches the complete three-label
+Namespace matching is the privacy boundary, and it depends on the backend
+and its version. InMemoryStore matches a namespace prefix label by label.
+PostgresStore matches text. Through langgraph-checkpoint-postgres 3.1.0,
+`search(("customer", "12"))` became `prefix LIKE 'customer.12%'`, which also
+matched customer 123, and `_` or `%` inside an id were LIKE wildcards.
+Version 3.1.1 fixed both: it matches the exact namespace or `customer.12.%`,
+with the wildcards escaped. `pyproject.toml` requires a fixed version, and
+this module does not rely on it: `profile_ns` refuses ids outside letters,
+digits, and hyphens, `relevant_memories` searches the complete three-label
 namespace, never the bare `("customer", customer_id)` prefix, and it keeps
 only items whose namespace is exactly that one. See
 tests/test_memory.py's 12-vs-123 tests.
