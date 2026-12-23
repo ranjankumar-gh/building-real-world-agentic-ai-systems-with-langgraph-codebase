@@ -1,6 +1,6 @@
 """Chapter 7, "Tools, Models, MCP, and create_agent" - Atlas's real tools.
 
-See "Building Atlas's real tools". This module replaces two of the three
+See "What Atlas's tools may do". This module replaces two of the three
 `atlas.helpers` stubs with real implementations against seeded, in-repo
 backends (Appendix A): `search_kb` (the knowledge-base lookup) and the
 ticket operations `lookup_ticket` / `set_ticket_status` (new, narrow tools -
@@ -8,14 +8,13 @@ ticket operations `lookup_ticket` / `set_ticket_status` (new, narrow tools -
 also moves here, next to the tool that can actually raise it.
 
 Every tool below is deliberately the *narrowest* authority that does the
-job - see "Tools as authority, not function calls". `set_ticket_status`
+job - see "A tool is a grant of authority". `set_ticket_status`
 accepts a `Literal` of four values, not an arbitrary `fields: dict`, so the
 model that invents a status like "clozed" cannot call it at all: the value
 is not in the schema.
 
 `text_of` also lives here, rewritten against the standardized
-`message.content_blocks` - see "Reading the result: content blocks, not
-guesswork". It replaces the `content`-guessing version in `atlas/naive.py`,
+`message.content_blocks`. It replaces the `content`-guessing version in `atlas/naive.py`,
 which stays as-is: that module is Chapter 1's frozen, deliberately fragile
 artifact, not something later chapters update in place.
 

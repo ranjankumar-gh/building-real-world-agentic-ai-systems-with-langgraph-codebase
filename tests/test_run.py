@@ -78,21 +78,15 @@ def test_run_two_turns_restores_history_on_the_same_thread(monkeypatch):
         graph_module, "classify", lambda messages: _decision("answer")
     )
     monkeypatch.setattr(graph_module, "search_kb", lambda messages: [])
-    monkeypatch.setattr(
-        graph_module,
-        "compose_answer",
-        # compose_answer returns a str; `answer` wraps it in an AIMessage.
-        lambda messages, retrieved, **_: "Yes, two weeks is within policy.",
-    )
 
     result = run_two_turns("test-thread-two-turns")
 
     contents = [m.content for m in result["messages"]]
     assert contents == [
         "I need a refund.",
-        "Yes, two weeks is within policy.",
+        "Glad to help. Anything else?",  # the reply when nothing is looked up
         "It's been two weeks, is that ok?",
-        "Yes, two weeks is within policy.",
+        "Glad to help. Anything else?",
     ]
 
 
@@ -573,9 +567,6 @@ def test_run_and_reflect_keeps_the_reply_when_the_ticket_names_no_customer(
     monkeypatch.setattr(
         graph_module, "classify", lambda messages: _decision("answer")
     )
-    monkeypatch.setattr(
-        graph_module, "compose_answer", lambda messages, retrieved, **_: "reply"
-    )
     submitted = []
     monkeypatch.setattr(
         run_module.reflection_pool, "submit", lambda *a, **k: submitted.append(a)
@@ -585,6 +576,6 @@ def test_run_and_reflect_keeps_the_reply_when_the_ticket_names_no_customer(
     no_customer = {**no_ticket, "ticket": {"id": "T-5", "amount": 0.0}}
     for i, inputs in enumerate((no_ticket, no_customer)):
         result = run_module.run_and_reflect(f"test-thread-no-customer-{i}", inputs)
-        assert result["messages"][-1].content == "reply"
+        assert result["messages"][-1].content == "Glad to help. Anything else?"
 
     assert submitted == []

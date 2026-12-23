@@ -1,14 +1,13 @@
 """Chapter 7, "Tools, Models, MCP, and create_agent" - the tool-using agent.
 Chapter 8, "The Middleware System", adds the middleware stack.
 
-See "Building Atlas's real tools" (binding the model) and "Reaching
-external tools with MCP". `resolve_agent` is a standalone tool-calling
+See "What LangChain does with a tool" and "A tool from another server". `resolve_agent` is a standalone tool-calling
 `create_agent`, built from the real tools in `atlas/tools.py` - it is not
 yet wired into `atlas/graph.py`'s `retrieve`/`answer` nodes (that
 integration is deferred to the chapters on sub-agents inside the larger
 graph).
 
-"Binding the model" shows two ways to pass the model to `create_agent`:
+There are two ways to pass the model to `create_agent`:
 a bare string id (the common case; `create_agent` resolves it through
 `init_chat_model`) and a configured `init_chat_model` instance (needed once
 you set parameters like a token cap or a timeout).
@@ -16,9 +15,7 @@ you set parameters like a token cap or a timeout).
 `resolve_agent`, the module's live default, uses the configured instance.
 Both are kept so neither binding style silently overwrites the other - the
 agent code is otherwise identical either way. `build_resolve_agent` (async,
-further down) is the chapter's own name for the MCP-connected builder from
-"Reaching external tools with MCP" - kept exactly, since Exercise 2 refers
-to it by that name.
+further down) is the chapter's MCP-connected builder.
 
 Chapter 8, "Composing the stack", attaches `atlas/middleware.py`'s stack to
 `resolve_agent` via the `middleware=` argument - PII redaction, history
@@ -70,6 +67,7 @@ constraints this chapter adds.
 
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
+from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.graph.state import CompiledStateGraph
 
@@ -94,7 +92,7 @@ RESOLVE_PROMPT = (
 
 def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-5"):
     """The string-shorthand binding: create_agent resolves `model_id`
-    through init_chat_model. See "Binding the model"."""
+    through init_chat_model."""
     return create_agent(
         model=model_id, tools=RESOLVE_TOOLS, system_prompt=RESOLVE_PROMPT
     )
@@ -229,15 +227,25 @@ resolve_agent = create_agent(
 #    See `atlas/security.py`'s module docstring.
 
 
+MCP_TOOLS = {"service_status"}  # what we agreed to take from the other server
+
+
+def agreed_tools(offered: list[BaseTool]) -> list[BaseTool]:
+    """Take the tools we named and no others. Without one of them, don't start."""
+    by_name = {tool.name: tool for tool in offered}
+    if missing := MCP_TOOLS - by_name.keys():
+        raise RuntimeError(f"MCP server doesn't offer {sorted(missing)}.")
+    return [by_name[name] for name in sorted(MCP_TOOLS)]
+
+
 async def build_resolve_agent() -> CompiledStateGraph:
     """Reach an external tool server over MCP and fold its tools in
-    alongside the in-process ones. See "Reaching external tools with MCP".
+    alongside the in-process ones. See "A tool from another server".
 
-    A server that fails to connect makes `client.get_tools()` raise. A
-    server that connects but lists none of the tools you need returns an
-    empty or short list without complaint, so the guard below refuses to
-    start on an empty list rather than run with a silently shrunken
-    authority surface. See "Production considerations".
+    A server that fails to connect makes `client.get_tools()` raise. A server
+    that connects and lists the wrong tools doesn't, so `agreed_tools` refuses
+    to start without the ones we named. It also leaves out any we didn't name,
+    so the other server can't widen this agent's authority surface.
 
     Chapter 23 gives it the same `RESOLVE_MIDDLEWARE` and `context_schema`
     as `resolve_agent`: an MCP result is untrusted content too, so it passes
@@ -251,24 +259,14 @@ async def build_resolve_agent() -> CompiledStateGraph:
             }
         }
     )
-    mcp_tools = await client.get_tools()
-    if not mcp_tools:  # <1>
-        raise RuntimeError("MCP server returned no tools; refusing to start.")
+    mcp_tools = agreed_tools(await client.get_tools())
     return create_agent(
         model="claude-sonnet-5",
-        tools=RESOLVE_TOOLS + mcp_tools,  # <2>
+        tools=RESOLVE_TOOLS + mcp_tools,
         system_prompt=RESOLVE_PROMPT,
         context_schema=AtlasContext,  # Chapter 23: the same gates as
         middleware=RESOLVE_MIDDLEWARE,  # resolve_agent, InjectionGuard included
     )
-
-
-# 1. The guard matters more than it looks - see "Production considerations".
-#    A server that connects but lists none of the tools you need returns an
-#    empty or short list without complaint; a server that fails to connect
-#    makes get_tools() raise. This guard catches only the empty case.
-# 2. MCP tools and in-process tools are the same type from here on; the
-#    agent does not distinguish them.
 
 
 def run_resolve(inputs: dict, config: dict) -> dict:

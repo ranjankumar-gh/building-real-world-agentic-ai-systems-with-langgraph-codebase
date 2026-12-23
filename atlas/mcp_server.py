@@ -1,6 +1,6 @@
 """Chapter 7, "Tools, Models, MCP, and create_agent" - a minimal MCP server.
 
-See "Reaching external tools with MCP". `FastMCP` builds a server from
+See "A tool from another server". `FastMCP` builds a server from
 decorated functions the same way `@tool` builds a LangChain tool: the
 function name becomes the tool name, the docstring becomes the
 description. `atlas/agent.py`'s `build_resolve_agent` connects to this

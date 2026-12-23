@@ -8,7 +8,7 @@ Chapter 20, "Observability and Debugging with LangSmith", adds coverage for
 See "Binding the model" and "Reaching external tools with MCP". Building
 `create_agent` (and `init_chat_model`) does not require a live API key -
 only invoking it does - so these tests check construction, tool wiring, and
-the MCP empty-tools guard, matching the no-live-call convention from
+the MCP tool-name guard, matching the no-live-call convention from
 `tests/test_hello.py` (Chapter 2). No test here spins up a real MCP
 client/server pair (no pytest-asyncio dependency either): `client.get_tools()`
 is monkeypatched, and the async builder is driven with `asyncio.run`, the
@@ -40,6 +40,7 @@ from atlas.agent import (
     RESOLVE_MIDDLEWARE,
     RESOLVE_PROMPT,
     RESOLVE_TOOLS,
+    agreed_tools,
     build_resolve_agent,
     build_resolve_agent_from_model_id,
     context_budget,
@@ -55,7 +56,7 @@ from atlas.tracing import trace_config
 
 
 @tool
-def _fake_mcp_tool(component: str) -> str:
+def service_status(component: str) -> str:
     """Stand-in for a tool loaded over MCP - a real BaseTool, so create_agent
     accepts it, without spinning up a real MCP client/server pair."""
     return "operational"
@@ -119,7 +120,7 @@ def test_build_resolve_agent_folds_in_mcp_tools_alongside_the_local_ones(monkeyp
             pass
 
         async def get_tools(self):
-            return [_fake_mcp_tool]
+            return [service_status]
 
     monkeypatch.setattr(agent_module, "MultiServerMCPClient", _FakeClient)
 
@@ -128,22 +129,33 @@ def test_build_resolve_agent_folds_in_mcp_tools_alongside_the_local_ones(monkeyp
     assert hasattr(agent, "invoke")
 
 
-def test_build_resolve_agent_refuses_to_start_when_mcp_returns_no_tools(monkeypatch):
-    """The silent-empty-get_tools failure mode from "Production
-    considerations": a server that fails to connect can make get_tools()
-    return an empty list without raising - Atlas must refuse to start
-    rather than run with a silently shrunken authority surface."""
+def test_agreed_tools_leaves_out_what_we_did_not_ask_for():
+    """A new tool on the other server isn't a new power for this agent."""
+
+    @tool
+    def restart_component(component: str) -> str:
+        """Restart a backend component."""
+        return "restarted"
+
+    assert agreed_tools([restart_component, service_status]) == [service_status]
+
+
+@pytest.mark.parametrize("offered", [[], [search_kb]])
+def test_build_resolve_agent_refuses_to_start_without_a_tool_it_needs(
+    monkeypatch, offered
+):
+    """get_tools() doesn't complain about an empty list or a renamed tool."""
 
     class _FakeClient:
         def __init__(self, *_args, **_kwargs):
             pass
 
         async def get_tools(self):
-            return []
+            return offered
 
     monkeypatch.setattr(agent_module, "MultiServerMCPClient", _FakeClient)
 
-    with pytest.raises(RuntimeError, match="no tools"):
+    with pytest.raises(RuntimeError, match="service_status"):
         asyncio.run(build_resolve_agent())
 
 
@@ -556,7 +568,7 @@ def test_the_mcp_builder_carries_the_same_gates(monkeypatch):
             pass
 
         async def get_tools(self):
-            return [_fake_mcp_tool]
+            return [service_status]
 
     seen: dict = {}
     real_create_agent = agent_module.create_agent

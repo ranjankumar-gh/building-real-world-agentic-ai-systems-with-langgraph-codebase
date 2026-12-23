@@ -603,18 +603,11 @@ def test_messages_channel_accumulates_via_add_messages_instead_of_clobbering(
     """The point of Annotated[list, add_messages]: the reply the answer node
     returns is APPENDED to the conversation, not swapped in for it. Routing
     straight to "answer" also proves triage's conditional edge can bypass
-    retrieve entirely."""
+    retrieve entirely, and that the reply doesn't then claim a failed search."""
     monkeypatch.setattr(
         graph_module, "classify", lambda messages: _decision("answer")
     )
     monkeypatch.setattr(graph_module, "search_kb", lambda messages: [])
-    monkeypatch.setattr(
-        graph_module,
-        "compose_answer",
-        lambda messages, retrieved, **_: (
-            "Refunds are available within 30 days of purchase."
-        ),
-    )
 
     config = {"configurable": {"thread_id": "test-thread-messages-accumulate"}}
     result = graph.invoke(
@@ -624,9 +617,7 @@ def test_messages_channel_accumulates_via_add_messages_instead_of_clobbering(
     assert len(result["messages"]) == 2
     assert result["messages"][0].content == "refund?"
     assert isinstance(result["messages"][-1], AIMessage)
-    assert result["messages"][-1].content == (
-        "Refunds are available within 30 days of purchase."
-    )
+    assert result["messages"][-1].content == "Glad to help. Anything else?"
 
 
 def test_a_query_that_keeps_coming_back_empty_retries_then_escalates_gracefully(

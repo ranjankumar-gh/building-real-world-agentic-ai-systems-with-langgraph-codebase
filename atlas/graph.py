@@ -326,7 +326,12 @@ def route_after_retrieve(
 def answer(state: AtlasState) -> dict:
     """`retrieve` already capped `retrieved` to the slice (Chapter 12), so
     the reply uses what is there. Chapter 13: the profile `recall` loaded
-    reaches the reply too."""
+    reaches the reply too.
+
+    v1.3: Triage can send a customer straight here ("Thanks, that's all"). Then
+    nothing was looked up, so the reply mustn't say that nothing was found."""
+    if state["route"] == "answer":
+        return {"messages": [AIMessage(content="Glad to help. Anything else?")]}
     profile = state.get("customer_profile")          # Chapter 13: recall wrote it
     reply = compose_answer(state["messages"], state["retrieved"], profile=profile)
     # compose_answer returns a str, and add_messages coerces a bare str into a
