@@ -37,6 +37,33 @@ def test_stuck_model_never_terminates_within_the_watchdog_limit():
     assert result == "NEVER TERMINATED: still looping at step 5"
 
 
+def _ask_for_a_refund() -> AIMessage:
+    return AIMessage(content="", tool_calls=[
+        {"name": "issue_refund", "args": {"ticket_id": "T-1001"},
+         "id": "c1", "type": "tool_call"},
+    ])
+
+
+def test_the_looping_draft_refunds_25_times_in_25_steps():
+    naive.refund_calls.clear()
+    stuck = breaks.ScriptedModel([_ask_for_a_refund()])
+
+    result = breaks.run_with_watchdog("refund my order", stuck)
+
+    assert result == "NEVER TERMINATED: still looping at step 25"
+    assert naive.refund_calls == ["T-1001"] * 25
+
+
+def test_running_the_draft_twice_on_one_ticket_refunds_it_twice():
+    naive.refund_calls.clear()
+
+    for _ in range(2):
+        model = breaks.ScriptedModel([_ask_for_a_refund(), AIMessage(content="Done.")])
+        assert naive.run("Refund T-1001", model) == "Done."
+
+    assert naive.refund_calls == ["T-1001", "T-1001"]
+
+
 def test_second_turn_has_no_memory_of_the_first_because_state_is_local():
     two_turns = breaks.ScriptedModel([
         AIMessage(content="Sure - what is your order number?"),
