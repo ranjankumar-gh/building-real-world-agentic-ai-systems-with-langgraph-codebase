@@ -1,8 +1,8 @@
-"""Chapter 4, "A first look at retries" - what `retry_on` costs you when you
+"""Chapter 4, "What does it try again?" - what `retry_on` costs you when you
 name it.
 
-The book's first retry listing writes `retry_on=(ConnectionError,)`, which
-reads like a helpful specialisation and is actually a narrowing. These tests
+`retry_on=(ConnectionError,)` is the obvious policy to write. It reads like a
+helpful specialisation and is actually a narrowing. These tests
 pin what the default predicate does, so the difference is a fact rather than
 an opinion. No network, no API key: the exceptions are constructed directly.
 """
@@ -45,7 +45,7 @@ def test_the_default_predicate_retries_a_rate_limit() -> None:
 
 
 def test_the_narrowed_policy_would_not_have() -> None:
-    """The same error against the book's original narrowing, stated as an
+    """The same error against the narrowed policy, stated as an
     assertion rather than left implicit."""
     narrowed = (ConnectionError,)
 
@@ -109,6 +109,58 @@ def test_the_provider_connection_failure_is_not_a_connection_error() -> None:
 def test_the_default_predicate_declines_a_bare_timeout_error() -> None:
     """OSError is in the decline list, and TimeoutError is an OSError."""
     assert default_retry_on(TimeoutError()) is False
+
+
+def test_the_default_predicate_retries_pythons_connection_error() -> None:
+    """The one row of the chapter's table on which both policies agree to
+    try again."""
+    assert default_retry_on(ConnectionError()) is True
+
+
+def test_the_default_predicate_retries_an_error_it_has_never_seen() -> None:
+    """Why a step can raise an exception of its own to ask for another try."""
+
+    class SearchBusy(Exception):
+        pass
+
+    assert default_retry_on(SearchBusy()) is True
+
+
+@pytest.mark.parametrize("exc", [AttributeError("typo"), AssertionError("no")])
+def test_the_default_predicate_retries_some_programming_errors(
+    exc: Exception,
+) -> None:
+    """The decline list names error types; it does not recognize mistakes."""
+    assert default_retry_on(exc) is True
+
+
+def test_the_default_predicate_retries_a_bad_provider_key() -> None:
+    import anthropic
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    error = anthropic.AuthenticationError(
+        message="bad key", response=httpx.Response(401, request=request), body=None
+    )
+
+    assert default_retry_on(error) is True
+
+
+def test_httpx_and_requests_errors_are_not_judged_alike() -> None:
+    """httpx: a 429 is declined. requests: a 404 and a 429 are retried, and a
+    refused connection is not. So test the default with the library you use."""
+    import requests
+
+    request = httpx.Request("GET", "https://example.invalid/")
+    busy = httpx.HTTPStatusError(
+        "busy", request=request, response=httpx.Response(429, request=request)
+    )
+    assert default_retry_on(busy) is False
+
+    for status in (404, 429):
+        response = requests.Response()
+        response.status_code = status
+        assert default_retry_on(requests.HTTPError(response=response)) is True
+    assert default_retry_on(requests.ConnectionError()) is False
 
 
 def test_triage_carries_a_retry_policy_that_keeps_the_default_predicate() -> None:

@@ -4,7 +4,8 @@ See Chapter 4, "StateGraph, Nodes, and Edges". This module supersedes
 atlas/graph_sketch.py's role as Atlas's *executable* graph - graph_sketch.py
 stays in the repo unchanged as the Chapter 3 node-SHAPE artifact (no
 StateGraph, no compile()); this is the transcription of that whiteboard into
-something `compile()` validates and the runtime actually runs.
+something `compile()` validates and the runtime actually runs. The straight
+line Chapter 4 prints is kept in atlas/graph_linear.py; this file has grown.
 
 Chapter 5 moved the state schema out to atlas/state.py and gave every channel
 its own deliberately chosen reducer - `AtlasState` is imported from there now,
@@ -268,10 +269,10 @@ def retrieve(state: AtlasState) -> dict:
     """Plain `def`, on purpose. `retrieve` does network I/O (it hits the
     knowledge base); under `ainvoke` the runtime offloads a sync node like
     this one to a worker thread, so a blocking call inside it never touches
-    the event loop. See "Making it correct under load" - marking this
-    `async def` while still calling `search_kb` directly is the mistake
-    behind the chapter's opening incident (every concurrent run stalls
-    behind one blocking request).
+    the event loop. See Chapter 4, "Twenty questions at once" - marking this
+    `async def` while still calling `search_kb` directly is the mistake in
+    that table's last row (every concurrent run stalls behind one blocking
+    request).
 
     Chapter 6 adds the bounded-retry counter and the failure path: a
     `KnowledgeBaseUnavailable` is caught and recorded in `error` rather than
@@ -767,7 +768,7 @@ def _make_builder(
     b.add_node(
         "triage",
         triage_node,
-        # Chapter 4, "A first look at retries": triage makes the first live
+        # Chapter 4, "What does it try again?": triage makes the first live
         # model call in the graph, and a model call is a read - safe to
         # retry, and previously not retried at all. NOTE the absent
         # retry_on: the default predicate (langgraph.types.default_retry_on)
@@ -782,11 +783,10 @@ def _make_builder(
         retrieve,
         # First look at durable execution (full treatment: Chapter 10). Safe
         # here because retrieve is a read; do not add a retry_policy to a
-        # side-effecting node without the discipline Chapter 10 covers. The
-        # chapter first shows retry_on=(ConnectionError,) as the narrowing to
-        # avoid, then drops it: the default predicate also retries a
-        # knowledge-base 5xx and a provider SDK error, which that whitelist
-        # of one would decline.
+        # side-effecting node without the discipline Chapter 10 covers. No
+        # retry_on=(ConnectionError,), which Chapter 4's table warns about:
+        # the default predicate also retries a knowledge-base 5xx and a
+        # provider SDK error, which that whitelist of one would decline.
         retry_policy=RetryPolicy(max_attempts=3),
     )
     b.add_node("answer", resolve_node)  # the seam: defaults to the model-free stub

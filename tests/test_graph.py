@@ -387,7 +387,7 @@ def test_triage_hands_classify_the_history_slice_and_state_keeps_every_turn(
 
 
 def test_retrieve_async_offloads_the_blocking_call_via_asyncio_to_thread(monkeypatch):
-    """The asyncio.to_thread version from "Making it correct under load" -
+    """The asyncio.to_thread version from Chapter 4's code section -
     the offload happens off the event loop but the returned delta is
     identical in shape to the plain-def retrieve()."""
     monkeypatch.setattr(graph_module, "search_kb", lambda messages: ["hit-1"])
@@ -820,8 +820,8 @@ def test_an_off_menu_triage_route_escalates_without_ever_reaching_a_bad_node(
 def test_retry_policy_is_attached_to_the_retrieve_node():
     """First look at durable execution (Chapter 10): retrieve carries a
     RetryPolicy so a transient failure re-runs the node instead of failing
-    the whole run. Chapter 4 drops the narrowed retry_on=(ConnectionError,)
-    it first shows, so the policy keeps the default predicate."""
+    the whole run. Chapter 4 warns against the narrowed
+    retry_on=(ConnectionError,), so the policy keeps the default predicate."""
     from langgraph.types import default_retry_on
 
     pregel_node = graph.nodes["retrieve"]
