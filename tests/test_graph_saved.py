@@ -104,6 +104,38 @@ def test_carrying_on_repeats_only_the_step_that_did_not_finish() -> None:
     assert standing(line.graph.get_state(on("t"))) == "finished"
 
 
+class DiesBeforeSave(InMemorySaver):
+    """A step's result is stored, and the program dies before the next save lands."""
+
+    armed = True
+
+    def put(self, config, checkpoint, metadata, new_versions):
+        if self.armed and "third" in checkpoint["versions_seen"]:
+            raise KeyboardInterrupt
+        return super().put(config, checkpoint, metadata, new_versions)
+
+
+def test_a_result_with_no_save_after_it_is_unfinished_and_is_not_done_again() -> None:
+    saver = DiesBeforeSave()
+    line = Line(saver)
+    line.broken = False
+    with pytest.raises(KeyboardInterrupt):
+        line.graph.invoke({"log": []}, on("t"), durability="sync")
+    stopped = line.graph.get_state(on("t"))
+    assert stopped.next == () and [t.name for t in stopped.tasks] == ["third"]
+    assert standing(stopped) == "unfinished"
+    assert stopped.values["log"][-1] == "third"  # get_state adds stored results
+
+    saver.armed = False
+    assert line.graph.invoke(None, on("t"))["log"] == ["first", "second", "third"]
+    assert line.did == ["first", "second", "third"]  # nothing twice
+    assert standing(line.graph.get_state(on("t"))) == "finished"
+
+
+def test_a_name_that_was_never_used_reads_as_finished() -> None:
+    assert standing(Line(InMemorySaver()).graph.get_state(on("new"))) == "finished"
+
+
 def test_a_new_question_starts_again_and_drops_the_unfinished_one() -> None:
     line = Line()
     line.die(on("t"))
