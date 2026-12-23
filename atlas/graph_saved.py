@@ -35,7 +35,7 @@ def standing(snapshot: StateSnapshot) -> Literal["paused", "unfinished", "finish
     """What a saved conversation is waiting for, if anything."""
     if snapshot.interrupts:
         return "paused"  # it asked a person something
-    if snapshot.next:
+    if snapshot.next or snapshot.tasks:
         return "unfinished"  # it died, or it is still running somewhere
     return "finished"
 
