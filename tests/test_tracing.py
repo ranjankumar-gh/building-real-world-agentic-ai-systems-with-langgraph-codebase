@@ -23,8 +23,9 @@ import langsmith.run_trees
 import pytest
 import requests
 from langchain.agents import create_agent
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langsmith import Client
 
@@ -121,8 +122,17 @@ def test_configure_otel_export_sets_the_endpoint_and_installs_the_client(
     assert client._anonymizer is mask_email  # OTel export is masked too
 
 
+def _otel_sdk_installed() -> bool:
+    """The extra brings the SDK. `opentelemetry` alone proves nothing: the
+    anthropic package installs opentelemetry-api on its own."""
+    try:
+        return importlib.util.find_spec("opentelemetry.sdk") is not None
+    except ModuleNotFoundError:
+        return False
+
+
 @pytest.mark.skipif(
-    importlib.util.find_spec("opentelemetry") is not None,
+    _otel_sdk_installed(),
     reason="pins the behavior WITHOUT the langsmith[otel] extra",
 )
 def test_otel_mode_without_the_extra_falls_back_to_langsmith(offline_tracing_env):
@@ -173,6 +183,22 @@ class CaptureSession(requests.Session):
         return response
 
 
+class _EmailsTheCustomer(BaseChatModel):
+    """Replies with the address. The reply is built in `_generate`, not held in
+    a field, for two reasons. PIIMiddleware's wrapper span serializes the model
+    along with the request, which uses up an iterator of replies. And a model
+    span carries the model's own repr as its manifest, which the SDK does not
+    pass to the anonymizer; a real model's manifest holds its settings."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "emails-the-customer"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = AIMessage(f"I will email {ADDRESS}")
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
 def _traced_turn(anonymizer) -> bytes:
     """One support turn through a mounted agent with Atlas's `pii`
     middleware, traced through a capturing client. Returns every byte the
@@ -186,8 +212,7 @@ def _traced_turn(anonymizer) -> bytes:
         anonymizer=anonymizer,
     )
     ls.configure(client=client)
-    model = GenericFakeChatModel(messages=iter([AIMessage(f"I will email {ADDRESS}")]))
-    agent = create_agent(model, tools=[], middleware=[pii], name="resolve-agent")
+    agent = create_agent(_EmailsTheCustomer(), tools=[], middleware=[pii], name="resolve-agent")
 
     def answer(state: MessagesState) -> dict:
         return agent.invoke(state)

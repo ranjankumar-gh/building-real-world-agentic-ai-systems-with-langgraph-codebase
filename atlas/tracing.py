@@ -11,10 +11,15 @@ redaction lives.
 `mask_email` is LangSmith's own anonymizer, built from `atlas/middleware.py`'s
 `EMAIL_PATTERN` with PIIMiddleware's own replacement token, so the stored
 messages, the stream (`atlas/stream.py`), and the trace all write the same
-`[REDACTED_EMAIL]`. An anonymizer walks every string in a run's serialized
-inputs AND outputs; `Client(hide_outputs=fn)` sees only outputs, and a
-client you construct but never install is never used - tracing falls back
-to a process-wide cached client unless `ls.configure(client=...)` sets one.
+`[REDACTED_EMAIL]`. An anonymizer walks the strings in a run's serialized
+inputs, outputs, metadata, and error; `Client(hide_outputs=fn)` sees only
+outputs, and a client you construct but never install is never used - tracing
+falls back to a process-wide cached client unless `ls.configure(client=...)`
+sets one. The walk stops ten containers down unless `max_depth` says
+otherwise, and a model span spends eight of those before it reaches a tool
+call's arguments, so an address three objects deep in an argument would be
+sent as it is. `mask_email` raises the limit past any depth JSON output
+reaches. An address used as a dictionary KEY is still not masked.
 
 `trace_config` puts the run name, tags, and metadata on the config at the
 entry point, once, so every span the run produces inherits them.
@@ -38,7 +43,8 @@ from langsmith.client import TracingMode
 from atlas.middleware import EMAIL_PATTERN
 
 mask_email = create_anonymizer(
-    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}]  # <1>
+    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}],  # <1>
+    max_depth=1000,  # the default, 10, sends deeper strings unmasked
 )
 
 
