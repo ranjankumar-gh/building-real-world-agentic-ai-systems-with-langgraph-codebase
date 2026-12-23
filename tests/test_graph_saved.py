@@ -647,7 +647,8 @@ print(type(values["named"]).__name__, type(values["anything"]).__name__)
 
 def test_every_save_before_the_masking_rule_holds_the_address() -> None:
     saver = InMemorySaver()
-    agent = guarded_resolve(scripted("Hello."), checkpointer=saver)
+    # Chapter 10's two rules put one more step, and one more save, in front.
+    agent = guarded_resolve(scripted("Hello."), checkpointer=saver, rules=RULES)
     agent.invoke(ask(f"I'm {ADDRESS}"), on("t"))
     oldest_first = [
         ADDRESS in str((save.values, [task.result for task in save.tasks]))
