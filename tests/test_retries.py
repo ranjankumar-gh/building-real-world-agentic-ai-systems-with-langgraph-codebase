@@ -150,7 +150,7 @@ def test_a_rate_limiter_wires_through_init_chat_model() -> None:
 
     limiter = InMemoryRateLimiter(requests_per_second=5)
     model = init_chat_model(
-        "claude-sonnet-4-6", rate_limiter=limiter, api_key="unused-offline"
+        "claude-sonnet-5", rate_limiter=limiter, api_key="unused-offline"
     )
 
     assert model.rate_limiter is limiter

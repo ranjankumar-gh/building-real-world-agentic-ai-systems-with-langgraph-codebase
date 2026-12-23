@@ -191,7 +191,7 @@ def test_role_authority_and_injection_guard_compose_with_the_cost_and_audit_gate
 
     store = InMemoryStore()
     agent = create_agent(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5",
         tools=[_dummy_tool],
         system_prompt="test",
         context_schema=AtlasContext,

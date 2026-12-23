@@ -384,7 +384,7 @@ def _wired(monkeypatch, script: list[AIMessage]):
 
 def _anthropic_payload(messages: list) -> dict:
     """The request body langchain-anthropic would send. Built, never sent."""
-    chat = ChatAnthropic(model="claude-sonnet-4-6", api_key="not-a-real-key")
+    chat = ChatAnthropic(model="claude-sonnet-5", api_key="not-a-real-key")
     return chat._get_request_payload(messages)
 
 

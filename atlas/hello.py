@@ -33,7 +33,7 @@ SYSTEM_PROMPT = (
 )
 
 agent = create_agent(                       # <1>
-    model="claude-sonnet-4-6",              # <2>
+    model="claude-sonnet-5",                # <2>
     tools=[kb_lookup],
     system_prompt=SYSTEM_PROMPT,            # <3>
 )
@@ -41,7 +41,7 @@ agent = create_agent(                       # <1>
 # 1. create_agent returns a compiled LangGraph graph - the runtime is
 #    underneath, even though it is never named directly.
 # 2. The model is passed as a string id; create_agent resolves it through
-#    init_chat_model, so switching providers is a one-line change.
+#    init_chat_model. Another provider also needs its own package and key.
 # 3. system_prompt=, not prompt=. This is the 1.x rename; the old keyword is
 #    the 0.x tell.
 
@@ -50,5 +50,5 @@ if __name__ == "__main__":
     result = agent.invoke(
         {"messages": [{"role": "user", "content": "What's the refund window?"}]}
     )
-    print(result["messages"][-1].content)
+    print(result["messages"][-1].text)
     # -> Refunds are available within 30 days of purchase.

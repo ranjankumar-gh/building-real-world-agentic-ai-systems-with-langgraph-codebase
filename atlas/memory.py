@@ -168,7 +168,7 @@ class Extraction(BaseModel):
 
 # Extraction decides what to remember; it does not act, so it has no tools.
 extractor = create_agent(
-    model="claude-sonnet-4-6",
+    model="claude-sonnet-5",
     tools=[],
     response_format=ProviderStrategy(Extraction),
     system_prompt=(
@@ -229,7 +229,7 @@ def build_langmem_pipeline(
     from langmem import ReflectionExecutor, create_memory_store_manager
 
     manager = create_memory_store_manager(
-        "claude-sonnet-4-6",
+        "claude-sonnet-5",
         namespace=("customer", "{customer_id}", "langmem"),
         store=store,
     )

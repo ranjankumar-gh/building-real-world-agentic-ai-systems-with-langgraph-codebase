@@ -108,6 +108,18 @@ def test_text_of_joins_multiple_text_blocks_and_skips_non_text_blocks():
     assert text_of(message) == "Part one. Part two."
 
 
+def test_text_of_skips_a_thinking_block_before_the_text():
+    """Claude Sonnet 5's default reply shape: hidden thinking, then the text."""
+    message = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+            {"type": "text", "text": "Within 30 days."},
+        ]
+    )
+
+    assert text_of(message) == "Within 30 days."
+
+
 def test_web_search_tool_answers_a_matching_query():
     result = web_search_tool.invoke({"query": "What is LangGraph?"})
 

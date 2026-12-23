@@ -34,7 +34,7 @@ REGRESSED_PROMPT = (
 
 
 def regressed_supervisor_graph(
-    model: str | BaseChatModel = "claude-sonnet-4-6",
+    model: str | BaseChatModel = "claude-sonnet-5",
 ) -> CompiledStateGraph:
     """Chapter 16's research graph, built around the regressed prompt."""
     coordinator = create_agent(

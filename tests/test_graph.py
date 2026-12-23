@@ -1479,3 +1479,22 @@ def test_the_scripted_triage_sees_the_budgeted_slice():
     )
     assert seen == [len(trim_history(long, BUDGET.history))]
     assert seen[0] < 60
+
+
+def test_a_scripted_route_is_read_past_a_thinking_block():
+    """`build_graph(model=...)` also takes a live model, and Claude Sonnet 5's
+    reply can be a thinking block and then the text. Comparing `content`, a
+    list, with the route names would send every turn to "escalate"."""
+    reply = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+            {"type": "text", "text": "answer"},
+        ]
+    )
+
+    result = build_graph(model=ScriptedModel([reply])).invoke(
+        {"messages": [HumanMessage("hello")]},
+        {"configurable": {"thread_id": "t-thinking", "customer_id": "C-1"}},
+    )
+
+    assert result["route"] == "answer"

@@ -857,7 +857,8 @@ def build_graph(
 
         def triage_node(state: AtlasState) -> dict:
             ai = model.invoke(trim_history(state["messages"], BUDGET.history))
-            route = ai.content if ai.content in ALLOWED_ROUTES else "escalate"
+            text = text_of(ai)  # content may be blocks: thinking, then text
+            route = text if text in ALLOWED_ROUTES else "escalate"
             return {
                 "route": route,
                 "retrieve_attempts": 0,

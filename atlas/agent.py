@@ -11,7 +11,7 @@ graph).
 "Binding the model" shows two ways to pass the model to `create_agent`:
 a bare string id (the common case; `create_agent` resolves it through
 `init_chat_model`) and a configured `init_chat_model` instance (needed once
-you set parameters like temperature or a token cap).
+you set parameters like a token cap or a timeout).
 `build_resolve_agent_from_model_id` below is the string-shorthand builder;
 `resolve_agent`, the module's live default, uses the configured instance.
 Both are kept so neither binding style silently overwrites the other - the
@@ -25,9 +25,9 @@ Chapter 8, "Composing the stack", attaches `atlas/middleware.py`'s stack to
 summarization, the custom `AuthorityGate`, and the `HumanInTheLoopMiddleware`
 placeholder (list order is nesting order; first = outermost). The approval
 layer now goes before the gates; see `RESOLVE_MIDDLEWARE`'s annotation.
-The chapter's own code sample shows `model="claude-sonnet-4-6"` for brevity,
+The chapter's own code sample shows `model="claude-sonnet-5"` for brevity,
 but `resolve_agent` keeps the Chapter 7 configured `init_chat_model` instance
-below (`temperature=0, max_tokens=1024`) rather than silently dropping it -
+below (`max_tokens=16_000`) rather than silently dropping it -
 the middleware argument is the only thing this chapter's increment changes
 about `resolve_agent`.
 
@@ -92,7 +92,7 @@ RESOLVE_PROMPT = (
 )
 
 
-def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-4-6"):
+def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-5"):
     """The string-shorthand binding: create_agent resolves `model_id`
     through init_chat_model. See "Binding the model"."""
     return create_agent(
@@ -101,8 +101,10 @@ def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-4-6"):
 
 
 # The configured-instance binding, used when model parameters matter
-# (temperature, token caps, timeouts). This is the module's live default.
-model = init_chat_model("claude-sonnet-4-6", temperature=0, max_tokens=1024)
+# (token caps, timeouts). This is the module's live default. Claude Sonnet 5
+# thinks by default and rejects `temperature`. `max_tokens` covers the thinking
+# and the answer together, so a cap sized for the answer alone can cut it off.
+model = init_chat_model("claude-sonnet-5", max_tokens=16_000)
 
 # Chapter 12: the explicit per-turn context budget. See "Enforcing the
 # budget" - BUDGET (history=4000, retrieved=2000) lives in atlas/context.py,
@@ -253,7 +255,7 @@ async def build_resolve_agent() -> CompiledStateGraph:
     if not mcp_tools:  # <1>
         raise RuntimeError("MCP server returned no tools; refusing to start.")
     return create_agent(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5",
         tools=RESOLVE_TOOLS + mcp_tools,  # <2>
         system_prompt=RESOLVE_PROMPT,
         context_schema=AtlasContext,  # Chapter 23: the same gates as

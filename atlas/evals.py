@@ -205,7 +205,7 @@ def tool_call_correct(outputs: dict, reference_outputs: dict) -> dict | bool:
     )
 
 
-JUDGE_MODEL = "anthropic:claude-sonnet-4-6"
+JUDGE_MODEL = "anthropic:claude-sonnet-5"
 
 ONLINE_CORRECTNESS_PROMPT = """\
 You are grading a customer-support answer. There is no reference answer.

@@ -54,9 +54,10 @@ TOOLS_BY_NAME = {"issue_refund": issue_refund}
 
 
 def build_model() -> Runnable:
-    """The real path: Claude via LangChain, with tools bound. Swap the model
-    id to change providers; the loop below does not change."""
-    model = init_chat_model("claude-sonnet-4-6", temperature=0)
+    """The real path: Claude via LangChain, with tools bound. The loop below
+    works with any model that calls tools. Another provider's model also needs
+    that provider's package and API key."""
+    model = init_chat_model("claude-sonnet-5")
     return model.bind_tools(list(TOOLS_BY_NAME.values()))
 
 

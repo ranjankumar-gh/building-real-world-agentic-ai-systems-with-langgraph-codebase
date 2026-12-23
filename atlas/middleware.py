@@ -112,7 +112,7 @@ def redact_email(text: str) -> str:
 
 # --- History summarization: bound context growth, keep recent turns. -------
 summarizer = SummarizationMiddleware(
-    model=init_chat_model("claude-sonnet-4-6"),
+    model=init_chat_model("claude-sonnet-5"),
     trigger=("tokens", 4000),  # summarize once history crosses 4k tokens
     keep=("messages", 20),  # always keep the 20 most recent messages verbatim
 )

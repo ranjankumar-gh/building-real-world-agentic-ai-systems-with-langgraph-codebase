@@ -177,7 +177,7 @@ checkpointer = InMemorySaver()
 store = build_dev_store()
 
 deep_research_agent = create_deep_agent(
-    model="claude-sonnet-4-6",
+    model="claude-sonnet-5",
     tools=[source_lookup],
     system_prompt=(
         "You are Atlas's deep research agent. Break the request into sources, delegate "

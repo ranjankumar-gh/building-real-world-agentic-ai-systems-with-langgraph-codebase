@@ -192,7 +192,7 @@ def test_reference_reaches_the_model_after_the_summarizer_and_the_budget() -> No
     assert count_tokens_approximately(rest) <= 300  # the slice is the history's
     out = agent.invoke({"messages": state["messages"], "reference": "R"})
     assert len(out["messages"]) < len(state["messages"])  # the summarizer fired
-    chat = ChatAnthropic(model="claude-sonnet-4-6", api_key="not-a-real-key")
+    chat = ChatAnthropic(model="claude-sonnet-5", api_key="not-a-real-key")
     payload = chat._get_request_payload(received)  # built, never sent
     anthropic_system, turns = payload["system"], payload["messages"]
     assert isinstance(anthropic_system, str) and "Orders ship" in anthropic_system

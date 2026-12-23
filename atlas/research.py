@@ -175,7 +175,7 @@ class SupervisorState(AgentState):
 
 
 supervisor = create_agent(
-    model="claude-sonnet-4-6",
+    model="claude-sonnet-5",
     tools=[
         make_handoff("web_research", "Delegate a web-search sub-task."),
         make_handoff("doc_research", "Delegate an internal-docs sub-task."),
@@ -203,7 +203,7 @@ def report(specialist: str, finding: str) -> HumanMessage:
 def web_research(state: ResearchState) -> dict:
     """A specialist node: reads its SCOPED assignment, not the transcript."""
     agent = create_agent(
-        model="claude-sonnet-4-6", tools=[web_search_tool], name="web-research"
+        model="claude-sonnet-5", tools=[web_search_tool], name="web-research"
     )
     result = agent.invoke(
         {"messages": [{"role": "user", "content": state["assignment"]}]}
@@ -223,7 +223,7 @@ def doc_research(state: ResearchState) -> dict:
     distinct trace name, so a trace tree does not read as the same
     specialist calling itself twice."""
     agent = create_agent(
-        model="claude-sonnet-4-6", tools=[search_kb], name="doc-research"
+        model="claude-sonnet-5", tools=[search_kb], name="doc-research"
     )
     result = agent.invoke(
         {"messages": [{"role": "user", "content": state["assignment"]}]}

@@ -44,7 +44,7 @@ TRIAGE_PROMPT = (
 )
 
 triage_agent = create_agent(
-    model="claude-sonnet-4-6",
+    model="claude-sonnet-5",
     tools=[],  # triage decides; it does not act
     response_format=ProviderStrategy(TriageResult),
     system_prompt=TRIAGE_PROMPT,

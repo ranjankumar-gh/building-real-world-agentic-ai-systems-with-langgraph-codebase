@@ -85,7 +85,7 @@ def test_stack_composes_without_duplicate_middleware_errors():
         return x
 
     agent = create_agent(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5",
         tools=[_dummy_tool],
         system_prompt="test",
         middleware=[pii, summarizer, AuthorityGate(), approval],
@@ -329,7 +329,7 @@ def _probe_order(shipped: bool) -> tuple[list[str], list[str]]:
     else:
         stack = [probe, summarizer, AuthorityGate(), approval, pii]
     agent = create_agent(
-        model="claude-sonnet-4-6",
+        model="claude-sonnet-5",
         tools=[set_ticket_status],
         middleware=[*stack, _ModelInputProbe(model_in)],
     )

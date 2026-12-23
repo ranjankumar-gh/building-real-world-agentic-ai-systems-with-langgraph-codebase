@@ -104,7 +104,7 @@ def test_resolve_agent_still_compiles_with_the_context_budget_added():
 def test_build_resolve_agent_from_model_id_accepts_a_bare_string_id():
     """The string-shorthand binding: create_agent resolves the id through
     init_chat_model, with no separate init_chat_model call needed."""
-    agent = build_resolve_agent_from_model_id("claude-sonnet-4-6")
+    agent = build_resolve_agent_from_model_id("claude-sonnet-5")
 
     assert hasattr(agent, "invoke")
 
@@ -572,3 +572,13 @@ def test_the_mcp_builder_carries_the_same_gates(monkeypatch):
 
     assert seen["middleware"] is RESOLVE_MIDDLEWARE
     assert seen["context_schema"] is AtlasContext
+
+
+def test_the_live_model_sends_no_sampling_parameters_and_leaves_room_to_think():
+    """Claude Sonnet 5 answers a non-default `temperature` with a 400 error, and
+    `max_tokens` covers its thinking as well as the answer. The upper bound is
+    the size past which the Anthropic SDK asks for streaming."""
+    payload = agent_module.model._get_request_payload("hi")
+
+    assert not {"temperature", "top_p", "top_k"} & payload.keys()
+    assert 4096 < payload["max_tokens"] <= 21_333
