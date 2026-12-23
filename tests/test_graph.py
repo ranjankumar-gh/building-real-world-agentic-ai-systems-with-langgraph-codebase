@@ -238,11 +238,12 @@ def test_route_after_retrieve_escalates_on_a_recorded_error_even_with_attempts_l
 
 
 def test_escalate_returns_a_delta_only_and_does_not_touch_the_input_state():
-    state = _state(ticket=None)
+    state = _state(ticket=None, messages=[HumanMessage("hi")])
 
     delta = escalate(state)
 
-    assert delta == {"ticket": {"status": "escalated"}}
+    assert delta["ticket"]["status"] == "escalated"
+    assert [m.text for m in delta["messages"]] == ["I'm passing you to a person."]
     assert state["ticket"] is None
 
 
@@ -352,8 +353,9 @@ def test_an_article_larger_than_the_slice_retries_then_escalates(monkeypatch):
 
     assert len(calls) == MAX_RETRIEVE_ATTEMPTS  # the first try plus two retries
     assert result["retrieved"] == []
-    assert result["ticket"] == {"status": "escalated"}
-    assert not any(isinstance(m, AIMessage) for m in result["messages"])
+    assert result["ticket"]["status"] == "escalated"
+    said = [m.text for m in result["messages"] if isinstance(m, AIMessage)]
+    assert said == ["I'm passing you to a person."]
 
 
 def test_triage_hands_classify_the_history_slice_and_state_keeps_every_turn(
@@ -637,7 +639,7 @@ def test_a_query_that_keeps_coming_back_empty_retries_then_escalates_gracefully(
     result = graph.invoke({"messages": FOLLOW_UP}, config)
 
     assert result["retrieve_attempts"] == MAX_RETRIEVE_ATTEMPTS
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
 
 
 def test_triage_resets_the_loop_guard_for_every_new_question(monkeypatch):
@@ -684,7 +686,7 @@ def test_a_second_question_on_the_same_thread_gets_its_own_retries(monkeypatch):
 
         assert len(calls) == MAX_RETRIEVE_ATTEMPTS
         assert result["retrieve_attempts"] == MAX_RETRIEVE_ATTEMPTS
-        assert result["ticket"] == {"status": "escalated"}
+        assert result["ticket"]["status"] == "escalated"
 
 
 def test_a_recorded_failure_does_not_escalate_the_next_question(monkeypatch):
@@ -737,7 +739,7 @@ def test_a_second_question_on_the_same_thread_starts_with_no_documents(
     second = graph.invoke({"messages": [{"role": "user", "content": "q2"}]}, config)
 
     assert second["retrieved"] == []
-    assert second["ticket"] == {"status": "escalated"}
+    assert second["ticket"]["status"] == "escalated"
 
 
 def test_the_retrieved_reset_keeps_dedup_within_a_question(monkeypatch):
@@ -799,7 +801,7 @@ def test_a_failing_knowledge_base_routes_to_escalate_instead_of_a_fake_answer(
     result = graph.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
 
     assert result["error"] == "knowledge base is down"
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
 
 
 def test_an_off_menu_triage_route_escalates_without_ever_reaching_a_bad_node(
@@ -813,7 +815,7 @@ def test_an_off_menu_triage_route_escalates_without_ever_reaching_a_bad_node(
     result = graph.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
 
     assert result["route"] == "escalate"
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
 
 
 def test_retry_policy_is_attached_to_the_retrieve_node():
@@ -982,7 +984,7 @@ def test_a_refund_that_keeps_failing_exhausts_retries_then_escalates_end_to_end(
     )
 
     assert len(attempts) == 3  # max_attempts on the refund node's RetryPolicy
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
     assert result["error"] == "refund not confirmed; needs manual review"
 
 
@@ -1164,7 +1166,7 @@ def test_resuming_with_an_edit_re_validates_before_crossing_the_membrane(
     )
 
     assert result.get("refund_done") is not True
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
     assert result["error"] == "edited amount 4900.0 out of policy"
 
 
@@ -1251,7 +1253,7 @@ def test_an_amount_above_the_original_is_refused_and_escalates_end_to_end(
 
     assert attempts == [4900.0]  # deterministic refusal: not retried
     assert result.get("refund_done") is not True
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
     assert result["error"] == "refund not confirmed; needs manual review"
     assert effects._REFUNDS["T-0049"]["status"] == "pending"
 
@@ -1293,7 +1295,7 @@ def test_a_rejected_refund_records_the_decision_too(monkeypatch):
     )
 
     assert result.get("refund_done") is not True
-    assert result["ticket"] == {"status": "escalated"}
+    assert result["ticket"]["status"] == "escalated"
     assert result["approval"]["decision"] == "reject"
     assert result["approval"]["by"] == "lead@example.com"
 

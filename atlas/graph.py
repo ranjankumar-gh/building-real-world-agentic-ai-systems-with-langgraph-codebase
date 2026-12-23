@@ -198,7 +198,7 @@ from atlas.auth import role_of
 from atlas.context import BUDGET, select_docs, trim_history
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
 from atlas.graph_approved import approval_gate
-from atlas.graph_refund import hand_over
+from atlas.graph_refund import escalate, hand_over
 from atlas.helpers import compose_answer, search_kb
 from atlas.memory import profile_ns, relevant_memories
 from atlas.naive import ChatModel
@@ -341,13 +341,6 @@ def answer(state: AtlasState) -> dict:
     return {"messages": [AIMessage(content=reply)]}
 
 
-def escalate(state: AtlasState) -> dict:
-    """The graceful exit the retry loop and the model's off-menu routes both
-    fall back to. Same shape as the Chapter 3 whiteboard's escalate node
-    (atlas/graph_sketch.py) - Chapter 6 is what finally wires it in."""
-    return {"ticket": {"status": "escalated"}}
-
-
 def refund_already_done(state: AtlasState) -> bool:
     """Chapter 10, "State migration without downtime": the additive-
     migration-safe read. A checkpoint written before this chapter has no
@@ -423,12 +416,12 @@ def make_approval_gate(served: bool) -> Callable[..., Command]:
     def audited_approval_gate(
         state: AtlasState, config: RunnableConfig, runtime: Runtime
     ) -> Command[Literal["refund", "escalate"]]:
-        if state.get("ticket") and "id" not in state["ticket"]:
-            # an escalated ticket ({"status": "escalated"}) has nothing left
-            # to approve: end cleanly rather than wedge the thread on KeyError
+        ticket = state.get("ticket") or {}
+        if "id" not in ticket or ticket.get("status") == "escalated":
+            # nothing to approve, or a person has this ticket already: end
+            # cleanly rather than wedge the thread or ask again
             return Command(update={"error": "no ticket to refund"}, goto="escalate")
         command = approval_gate(state)  # raises GraphInterrupt until a human decides
-        ticket = state["ticket"]
         approved = command.update.get("ticket", ticket)
         approval = {
             **command.update["approval"],

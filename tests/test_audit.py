@@ -346,7 +346,7 @@ def test_a_forged_by_from_a_non_approver_is_refused_and_nothing_is_charged(
 
     assert charged == []
     assert out.get("refund_done") is not True
-    assert out["ticket"] == {"status": "escalated"}
+    assert out["ticket"] == {**TICKET, "status": "escalated"}
     [row] = _rows(g)
     assert row["by"] == "agent-7" and row["amount"] is None
     assert "may not approve" in row["refused"]
