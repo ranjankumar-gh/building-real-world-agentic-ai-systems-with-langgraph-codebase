@@ -11,7 +11,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
+import httpx
 import pytest
+import requests
 from langchain.agents import create_agent
 from langchain.agents.structured_output import (
     ProviderStrategy,
@@ -136,6 +138,73 @@ def test_the_mark_reaches_anthropics_api() -> None:
 
     assert _sent("error")["is_error"] is True
     assert not _sent("success").get("is_error")
+
+
+def _find_article(find: Callable[[str], str], caught: type[Exception]):
+    """The tool that Chapter 7 prints, with the backend and the caught error open."""
+
+    @tool
+    def find_article(query: str) -> str:
+        """Find a help article. Use it before you state a policy."""
+        try:
+            article = find(query)
+        except caught as exc:
+            raise ToolException(
+                "The search is down, so nothing was looked up. "
+                "Say so, and don't answer from memory."
+            ) from exc
+        if not article:
+            raise ToolException("No article was found. Say so, and don't guess.")
+        return article
+
+    find_article.handle_tool_error = True
+    return find_article
+
+
+ERRORS = [
+    TimeoutError("x"),
+    httpx.ConnectError("x"),
+    httpx.ReadTimeout("x"),
+    requests.ConnectionError("x"),
+]
+
+
+@pytest.mark.parametrize("error", [ConnectionError("x"), *ERRORS], ids=repr)
+def test_the_printed_tool_reports_every_error_and_the_next_question_works(
+    error: Exception,
+) -> None:
+    def find(query: str) -> str:
+        raise error
+
+    model = _model(_call("find_article", query="x"), DONE, AIMessage("Hello again"))
+    tools = [_find_article(find, Exception)]
+    agent = create_agent(model, tools, checkpointer=InMemorySaver())
+    thread = {"configurable": {"thread_id": "one conversation"}}
+    assert _ask(agent, "first", thread)[2].status == "error"
+    _ask(agent, "second", thread)
+    assert [m.type for m in model.seen[-1]] == ["human", "ai", "tool", "ai", "human"]
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=repr)
+def test_catching_only_pythons_connection_error_misses_the_others(error: Exception) -> None:
+    def find(query: str) -> str:
+        raise error
+
+    model = _model(_call("find_article", query="x"), DONE)
+    tools = [_find_article(find, ConnectionError)]
+    agent = create_agent(model, tools, checkpointer=InMemorySaver())
+    thread = {"configurable": {"thread_id": "one conversation"}}
+    with pytest.raises(type(error)):
+        _ask(agent, "first", thread)
+    _ask(agent, "second", thread)
+    assert [m.type for m in model.seen[-1]] == ["human", "ai", "human"]
+
+
+def test_the_printed_tool_reports_a_blank_as_a_failure() -> None:
+    tools = [_find_article(lambda query: "", Exception)]
+    result = _ask(create_agent(_model(_call("find_article", query="x"), DONE), tools))[2]
+    assert result.status == "error"
+    assert "No article was found" in result.content
 
 
 def test_a_value_off_the_list_never_reaches_the_ticket() -> None:
