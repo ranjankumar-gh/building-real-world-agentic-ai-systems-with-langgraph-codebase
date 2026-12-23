@@ -46,10 +46,10 @@ def guarded_resolve(
     model: BaseChatModel = model,
     tools: Sequence[BaseTool] = RESOLVE_TOOLS,
     checkpointer: BaseCheckpointSaver | None = None,
-    rules: Sequence[AgentMiddleware] = RULES,
+    rules: Sequence[AgentMiddleware] = CAREFUL_RULES,
 ) -> CompiledStateGraph:
     """Resolve with its rules. The pause for approval needs a checkpointer to
-    resume, which Chapter 9 introduces. Chapter 10 passes `CAREFUL_RULES`."""
+    resume, which Chapter 9 introduces. Chapter 8 measured it with `RULES`."""
     return create_agent(
         model=model,
         tools=tools,

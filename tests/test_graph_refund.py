@@ -34,7 +34,7 @@ from atlas import effects, graph_refund, tools
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
 from atlas.graph_refund import carry_on, question, refunding_atlas
 from atlas.graph_saved import standing
-from atlas.resolve_guarded import CAREFUL_RULES, guarded_resolve
+from atlas.resolve_guarded import RULES, guarded_resolve
 from atlas.tools import KnowledgeBaseUnavailable
 from atlas.triage import TriageResult
 from tests.test_shared_point import call, scripted, unanswered
@@ -718,7 +718,7 @@ def test_a_failed_change_is_answered_and_ends_with_a_person(careful) -> None:
     model = scripted(
         call("set_ticket_status", ticket_id="T-1001", status="resolved"), "Hello again."
     )
-    rules = {"rules": CAREFUL_RULES} if careful else {}
+    rules = {} if careful else {"rules": RULES}
     agent = guarded_resolve(model, [set_ticket_status], InMemorySaver(), **rules)
     agent.invoke({"messages": [("user", "Close it")]}, on("t"))
     yes = Command(resume={"decisions": [{"type": "approve"}]})

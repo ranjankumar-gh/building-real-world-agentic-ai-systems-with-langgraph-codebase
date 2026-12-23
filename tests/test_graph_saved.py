@@ -30,7 +30,7 @@ from atlas import graph_triage
 from atlas.graph_saved import ask_saved, conversation, saved_atlas, standing
 from atlas.graph_triage import TriageResult
 from atlas.middleware import redact_email
-from atlas.resolve_guarded import guarded_resolve
+from atlas.resolve_guarded import RULES, guarded_resolve
 from tests.test_shared_point import call, scripted, unanswered
 
 DSN = os.environ.get("ATLAS_POSTGRES_TEST_DSN", "")
@@ -314,7 +314,10 @@ class Change:
 
         wants = call("set_ticket_status", ticket_id="T-1001", status="resolved")
         self.model = scripted(wants, "Hello again.")
-        self.agent = guarded_resolve(self.model, [set_ticket_status], InMemorySaver())
+        saver = InMemorySaver()
+        self.agent = guarded_resolve(
+            self.model, [set_ticket_status], saver, rules=RULES
+        )
         self.agent.invoke(ask("Please close it"), on("t"))
 
     def approve(self) -> None:

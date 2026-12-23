@@ -520,7 +520,7 @@ def test_a_failed_change_still_ends_the_run():
         raise TimeoutError("no reply")
 
     model = scripted(call("set_ticket_status", ticket_id="T-1001", status="resolved"))
-    agent = guarded_resolve(model, [broken], checkpointer=InMemorySaver())
+    agent = guarded_resolve(model, [broken], InMemorySaver(), rules=RULES)
     ask(agent, "go", THREAD)
     with pytest.raises(TimeoutError):
         agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), THREAD)
@@ -537,7 +537,7 @@ def test_the_next_question_goes_out_with_the_failed_changes_loose_end():
     model = scripted(
         call("set_ticket_status", ticket_id="T-1001", status="resolved"), "ok"
     )
-    agent = guarded_resolve(model, [broken], checkpointer=InMemorySaver())
+    agent = guarded_resolve(model, [broken], InMemorySaver(), rules=RULES)
     ask(agent, "go", THREAD)
     with pytest.raises(TimeoutError):
         agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), THREAD)
