@@ -383,6 +383,23 @@ def test_an_edit_after_a_refund_on_that_ticket_is_refused(atlas) -> None:
     assert said(atlas, on("tuesday")).startswith("I can't make that refund")
 
 
+def test_an_edited_amount_is_not_given_the_receipt_of_an_earlier_refund(
+    atlas, monkeypatch
+) -> None:
+    hear(atlas, on("monday"), "Refund me", TICKET)
+    decide(atlas, on("monday"), open_question(atlas, on("monday")).id, YES)
+
+    def silent(*args: Any) -> str:
+        raise effects.RefundError("no reply")
+
+    monkeypatch.setattr(graph_refund, "charge_refund", silent)
+    hear(atlas, on("tuesday"), "And again", TICKET)
+    asked = open_question(atlas, on("tuesday"))
+    decide(atlas, on("tuesday"), asked.id, {"type": "edit", "amount": 5.0})
+    assert "couldn't confirm" in said(atlas, on("tuesday"))
+    assert not atlas.get_state(on("tuesday")).values["refund_done"]
+
+
 def test_a_wrong_answer_can_be_followed_by_a_right_one(atlas) -> None:
     hear(atlas, T, "Refund me", TICKET)
     asked = open_question(atlas)
