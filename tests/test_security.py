@@ -249,7 +249,7 @@ def test_injection_guard_passes_a_command_with_no_messages_through_untouched():
 
 
 def _task_command(content: str) -> Command:
-    """What deepagents 0.6.3's `task` tool returns: the sub-agent's answer as
+    """What deepagents' `task` tool returns: the sub-agent's answer as
     a ToolMessage inside a Command's update, beside other state keys."""
     return Command(
         update={

@@ -17,29 +17,32 @@ tool (`task`), the isolated context, and the result aggregation.
 
 `research_namespace` scopes research artifacts the same way Chapter 13's
 `profile_ns` scopes profile facts. It is written against the ACTUAL
-`deepagents==0.6.x` `NamespaceFactory` contract, not the chapter's earlier
+deepagents `NamespaceFactory` contract, not the chapter's earlier
 draft: `StoreBackend` calls a namespace factory with its own `Runtime`
 instance, never the run's `config` dict (verified against
 `deepagents.backends.store.NamespaceFactory` and `langgraph.runtime.
 Runtime`'s own docstring, which says plainly that `Runtime` does not carry
 `config` - use `get_config()` from `langgraph.config` instead, or inject
 `config` as a node/tool parameter). A `config["configurable"][...]`-style
-function passed as `namespace=` raises `TypeError: '_NamespaceRuntimeCompat'
-object is not subscriptable` the moment `StoreBackend` calls it - confirmed
-against the installed 0.6.3 package, not assumed from the docs. This module
+function passed as `namespace=` raises `TypeError: 'Runtime' object is not
+subscriptable` the moment `StoreBackend` calls it - confirmed
+against the installed package, not assumed from the docs. This module
 therefore takes the `runtime` argument `StoreBackend` actually passes (named
 for what it is, even though the factory here does not otherwise use it) and
-reads `customer_id` out of `get_config()`, the accessor `StoreBackend`'s own
-legacy path already uses internally for the same purpose.
+reads `customer_id` out of `get_config()`.
 
 `research_namespace` also applies Chapter 13's `SAFE_ID` check before it
 builds the tuple. `StoreBackend`'s `ls`/`glob`/`grep` list files with
-`store.search(namespace)`, which takes a namespace PREFIX, and PostgresStore
-matches a prefix as `prefix LIKE '<dot-joined namespace>%'`. deepagents'
-own validator allows "_" and "." in a namespace component, and "_" is a
-LIKE wildcard, so an unchecked "cust_42" would list "cust-42"'s research
-files. `SAFE_ID` refuses "_", "." and "%", the same rule `profile_ns`
-enforces for profile facts.
+`store.search(namespace)`, which takes a namespace PREFIX. Before
+langgraph-checkpoint-postgres 3.1.1, PostgresStore matched a prefix as
+`prefix LIKE '<dot-joined namespace>%'`, where "_" is a wildcard, so an
+unchecked "cust_42" listed "cust-42"'s research files. The pinned version
+escapes it. `SAFE_ID` still refuses "_", "." and "%", the same rule
+`profile_ns` enforces for profile facts.
+
+`TodoListMiddleware` gives the main agent `write_todos`. deepagents 0.6 added
+it to every deep agent; since 0.7 planning is opt-in, and without it the
+prompt below would name a tool the model does not have.
 
 `checkpointer`/`store` are the same Chapter 9 / Chapter 13 dev defaults
 `atlas/graph.py` and `atlas/memory.py` already establish - `InMemorySaver`
@@ -83,7 +86,7 @@ inherits the main agent's tools. Two layers screen it:
   result without wrapping it twice, and re-tags any other tool's wrapper
   under that tool's own name.
 
-deepagents 0.6.3 builds its default general-purpose sub-agent WITHOUT the
+deepagents (0.7.56) builds its default general-purpose sub-agent WITHOUT the
 caller's `middleware=`, so that sub-agent's reads of `/findings/` would go
 unscreened. A `SubAgent` named "general-purpose" replaces the default (the
 override `create_deep_agent` documents for `subagents=`), so
@@ -94,6 +97,7 @@ constant is imported.
 
 from deepagents import create_deep_agent
 from deepagents.backends.store import StoreBackend
+from langchain.agents.middleware import TodoListMiddleware
 from langchain.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config, get_stream_writer
@@ -181,7 +185,10 @@ deep_research_agent = create_deep_agent(
         "and compose a final report from the files under /findings/."
     ),
     subagents=subagents,
-    middleware=[InjectionGuard()],
+    middleware=[
+        TodoListMiddleware(),  # write_todos: planning is opt-in since deepagents 0.7
+        InjectionGuard(),
+    ],
     backend=StoreBackend(store=store, namespace=research_namespace),
     checkpointer=checkpointer,
     store=store,

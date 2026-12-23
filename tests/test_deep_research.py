@@ -16,7 +16,7 @@ tests that used to call it that way are rewritten here to run it from inside
 a real (tiny) compiled graph instead - see `_run_source_lookup_in_a_graph`.
 
 The `research_namespace` tests are the load-bearing ones for this chapter:
-they confirm, against the ACTUALLY INSTALLED `deepagents==0.6.x`, that the
+they confirm, against the ACTUALLY INSTALLED `deepagents`, that the
 namespace factory contract is "called with a `Runtime`, not the run's
 `config` dict" - `Runtime` does not carry `config` (verified against
 `langgraph.runtime.Runtime`'s own docstring) - and that reading
@@ -24,7 +24,7 @@ namespace factory contract is "called with a `Runtime`, not the run's
 the correct, per-customer namespace tuple. An earlier draft of this module
 took `config: dict` and read `config["configurable"]["customer_id"]`
 directly; `StoreBackend` never passes a dict there, so that draft raised
-`TypeError: '_NamespaceRuntimeCompat' object is not subscriptable` the
+`TypeError: 'Runtime' object is not subscriptable` the
 moment a backend operation ran - confirmed against the installed package,
 not assumed from the docs, and fixed here before the .qmd shipped it."""
 
@@ -130,6 +130,26 @@ def test_deep_research_agent_compiles_to_an_invokable_graph_without_calling_the_
     assert hasattr(deep_research_agent, "invoke")
 
 
+def test_the_main_agent_has_the_planning_tool_its_prompt_names(monkeypatch):
+    """deepagents 0.7 made planning opt-in. The prompt says to track progress
+    with write_todos, so the model must be offered it."""
+    from langchain_anthropic import ChatAnthropic
+
+    offered: list[set[str]] = []
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        offered.append({t.get("name") for t in kwargs.get("tools", [])})
+        return ChatResult(generations=[ChatGeneration(message=AIMessage("done"))])
+
+    monkeypatch.setattr(ChatAnthropic, "_generate", _generate)
+    deep_research_agent.invoke(
+        {"messages": [{"role": "user", "content": "Research the SLA."}]},
+        {"configurable": {"thread_id": "planning", "customer_id": "cust-42"}},
+    )
+
+    assert {"write_todos", "task", "source_lookup"} <= offered[0]
+
+
 def test_research_namespace_raises_outside_a_graph_run():
     """`get_config()` requires an active runnable context - calling the
     factory directly, the way a `config: dict`-typed version would have
@@ -183,7 +203,7 @@ def test_deep_research_agent_uses_the_shared_dev_checkpointer_and_store():
 
 
 # --- Chapter 18, "Production considerations": research_namespace refuses an
-# --- id that could widen a PostgresStore prefix match (Chapter 13's SAFE_ID).
+# --- id that could widen a text prefix match (Chapter 13's SAFE_ID).
 
 
 def _namespace_in_graph(customer_id: str) -> tuple[str, ...]:
@@ -206,9 +226,10 @@ def _namespace_in_graph(customer_id: str) -> tuple[str, ...]:
     return out["ns"]
 
 
-def _postgres_prefix_matches(prefix: tuple[str, ...], stored: tuple[str, ...]) -> bool:
-    """PostgresStore's search: `store.prefix LIKE '<dot-joined prefix>%'`,
-    where "_" matches any one character and "%" any run."""
+def _text_prefix_matches(prefix: tuple[str, ...], stored: tuple[str, ...]) -> bool:
+    """PostgresStore's search before langgraph-checkpoint-postgres 3.1.1:
+    `store.prefix LIKE '<dot-joined prefix>%'`, where "_" matches any one
+    character and "%" any run."""
     pattern = _namespace_to_text(prefix) + "%"
     regex = "".join(
         ".*" if c == "%" else "." if c == "_" else re.escape(c) for c in pattern
@@ -222,9 +243,10 @@ def test_research_namespace_refuses_an_unsafe_customer_id(bad_id):
         _namespace_in_graph(bad_id)
 
 
-def test_unsafe_id_would_leak_on_a_postgres_prefix_match():
-    """Why the check exists: unchecked, "cust_42" lists "cust-42"'s files."""
-    assert _postgres_prefix_matches(
+def test_unsafe_id_would_leak_on_a_text_prefix_match():
+    """Why the check exists: unchecked, on a store that matches prefixes as
+    LIKE patterns, "cust_42" lists "cust-42"'s files."""
+    assert _text_prefix_matches(
         ("customer", "cust_42", "research"), ("customer", "cust-42", "research")
     )
 
@@ -236,8 +258,8 @@ def test_a_safe_id_cannot_prefix_match_a_longer_id():
     ns_123 = _namespace_in_graph("123")
 
     assert ns_12 == ("customer", "12", "research")
-    assert not _postgres_prefix_matches(ns_12, ns_123)
-    assert _postgres_prefix_matches(ns_12, ns_12)
+    assert not _text_prefix_matches(ns_12, ns_123)
+    assert _text_prefix_matches(ns_12, ns_12)
 
 
 # --- "The task tool fans out through Send" and "StateBackend vs StoreBackend":
@@ -422,7 +444,7 @@ def test_state_backend_files_stay_in_the_writing_threads_checkpoint():
     assert sorted(files) == ["/findings/s1.md", "/findings/s2.md", "/findings/s3.md"]
 
     later = agent.invoke({"messages": [{"role": "user", "content": "list"}]}, thread_b)
-    assert _last_ls(later) == "[]"
+    assert _last_ls(later) == "No files found"
 
 
 def test_store_backend_files_reach_a_new_thread_for_the_same_customer():
@@ -444,4 +466,4 @@ def test_store_backend_files_reach_a_new_thread_for_the_same_customer():
     stranger = agent.invoke({"messages": [{"role": "user", "content": "list"}]}, other)
 
     assert "/findings/s1.md" in _last_ls(later)
-    assert _last_ls(stranger) == "[]"
+    assert _last_ls(stranger) == "No files found"
