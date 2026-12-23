@@ -22,7 +22,10 @@ retry cycle guarded by the explicit `retrieve_attempts` state counter - not
 by LangGraph's `recursion_limit` - which `triage` resets (with `error` and
 `retrieved`) at the start of every question, and records a
 `KnowledgeBaseUnavailable` failure in state instead of crashing or answering
-on top of it. `triage_with_command` is the chapter's `Command` alternative:
+on top of it. Each pass sends a different search, and the loop ends early when
+there's no different one left (`atlas/queries.py`). The chapter's own graph,
+before the later chapters' steps, is kept in atlas/graph_branching.py.
+`triage_with_command` is the chapter's `Command` alternative:
 update state and route in one move. It is intentionally not wired into
 `builder` below, the same way Chapter 4's `retrieve_async` is defined but
 unused - the chapter's own guidance is to default to conditional edges and
@@ -183,7 +186,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -199,6 +202,7 @@ from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency
 from atlas.helpers import compose_answer, search_kb
 from atlas.memory import profile_ns, relevant_memories
 from atlas.naive import ChatModel
+from atlas.queries import next_search
 from atlas.research import research_graph
 from atlas.security import APPROVER_ROLES
 from atlas.state import AtlasState
@@ -281,9 +285,13 @@ def retrieve(state: AtlasState) -> dict:
 
     Chapter 12 caps the results to the retrieved slice here, before routing:
     an article too large for the slice leaves nothing usable, and the bounded
-    retry and escalation handle it like any other empty search."""
+    retry and escalation handle it like any other empty search.
+
+    v1.3: each pass sends a different search (`atlas/queries.py`), because the
+    same search of the same articles returns the same nothing."""
+    query = next_search(state["messages"], state.get("retrieve_attempts", 0))
     try:
-        hits = search_kb(state["messages"])
+        hits = search_kb([HumanMessage(query or "")])
     except KnowledgeBaseUnavailable as exc:
         return {"error": str(exc)}  # record the failure - do not pretend it worked
     docs = select_docs(hits, BUDGET.retrieved)  # Chapter 12: cap before routing
@@ -310,6 +318,8 @@ def route_after_retrieve(
         return "answer"  # got results -> answer
     if state["retrieve_attempts"] >= MAX_RETRIEVE_ATTEMPTS:
         return "escalate"  # gave up -> human, gracefully
+    if next_search(state["messages"], state["retrieve_attempts"]) is None:
+        return "escalate"  # nothing new to try -> human, without another wait
     return "retrieve"  # bounded retry
 
 

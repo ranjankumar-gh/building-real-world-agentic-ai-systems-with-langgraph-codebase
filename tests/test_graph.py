@@ -114,6 +114,14 @@ def _state(**overrides) -> AtlasState:
     return base
 
 
+# Two customer messages give a question three different searches (Chapter 6):
+# as asked, its main words, and the main words of both messages.
+FOLLOW_UP = [
+    {"role": "user", "content": "Hello there, Atlas"},
+    {"role": "user", "content": "Do you sell submarines?"},
+]
+
+
 def _decision(route: str):
     """Stand-in for a validated TriageResult - just enough shape (`.route`)
     for `triage`/`triage_with_command` to read, without going through the
@@ -208,7 +216,8 @@ def test_route_after_retrieve_answers_once_results_come_back():
 
 
 def test_route_after_retrieve_retries_while_under_the_cap():
-    state = _state(retrieved=[], retrieve_attempts=MAX_RETRIEVE_ATTEMPTS - 1)
+    messages = [HumanMessage(m["content"]) for m in FOLLOW_UP]
+    state = _state(messages=messages, retrieve_attempts=MAX_RETRIEVE_ATTEMPTS - 1)
 
     assert route_after_retrieve(state) == "retrieve"
 
@@ -338,7 +347,7 @@ def test_an_article_larger_than_the_slice_retries_then_escalates(monkeypatch):
     monkeypatch.setattr(graph_module, "compose_answer", _no_answer)
     config = {"configurable": {"thread_id": "test-thread-oversized-article"}}
 
-    result = graph.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
+    result = graph.invoke({"messages": FOLLOW_UP}, config)
 
     assert len(calls) == MAX_RETRIEVE_ATTEMPTS  # the first try plus two retries
     assert result["retrieved"] == []
@@ -633,7 +642,7 @@ def test_a_query_that_keeps_coming_back_empty_retries_then_escalates_gracefully(
     monkeypatch.setattr(graph_module, "search_kb", lambda messages: [])
 
     config = {"configurable": {"thread_id": "test-thread-retry-then-escalate"}}
-    result = graph.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
+    result = graph.invoke({"messages": FOLLOW_UP}, config)
 
     assert result["retrieve_attempts"] == MAX_RETRIEVE_ATTEMPTS
     assert result["ticket"] == {"status": "escalated"}
@@ -677,11 +686,9 @@ def test_a_second_question_on_the_same_thread_gets_its_own_retries(monkeypatch):
     monkeypatch.setattr(graph_module, "search_kb", _empty_kb)
     config = {"configurable": {"thread_id": "test-thread-guard-per-question"}}
 
-    for question in ("first question", "second question"):
+    for _ in range(2):
         calls.clear()
-        result = graph.invoke(
-            {"messages": [{"role": "user", "content": question}]}, config
-        )
+        result = graph.invoke({"messages": FOLLOW_UP}, config)
 
         assert len(calls) == MAX_RETRIEVE_ATTEMPTS
         assert result["retrieve_attempts"] == MAX_RETRIEVE_ATTEMPTS
@@ -1448,7 +1455,8 @@ def test_atlas_answers_a_knowledge_base_question_end_to_end(monkeypatch):
 def test_a_knowledge_base_miss_retries_then_escalates_end_to_end(monkeypatch):
     """The other half of the same path: a real miss returns no documents, so
     `route_after_retrieve` drives the bounded retry and then escalates
-    gracefully rather than composing an answer it cannot ground."""
+    gracefully rather than composing an answer it cannot ground. One message
+    offers two different searches, so the run stops before the cap of three."""
     monkeypatch.setattr(graph_module, "classify", lambda messages: _decision("retrieve"))
 
     config = {"configurable": {"thread_id": "test-thread-answer-miss-e2e"}}
@@ -1458,7 +1466,7 @@ def test_a_knowledge_base_miss_retries_then_escalates_end_to_end(monkeypatch):
     )
 
     assert result["retrieved"] == []
-    assert result["retrieve_attempts"] == MAX_RETRIEVE_ATTEMPTS
+    assert result["retrieve_attempts"] == 2
     assert result["ticket"]["status"] == "escalated"
 
 
