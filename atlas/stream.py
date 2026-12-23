@@ -19,13 +19,17 @@ default is still the older `v1`, whose chunk shape changes with the
 node that started a subgraph otherwise. Normalizing the empty case to
 `("main",)` means every consumer branches on `event["source"]` the same way.
 
-Redaction runs HERE, on the stream, because nothing upstream does it for the
-wire: `PIIMiddleware(apply_to_output=True)` rewrites the stored message in
-`after_model`, after the tokens have already streamed, and a transformer
-registered at `compile(transformers=...)` runs only under
-`stream_events(version="v3")`, never under `stream()`. Token deltas are held
-back to the last whitespace before they are redacted, so an address the
-tokenizer split across deltas is whole when the pattern sees it.
+Redaction runs HERE, on the stream, because nothing upstream covers the whole
+wire. Since langchain 1.7.0, `PIIMiddleware(apply_to_output=True)` redacts a
+model reply before `stream()` emits it, and pays for that with the tokens: the
+reply arrives as one whole message, so an agent that carries `pii` (the
+mounted resolve agent does) streams no deltas. It leaves tool-call arguments,
+tool results, tool-reported progress, and every model call outside that agent
+as they are. Stream transformers are no alternative: they run only under
+`stream_events(version="v3")`, deprecated in langgraph 1.3 and due for removal
+in 1.4. Where a model does stream, token deltas are held back to the last
+whitespace before they are redacted, so an address the tokenizer split across
+deltas is whole when the pattern sees it.
 
 `stream_detached` is "A disconnect is not `interrupt()`": in process, the
 loop that reads `graph.stream()` is the loop that drives the run, so closing

@@ -34,6 +34,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Interrupt
 
 from atlas import graph as graph_module
+from atlas.middleware import pii
 from atlas.stream import REDACTED, hold_back, redact, stream_atlas, stream_detached
 
 
@@ -147,21 +148,26 @@ def _resolved_graph_with_a_token_model(monkeypatch):
     return build_resolved_graph()
 
 
-def _model_tokens(events: list[dict]) -> tuple[str, set[tuple]]:
-    tokens = [
+def _model_messages(events: list[dict]) -> tuple[list[AIMessage], set[tuple]]:
+    """What the agent's model node put on the `messages` channel: one
+    AIMessageChunk per token delta, or one AIMessage when nothing streamed."""
+    sent = [
         event
         for event in events
         if event["kind"] == "messages"
-        and isinstance(event["data"][0], AIMessageChunk)
+        and isinstance(event["data"][0], AIMessage)
         and event["data"][1].get("langgraph_node") == "model"
     ]
-    text = "".join(event["data"][0].text for event in tokens)
-    return text, {event["source"] for event in tokens}
+    return [event["data"][0] for event in sent], {event["source"] for event in sent}
 
 
 def test_stream_atlas_streams_the_resolved_graph_given_its_context(monkeypatch):
     """The chapter's production call: build_resolved_graph()'s mounted agent
-    declares AtlasContext, so stream_atlas must pass context= through."""
+    declares AtlasContext, so stream_atlas must pass context= through.
+
+    The reply is one whole message, not token deltas: the stack's `pii` has
+    `apply_to_output=True`, and since langchain 1.7.0 that setting holds a
+    reply back until it is complete and redacted."""
     from atlas.security import AtlasContext
 
     graph = _resolved_graph_with_a_token_model(monkeypatch)
@@ -171,8 +177,9 @@ def test_stream_atlas_streams_the_resolved_graph_given_its_context(monkeypatch):
 
     events = list(stream_atlas(inputs, config, graph=graph, context=context))
 
-    text, sources = _model_tokens(events)
-    assert text == "Your refund is on its way."
+    [reply], sources = _model_messages(events)
+    assert not isinstance(reply, AIMessageChunk)
+    assert reply.text == "Your refund is on its way."
     assert sources and all(source[0].startswith("answer:") for source in sources)
 
 
@@ -186,7 +193,8 @@ def test_stream_detached_forwards_the_context_to_the_run(monkeypatch):
 
     events = list(stream_detached(inputs, config, graph=graph, context=context))
 
-    assert _model_tokens(events)[0] == "Your refund is on its way."
+    [reply], _ = _model_messages(events)
+    assert reply.text == "Your refund is on its way."
 
 
 def test_the_resolved_graph_without_a_context_fails_at_the_first_gate(monkeypatch):
@@ -256,8 +264,10 @@ def lookup(who: str) -> str:
     return f"found {who}"
 
 
-def _graph_with_a_streaming_agent():
-    agent = create_agent(SplitDeltaModel(), tools=[lookup], name="resolve-agent")
+def _graph_with_a_streaming_agent(middleware: tuple = ()):
+    agent = create_agent(
+        SplitDeltaModel(), tools=[lookup], middleware=middleware, name="resolve-agent"
+    )
 
     def answer(state: MessagesState) -> dict:
         return agent.invoke(state)
@@ -310,6 +320,26 @@ def test_stream_atlas_redacts_an_address_split_across_token_deltas():
     events = list(stream_atlas(_inputs(), {}, graph=graph))
 
     assert _answer_text(events) == f"Reach me at {REDACTED} today."
+
+
+def test_pii_middleware_redacts_the_reply_but_not_the_rest_of_the_stream():
+    """langchain 1.7.1: with `pii` in the stack, graph.stream() carries the
+    reply redacted and whole. The tool call's arguments, the tool's progress,
+    and its result still carry the raw address, so stream_atlas keeps its own
+    redaction."""
+    graph = _graph_with_a_streaming_agent(middleware=(pii,))
+    modes = ["updates", "messages", "custom"]
+    raw = list(graph.stream(_inputs(), stream_mode=modes, subgraphs=True, version="v2"))
+
+    by_mode = [(c["type"], c["data"]) for c in raw if c["ns"]]
+    messages = [data[0] for mode, data in by_mode if mode == "messages"]
+    assert not any(isinstance(m, AIMessageChunk) for m in messages)
+    assert messages[-1].text == f"Reach me at {REDACTED} today."
+    assert messages[0].tool_calls[0]["args"] == {"who": ADDRESS}
+    assert ("custom", {"progress": f"looking up {ADDRESS}"}) in by_mode
+
+    events = list(stream_atlas(_inputs(), {}, graph=graph))
+    assert not [event for event in events if ANY_ADDRESS.search(repr(event))]
 
 
 def test_stream_atlas_redacts_tool_reported_progress():
