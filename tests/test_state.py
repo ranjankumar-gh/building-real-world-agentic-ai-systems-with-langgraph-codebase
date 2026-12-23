@@ -118,3 +118,19 @@ def test_atlas_state_declares_the_chapter_11_approval_record_channel():
     write to an undeclared key is dropped (Chapter 6)."""
     assert "approval" in AtlasState.__annotations__
     assert get_origin(AtlasState.__annotations__["approval"]) is not Annotated
+
+
+def test_dedup_by_id_survives_regrouping_and_repeats_but_not_reordering():
+    """Chapter 5's three questions, asked with two copies of one id that disagree."""
+    current = [{"id": "refund", "text": "current terms", "score": 0.9}]
+    old = [{"id": "refund", "text": "last year's terms", "score": 0.6}]
+    other = [{"id": "shipping", "text": "shipping", "score": 0.5}]
+
+    both = dedup_by_id(current, old)
+    assert dedup_by_id(both, other) == dedup_by_id(current, dedup_by_id(old, other))
+    assert dedup_by_id(dedup_by_id(both, other), old) == dedup_by_id(both, other)
+
+    swapped = dedup_by_id(old, current)
+    assert {d["id"] for d in both} == {d["id"] for d in swapped}
+    assert both[0]["text"] == "current terms"
+    assert swapped[0]["text"] == "last year's terms"

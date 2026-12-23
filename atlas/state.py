@@ -61,13 +61,11 @@ class Doc(TypedDict):
     score: float  # relevance, set by the retriever; Chapter 12 ranks on it
 
 
+# Associative and idempotent, not commutative: the set of ids never depends on the
+# order updates are applied in, but the list order does, and so does which copy
+# survives when two copies of one id differ (Chapter 5, "How safe is Atlas's rule?").
 def dedup_by_id(current: list[Doc], update: list[Doc]) -> list[Doc]:
-    """Merge retrieved documents, dropping duplicates by id, preserving order.
-
-    Associative enough for fan-in: whether several sources land in the same
-    superstep or across retry passes, the result is the same set of unique
-    documents, in first-seen order.
-    """
+    """Merge retrieved documents, dropping duplicates by id, preserving order."""
     seen = {doc["id"] for doc in current}
     merged = list(current)
     for doc in update:
