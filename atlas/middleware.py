@@ -22,7 +22,11 @@ instead, as an ordered stack of layers on the agent-loop seam:
 - `approval` - a `RecordingApproval`, a `HumanInTheLoopMiddleware` that
   pauses in `after_model` on any `set_ticket_status` call, before the tools
   node runs, and then writes the ids of the calls the human approved (or
-  edited) to the `approved_calls` state key. `AuthorityGate` reads that
+  edited) to the `approved_calls` state key. An edit's new arguments travel
+  in a private state key `HumanInTheLoopMiddleware` declares, so
+  `ApprovalState` extends that middleware's own schema: with a plain
+  `AgentState` the edit would be dropped without an error and the model's
+  arguments would run (langchain 1.7.1). `AuthorityGate` reads the approval
   key: `HumanInTheLoopMiddleware` itself leaves an approved call exactly as
   it leaves an auto-approved one, so without the record the gate could not
   tell them apart. See "Human approval, as a placeholder". Without a
@@ -30,8 +34,10 @@ instead, as an ordered stack of layers on the agent-loop seam:
   adds the checkpointer and Chapter 11 operates the pause.
 
 `atlas/agent.py`'s `resolve_agent` composes these four in
-`[pii, summarizer, AuthorityGate(), approval]` - list order is nesting
-order (first = outermost); see "Composing the stack".
+`[pii, summarizer, approval, AuthorityGate()]` - list order is nesting
+order (first = outermost); see "Composing the stack". `approval` sits outside
+the gate so that the gate logs and checks the arguments a reviewer edited in,
+which `approval` substitutes in its own `wrap_tool_call`.
 
 Chapter 20, "Observability and Debugging with LangSmith", closes a gap
 between `pii`'s wire-level redaction and what LangSmith's tracing client
@@ -41,10 +47,9 @@ independent sinks fed by independent mechanisms. `EMAIL_PATTERN` is the one
 shared definition of what counts as an email: its `.pattern` string form is
 `pii`'s `detector=` (matching `PIIMiddleware`'s actual contract - a custom
 `detector` is a callable returning `list[PIIMatch]` or a plain regex pattern
-string, verified against the installed `langchain==1.3.0` build; a callable
-returning a *redacted string* - the earlier draft's mistake - raises
-`AttributeError: 'str' object has no attribute 'get'` the moment content is
-scanned). `atlas/tracing.py`'s trace anonymizer uses the same compiled
+string; a callable returning a *redacted string* - the earlier draft's
+mistake - raises `AttributeError: 'str' object has no attribute 'get'` the
+moment content is scanned). `atlas/tracing.py`'s trace anonymizer uses the same compiled
 pattern, and `redact_email` applies it to a plain string; all three write
 `[REDACTED_EMAIL]`, `PIIMiddleware`'s own token, so every sink agrees.
 """
@@ -56,7 +61,6 @@ from typing import Any, NotRequired
 
 from langchain.agents.middleware import (
     AgentMiddleware,
-    AgentState,
     HumanInTheLoopMiddleware,
     PIIMiddleware,
     SummarizationMiddleware,
@@ -196,7 +200,7 @@ class KBOutageGuard(AgentMiddleware):
 # (Ch 9 adds the checkpointer; Ch 11 operates the pause).
 
 
-class ApprovalState(AgentState):
+class ApprovalState(HumanInTheLoopMiddleware.state_schema):  # carries edits too
     approved_calls: NotRequired[list[str]]  # tool-call ids a human let through
 
 

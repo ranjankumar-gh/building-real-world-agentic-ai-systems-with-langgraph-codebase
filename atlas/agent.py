@@ -23,7 +23,8 @@ to it by that name.
 Chapter 8, "Composing the stack", attaches `atlas/middleware.py`'s stack to
 `resolve_agent` via the `middleware=` argument - PII redaction, history
 summarization, the custom `AuthorityGate`, and the `HumanInTheLoopMiddleware`
-placeholder, in that order (list order is nesting order; first = outermost).
+placeholder (list order is nesting order; first = outermost). The approval
+layer now goes before the gates; see `RESOLVE_MIDDLEWARE`'s annotation.
 The chapter's own code sample shows `model="claude-sonnet-4-6"` for brevity,
 but `resolve_agent` keeps the Chapter 7 configured `init_chat_model` instance
 below (`temperature=0, max_tokens=1024`) rather than silently dropping it -
@@ -123,12 +124,12 @@ RESOLVE_MIDDLEWARE = [
     pii,
     context_budget,
     summarizer,
+    approval,
     AuditGate(store),
     RoleAuthorityGate(),
     AuthorityGate(),
     InjectionGuard(),
     TenantBudgetGuard(store),
-    approval,
 ]  # <1>
 
 resolve_agent = create_agent(
@@ -186,24 +187,26 @@ resolve_agent = create_agent(
 #    it, and that output is genuinely untrusted. See
 #    `tests/test_agent.py`'s
 #    `test_a_role_refusal_reaches_injection_guard_untagged` for the
-#    behavioral proof. `approval` (`HumanInTheLoopMiddleware`) implements
-#    `after_model`, not `wrap_tool_call` - confirmed by reading
-#    `langchain.agents.middleware.human_in_the_loop` directly, not
-#    assumed - so it never nests with these four at all: a human
-#    rejection is resolved in `after_model`, which keeps the rejected
-#    tool_call on the `AIMessage` and appends an error `ToolMessage`
-#    answering it (langchain 1.3.0). The agent routes to the `tools` node
-#    only for calls with no answering `ToolMessage`, so a rejected call
-#    never reaches ANY `wrap_tool_call` middleware, `InjectionGuard`
-#    included, regardless of list position. Separately, among the
-#    `wrap_model_call` middleware, `TenantBudgetGuard` sits inside
+#    behavioral proof. `approval` (`HumanInTheLoopMiddleware`) works in
+#    two hooks. A human rejection is resolved in `after_model`, which
+#    keeps the rejected tool_call on the `AIMessage` and appends an error
+#    `ToolMessage` answering it. The agent routes to the `tools` node only
+#    for calls with no answering `ToolMessage`, so a rejected call never
+#    reaches ANY `wrap_tool_call` middleware, regardless of list position.
+#    An edit is different since langchain 1.7: the message keeps the
+#    model's own call, and `approval`'s `wrap_tool_call` swaps in the
+#    reviewer's arguments as the call runs. So `approval` goes outside all
+#    four gates. Inside them, `AuditGate` would record, and the authority
+#    gates would check, arguments that never ran. See `tests/test_agent.py`'s
+#    `test_an_edited_call_is_gated_and_audited_with_the_arguments_that_ran`.
+#    Separately, among the `wrap_model_call` middleware, `TenantBudgetGuard` sits inside
 #    `context_budget` (a different hook from the tool-call gates above),
 #    so its token estimate reflects the already-trimmed request
 #    `context_budget` hands it, not the raw pre-trim history.
 #    `RevocationGate` goes FIRST, and it is worth being exact about what
 #    that does and does not mean, since the nesting rule only governs
 #    middleware sharing a hook. Index 0 makes it the outermost of the
-#    three `wrap_model_call` entries (itself, `context_budget`,
+#    four `wrap_model_call` entries (itself, `pii`, `context_budget`,
 #    `TenantBudgetGuard`), so a revoked subject never reaches
 #    `context_budget`'s trim or `TenantBudgetGuard`'s spend write. It does
 #    NOT nest with the `wrap_tool_call` gates - it has no `wrap_tool_call`

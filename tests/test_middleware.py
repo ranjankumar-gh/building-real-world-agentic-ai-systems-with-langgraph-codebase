@@ -23,7 +23,7 @@ and `redact_email`, and wires `EMAIL_PATTERN.pattern` into `pii`'s own
 chapter's first draft passed `redact_email` itself (a `Callable[[str],
 str]`) as `detector=`, which does not satisfy `PIIMiddleware`'s actual
 contract (`Callable[[str], list[PIIMatch]] | str | None`) - confirmed
-against the installed `langchain==1.3.0` build, `_process_content` raises
+against the installed langchain, `_process_content` raises
 `AttributeError: 'str' object has no attribute 'get'` the moment content is
 scanned. `test_pii_detector_is_a_regex_pattern_string_not_a_broken_callable`
 guards against that regression."""
@@ -183,6 +183,24 @@ def test_an_edited_resolve_counts_as_approved():
     assert out["approved_calls"] == ["call-1"]
 
 
+def test_an_edit_runs_the_reviewers_arguments_not_the_models():
+    """langchain 1.7.1 keeps the model's own call in the message and records
+    the edit in a private state key that `HumanInTheLoopMiddleware` declares.
+    `ApprovalState` has to extend that schema: without the key, the edit is
+    dropped without an error and the model's original arguments run."""
+    edited = {
+        "type": "edit",
+        "edited_action": {
+            "name": "set_ticket_status",
+            "args": {"ticket_id": "T-1001", "status": "pending"},
+        },
+    }
+    out = _resolve_run([pii, summarizer, AuthorityGate(), approval], edited)
+
+    assert _ran == [{"ticket_id": "T-1001", "status": "pending"}]
+    assert out["approved_calls"] == ["call-1"]
+
+
 def test_a_rejected_resolve_never_runs():
     """(b) A rejection answers the call with a ToolMessage in after_model,
     so the tools node never runs it and nothing is recorded as approved."""
@@ -193,7 +211,11 @@ def test_a_rejected_resolve_never_runs():
 
     assert _ran == []
     assert out["approved_calls"] == []
-    assert [m.content for m in _tool_results(out)] == ["not yet"]
+    [answer] = _tool_results(out)
+    assert answer.status == "error"
+    assert answer.content == (
+        "User rejected the tool call for `set_ticket_status` with reason: not yet"
+    )
 
 
 def test_a_resolve_with_no_approval_layer_is_blocked():
@@ -415,10 +437,13 @@ def test_pii_scans_content_without_raising_with_the_fixed_detector():
     """End-to-end proof the fix works: scanning real content through pii's
     configured detector must not raise - the exact failure mode the
     broken `detector=redact_email` draft hit."""
-    redacted_text, matches = pii._process_content("contact me at a@b.com")
+    text = "contact me at a@b.com"
 
-    assert redacted_text == "contact me at [REDACTED_EMAIL]"
-    assert matches[0]["value"] == "a@b.com"
+    # langchain 1.7.1 returns (content, whether anything was rewritten).
+    assert pii._process_content(text) == ("contact me at [REDACTED_EMAIL]", True)
+    assert pii._process_content("no address") == ("no address", False)
+    [match] = pii.detector(text)
+    assert match["value"] == "a@b.com"
 
 # --- Chapter 8, "A cache that ignores the full request serves wrong
 # --- answers": the node-level cache LangGraph already ships, and the two

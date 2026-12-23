@@ -29,10 +29,13 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
 
 from atlas import agent as agent_module
+from atlas import tools as tools_module
 from atlas.agent import (
     RESOLVE_MIDDLEWARE,
     RESOLVE_PROMPT,
@@ -241,7 +244,7 @@ def test_resolve_stack_carries_the_security_middleware_in_argued_order():
     """Chapter 23: order is a security control, not a style choice.
 
     `resolve_agent` is a compiled `CompiledStateGraph` with no readable
-    `middleware` attribute on langgraph==1.2.6, so this asserts against
+    `middleware` attribute, so this asserts against
     `RESOLVE_MIDDLEWARE`, the list actually passed to `create_agent` -
     the two are the same list by construction (see atlas/agent.py).
 
@@ -273,6 +276,10 @@ def test_resolve_stack_carries_the_security_middleware_in_argued_order():
     so this compares positions by identity via RESOLVE_MIDDLEWARE.index
     rather than by name.
 
+    `approval` must wrap outside all four gates: since langchain 1.7 it
+    substitutes a reviewer's edited arguments in its own wrap_tool_call, and
+    a gate outside it would log and check arguments that never ran.
+
     RevocationGate must sit at index 0. That makes it the outermost of
     the three wrap_model_call entries, so a revoked subject never reaches
     context_budget's trim or TenantBudgetGuard's spend write. It does not
@@ -289,6 +296,7 @@ def test_resolve_stack_carries_the_security_middleware_in_argued_order():
     assert "RoleAuthorityGate" in names
     assert "TenantBudgetGuard" in names
     assert "AuditGate" in names
+    assert RESOLVE_MIDDLEWARE.index(approval) < names.index("AuditGate")
     assert names.index("AuditGate") < names.index("RoleAuthorityGate")
     assert names.index("AuditGate") < names.index("AuthorityGate")
     assert names.index("RoleAuthorityGate") < names.index("AuthorityGate")
@@ -303,8 +311,8 @@ def test_resolve_stack_carries_the_security_middleware_in_argued_order():
 def test_a_role_refusal_reaches_injection_guard_untagged():
     """The behavioral proof the ordering test above only asserts by index:
     drive an unauthorized tool call through the actual RESOLVE_MIDDLEWARE
-    wrap_tool_call chain (AuditGate -> RoleAuthorityGate -> AuthorityGate
-    -> InjectionGuard, nested exactly as create_agent nests list order,
+    wrap_tool_call chain (approval -> AuditGate -> RoleAuthorityGate ->
+    AuthorityGate -> InjectionGuard, nested exactly as create_agent nests list order,
     first = outermost) and confirm RoleAuthorityGate's refusal reaches
     the caller WITHOUT ever passing through InjectionGuard - so it is
     never wrapped in <untrusted-content> tags, which would tell the
@@ -313,12 +321,10 @@ def test_a_role_refusal_reaches_injection_guard_untagged():
 
     Only middleware that actually override wrap_tool_call participate -
     AgentMiddleware's own default raises rather than passing a call
-    through untouched, so pii/context_budget/summarizer/TenantBudgetGuard
-    (wrap_model_call or before_model hooks) and approval (after_model,
-    confirmed by reading langchain.agents.middleware.human_in_the_loop -
-    it resolves a rejection before the tools node runs, so it never nests
-    with wrap_tool_call middleware at all) are excluded rather than
-    invoked as no-ops."""
+    through untouched, so context_budget/summarizer/TenantBudgetGuard
+    (wrap_model_call or before_model hooks) are excluded rather than
+    invoked as no-ops. pii and approval define the hook since langchain
+    1.7; with nothing to redact and no edit, both pass the call through."""
     hooking = [
         mw
         for mw in RESOLVE_MIDDLEWARE
@@ -339,7 +345,7 @@ def test_a_role_refusal_reaches_injection_guard_untagged():
             "id": "call-1",
         },
         tool=None,
-        state=None,
+        state={},  # a real run always passes one; the approval layer reads it
         runtime=Runtime(
             context=AtlasContext(role="support_readonly", customer_id="C-1"),
             store=InMemoryStore(),  # the graph's store, where AuditGate writes
@@ -372,7 +378,7 @@ def _status_call(role: str) -> ToolCallRequest:
     return ToolCallRequest(
         tool_call={"name": "service_status", "args": {"component": "kb"}, "id": "c-1"},
         tool=None,
-        state=None,
+        state={},  # a real run always passes one; the approval layer reads it
         runtime=Runtime(
             context=AtlasContext(role=role, customer_id="C-1"),
             store=InMemoryStore(),
@@ -503,6 +509,42 @@ def test_under_ainvoke_a_revoked_subject_is_stopped_before_any_tool_runs():
             )
         )
     assert store.search(("audit", "C-1")) == []
+
+
+def test_an_edited_call_is_gated_and_audited_with_the_arguments_that_ran(monkeypatch):
+    """langchain 1.7.1 swaps a reviewer's edit in inside the approval layer's
+    own `wrap_tool_call`. Every gate that logs or checks arguments has to sit
+    inside that layer, or the audit row holds the model's arguments while the
+    tool ran the reviewer's."""
+    seeded = dict(tools_module._TICKETS["T-1001"])
+    monkeypatch.setitem(tools_module._TICKETS, "T-1001", seeded)  # restored after
+    store = InMemoryStore()
+    proposed = {"ticket_id": "T-1001", "status": "resolved"}
+    executed = {"ticket_id": "T-1001", "status": "pending"}
+    call = {"name": "set_ticket_status", "args": proposed, "id": "call-e"}
+    agent = create_agent(
+        model=_scripted(call),
+        tools=RESOLVE_TOOLS,
+        context_schema=AtlasContext,
+        middleware=RESOLVE_MIDDLEWARE,
+        store=store,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "edited"}}
+    context = AtlasContext(role="support_agent", customer_id="C-1")
+    agent.invoke({"messages": [("user", "resolve T-1001")]}, config, context=context)
+    decision = {
+        "type": "edit",
+        "edited_action": {"name": "set_ticket_status", "args": executed},
+    }
+
+    out = agent.invoke(
+        Command(resume={"decisions": [decision]}), config, context=context
+    )
+
+    assert store.get(("audit", "C-1"), "call-e").value["args"] == executed
+    result = next(m for m in out["messages"] if m.type == "tool")
+    assert "pending" in result.text
 
 
 def test_the_mcp_builder_carries_the_same_gates(monkeypatch):
