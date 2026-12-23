@@ -1,43 +1,36 @@
-"""Chapter 8, "The Middleware System" - Atlas's middleware stack.
+"""Chapter 8, "The Middleware System" - the rules around Atlas's agent loop.
 
-See "Building Atlas's middleware stack". Four cross-cutting concerns that
-used to threaten to leak into `atlas/tools.py` or `atlas/agent.py` move here
-instead, as an ordered stack of layers on the agent-loop seam:
+Each rule covers every model call or every tool call, so it lives here and not in
+`atlas/tools.py`. `atlas/resolve_guarded.py` puts them around Resolve, in order.
 
-- `pii` - a `PIIMiddleware` instance that redacts email addresses on the
-  way in *and* on the way out. See "PII redaction". `PIIMiddleware`
-  identifies itself to `create_agent` by `pii_type` alone, so two separate
-  instances for the same type (one `apply_to_input`, one `apply_to_output`)
-  collide and `create_agent` raises `AssertionError: Please remove
-  duplicate middleware instances.` - one instance with both flags set
-  covers both directions.
-- `summarizer` - a `SummarizationMiddleware` that trims history once it
-  crosses a token threshold, keeping the most recent messages verbatim. See
-  "History summarization". A stopgap until Chapter 12's context budget.
-- `AuthorityGate` - a custom `AgentMiddleware` with `wrap_tool_call` that
-  logs every tool call that reaches the tools node and refuses
-  `set_ticket_status(..., "resolved")` unless a human approved that exact
-  call. See "Gating the authority surface (custom middleware)". This
-  enforces the authority surface from Chapter 7.
-- `approval` - a `RecordingApproval`, a `HumanInTheLoopMiddleware` that
-  pauses in `after_model` on any `set_ticket_status` call, before the tools
-  node runs, and then writes the ids of the calls the human approved (or
-  edited) to the `approved_calls` state key. An edit's new arguments travel
-  in a private state key `HumanInTheLoopMiddleware` declares, so
-  `ApprovalState` extends that middleware's own schema: with a plain
-  `AgentState` the edit would be dropped without an error and the model's
-  arguments would run (langchain 1.7.1). `AuthorityGate` reads the approval
-  key: `HumanInTheLoopMiddleware` itself leaves an approved call exactly as
-  it leaves an auto-approved one, so without the record the gate could not
-  tell them apart. See "Human approval, as a placeholder". Without a
-  checkpointer the pause stops the run but can never resume it; Chapter 9
-  adds the checkpointer and Chapter 11 operates the pause.
+- `call_limit` ends a question after eight model calls.
+- `pii` is a `PIIMiddleware` that replaces email addresses in what customers write
+  and in the text of the model's replies. It doesn't touch tool results, tool
+  arguments, the model's thinking, traces, or the checkpoint saved when a message
+  arrives. `PIIMiddleware` names itself by `pii_type` alone, so two instances for
+  one type (one for input, one for output) make `create_agent` raise
+  `AssertionError: Please remove duplicate middleware instances.` One instance
+  with both flags covers both directions.
+- `summarizer` replaces old messages with a summary past a token threshold. A
+  stopgap until Chapter 12's context budget.
+- `approval` is a `RecordingApproval`, a `HumanInTheLoopMiddleware` that pauses
+  after the model on any `set_ticket_status` call, and writes the ids of the calls
+  a human approved (or edited) to the `approved_calls` state key. An edit's new
+  arguments travel in a private state key `HumanInTheLoopMiddleware` declares, so
+  `ApprovalState` extends that middleware's own schema: with a plain `AgentState`
+  the edit would be dropped without an error and the model's arguments would run
+  (langchain 1.7.1). Without a checkpointer the pause stops the run but can never
+  resume it; Chapter 9 adds the checkpointer and Chapter 11 operates the pause.
+- `AuthorityGate` logs every tool call that reaches the tools node, with addresses
+  masked, and refuses `set_ticket_status(..., "resolved")` unless `approval`
+  recorded that exact call. `HumanInTheLoopMiddleware` leaves an approved call
+  exactly as it leaves one it never paused on, so without the record the gate
+  could not tell them apart.
+- `failed_reads` turns a failed lookup into an error the model can read.
 
-`atlas/agent.py`'s `resolve_agent` composes these four in
-`[pii, summarizer, approval, AuthorityGate()]` - list order is nesting
-order (first = outermost); see "Composing the stack". `approval` sits outside
-the gate so that the gate logs and checks the arguments a reviewer edited in,
-which `approval` substitutes in its own `wrap_tool_call`.
+List order is nesting order (first = outermost). `approval` sits outside the gate
+so that the gate logs and checks the arguments a reviewer edited in, which
+`approval` substitutes in its own `wrap_tool_call`.
 
 Chapter 20, "Observability and Debugging with LangSmith", closes a gap
 between `pii`'s wire-level redaction and what LangSmith's tracing client
@@ -62,16 +55,16 @@ from typing import Any, NotRequired
 from langchain.agents.middleware import (
     AgentMiddleware,
     HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
     PIIMiddleware,
     SummarizationMiddleware,
     ToolCallRequest,
+    ToolErrorMiddleware,
 )
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
-
-from atlas.tools import KnowledgeBaseUnavailable
 
 log = logging.getLogger("atlas")
 
@@ -90,7 +83,7 @@ pii = PIIMiddleware(
     strategy="redact",
     apply_to_input=True,
     apply_to_output=True,
-    detector=EMAIL_PATTERN.pattern,  # <1>
+    detector=EMAIL_PATTERN.pattern,
 )
 
 
@@ -103,12 +96,10 @@ def redact_email(text: str) -> str:
     return EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
 
 
-# 1. A regex pattern string, not a callable - PIIMiddleware's `detector=`
-#    contract expects either `None` (its own built-in detector), a plain
-#    regex pattern string, or a callable returning `list[PIIMatch]`. A
-#    callable that returns a *redacted string* (what `redact_email` returns)
-#    satisfies none of those and breaks the moment content is scanned - the
-#    pattern-string form is what "one shared definition" has to mean here.
+# The detector is a regex pattern string, not a callable. `detector=` accepts None
+# (its own built-in detector), a pattern string, or a callable that returns
+# `list[PIIMatch]`. A callable that returns a *redacted string*, as `redact_email`
+# does, satisfies none of those and breaks the moment content is scanned.
 
 # --- History summarization: bound context growth, keep recent turns. -------
 summarizer = SummarizationMiddleware(
@@ -125,51 +116,14 @@ class AuthorityGate(AgentMiddleware):
     """Log every tool call; refuse a terminal ticket write no human approved."""
 
     def _refusal(self, request: ToolCallRequest) -> ToolMessage | None:
-        name = request.tool_call["name"]
-        log.info("tool_call name=%s args=%s", name, request.tool_call["args"])  # <1>
-        if name in _NEEDS_APPROVAL and request.tool_call["args"].get(
-            "status"
-        ) == "resolved":
-            approved = request.state.get("approved_calls", [])  # <2>
-            if request.tool_call["id"] not in approved:
-                return ToolMessage(  # <3>
-                    "Blocked: marking a ticket resolved requires human approval.",
-                    tool_call_id=request.tool_call["id"],
-                    status="error",
-                )
-        return None
-
-    def wrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], ToolMessage | Command],
-    ) -> ToolMessage | Command:
-        refusal = self._refusal(request)
-        return refusal if refusal is not None else handler(request)  # <4>
-
-    async def awrap_tool_call(  # <5>
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-    ) -> ToolMessage | Command:
-        refusal = self._refusal(request)
-        return refusal if refusal is not None else await handler(request)
-
-
-# --- A knowledge-base outage the model can see. ------------------------------
-# Chapter 8, "Production considerations": at the pins the tools node re-raises
-# any exception a tool raises, so a KB outage would end the run. This layer
-# turns it into an error ToolMessage, so the model can say so or escalate.
-# Not in the shipped stack: the seeded `_KB` in atlas/tools.py never raises.
-
-
-class KBOutageGuard(AgentMiddleware):
-    """Turn a knowledge-base outage into a tool error the model can read."""
-
-    def _outage(self, request: ToolCallRequest, exc: Exception) -> ToolMessage:
-        log.warning("tool_call name=%s failed: %s", request.tool_call["name"], exc)
+        name, args = request.tool_call["name"], request.tool_call["args"]
+        log.info("tool_call name=%s args=%s", name, redact_email(str(args)))
+        if name not in _NEEDS_APPROVAL or args.get("status") != "resolved":
+            return None
+        if request.tool_call["id"] in request.state.get("approved_calls", []):
+            return None
         return ToolMessage(
-            f"Knowledge base unavailable: {exc}",
+            "Blocked: marking a ticket resolved requires human approval.",
             tool_call_id=request.tool_call["id"],
             status="error",
         )
@@ -179,20 +133,44 @@ class KBOutageGuard(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        try:
-            return handler(request)
-        except KnowledgeBaseUnavailable as exc:
-            return self._outage(request, exc)
+        refusal = self._refusal(request)
+        return handler(request) if refusal is None else refusal
 
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        try:
-            return await handler(request)
-        except KnowledgeBaseUnavailable as exc:
-            return self._outage(request, exc)
+        refusal = self._refusal(request)
+        return await handler(request) if refusal is None else refusal
+
+
+# --- A failed lookup the model can see. --------------------------------------
+# At the pins the tools node re-raises any exception a tool raises, so a search
+# that is down would end the run, and leave a tool call without an answer in a
+# saved conversation (Chapter 7). This layer answers the call instead. It covers
+# only the tools that read: nothing was changed, so "nothing was read" is true.
+# A tool that changes something may have changed it before it failed, so its error
+# still stops the run, and what to do next is not the model's to choose.
+READS = ["search_kb", "lookup_ticket", "service_status"]
+
+
+def say_it_failed(exc: Exception, request: ToolCallRequest) -> str:
+    """The model hears that nothing was read; the details stay in the log."""
+    log.error("%s failed", request.tool_call["name"], exc_info=exc)
+    return (
+        "The lookup failed, so nothing was read. "
+        "Tell the customer so, and don't answer from memory."
+    )
+
+
+failed_reads = ToolErrorMiddleware(say_it_failed, tools=READS)
+
+# --- A limit on one question. ------------------------------------------------
+# create_agent's own backstop is about 5,000 model calls (Chapter 6). Eight is a
+# judgment: the longest run this agent should need is four or five. At the limit
+# the run ends with LangChain's own message, "Model call limits exceeded: ...".
+call_limit = ModelCallLimitMiddleware(run_limit=8)
 
 
 # --- Human approval: pause, then record what the human let through. --------
