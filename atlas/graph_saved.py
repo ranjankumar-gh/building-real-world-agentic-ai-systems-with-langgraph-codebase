@@ -24,7 +24,8 @@ def saved_atlas(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
 
 
 def conversation(customer_id: str, chat_id: str) -> dict:
-    """Which saved conversation to open. `customer_id` comes from the login."""
+    """Which saved conversation to open. `customer_id` is the account's internal ID,
+    looked up from the login. It is never an email address."""
     if not customer_id or not chat_id or "/" in customer_id + chat_id:
         raise ValueError("a conversation needs two IDs, with no '/' in either")
     return {"configurable": {"thread_id": f"{customer_id}/{chat_id}"}}

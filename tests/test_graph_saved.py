@@ -23,7 +23,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.errors import EmptyInputError
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
 from atlas import graph_triage
 from atlas.graph_saved import ask_saved, conversation, saved_atlas, standing
@@ -165,10 +165,12 @@ def test_a_live_run_looks_like_a_dead_one_and_can_be_run_twice() -> None:
     assert did == ["slow", "slow"]
 
 
-def _two_at_once(saver: Any) -> list[str]:
+def _two_at_once(saver: Any, slow_one: str) -> list[str]:
+    """Ask "one?", then "two?" while "one?" is still being answered."""
+
     def slow(state: Log) -> dict:
         question = state["log"][-1]
-        time.sleep(0.5 if question == "one?" else 0.1)
+        time.sleep(1.2 if question == slow_one else 0.4)
         return {"log": [f"answer to {question}"]}
 
     builder = StateGraph(Log)
@@ -181,14 +183,26 @@ def _two_at_once(saver: Any) -> list[str]:
     ]
     for run in runs:
         run.start()
-        time.sleep(0.1)
+        time.sleep(0.2)
     for run in runs:
         run.join()
     return graph.get_state(config).values["log"]
 
 
-def test_two_questions_at_once_lose_one_with_no_error() -> None:
-    assert _two_at_once(InMemorySaver()) == ["one?", "answer to one?"]
+# The run that finishes last wins. The second run starts from a save that already
+# has the first question in it, so that question stays when the second run wins.
+AT_ONCE = pytest.mark.parametrize(
+    ("slow_one", "kept"),
+    [
+        ("one?", ["one?", "answer to one?"]),
+        ("two?", ["one?", "two?", "answer to two?"]),
+    ],
+)
+
+
+@AT_ONCE
+def test_two_questions_at_once_lose_an_answer_with_no_error(slow_one, kept) -> None:
+    assert _two_at_once(InMemorySaver(), slow_one) == kept
 
 
 # --- Which conversation --------------------------------------------------------
@@ -235,6 +249,8 @@ def test_a_follow_up_uses_the_message_before(route) -> None:
     atlas.invoke(ask("I'd like a refund"), config)
     reply = atlas.invoke(ask("What's the window?"), config)["messages"][-1]
     assert "30 days" in reply.content
+    # The first two searches used one message each. The third used both.
+    assert atlas.get_state(config).values["retrieve_attempts"] == 3
     alone = saved_atlas(InMemorySaver()).invoke(ask("What's the window?"), config)
     assert "30 days" not in str(alone["messages"])
 
@@ -313,6 +329,87 @@ def test_the_saved_conversation_can_be_repaired() -> None:
     assert change.ran == ["pending"]
 
 
+def test_a_result_written_after_the_next_question_is_too_late() -> None:
+    change = Change()
+    change.approve()
+    change.agent.invoke(ask("Another question"), on("t"))
+    note = ToolMessage("Nobody knows whether this was done.", tool_call_id="c1")
+    change.agent.update_state(on("t"), {"messages": [note]}, as_node="tools")
+    saved = change.agent.get_state(on("t")).values["messages"]
+    assert [m.type for m in saved] == ["human", "ai", "human", "ai", "tool"]
+
+    # The way out by then: take the call out, and the late note with it.
+    gone = [RemoveMessage(saved[1].id), RemoveMessage(saved[4].id)]
+    change.agent.update_state(on("t"), {"messages": gone}, as_node="tools")
+    saved = change.agent.get_state(on("t")).values["messages"]
+    assert [m.type for m in saved] == ["human", "human", "ai"]
+
+
+def test_a_pause_holds_the_tool_and_its_arguments() -> None:
+    pause = Change().agent.get_state(on("t")).interrupts[0].value
+    assert pause["action_requests"][0]["name"] == "set_ticket_status"
+    assert pause["action_requests"][0]["args"]["ticket_id"] == "T-1001"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_renamed_step_ends_the_run_with_no_error(paused: bool) -> None:
+    did, saver = [], InMemorySaver()
+
+    def second(state: Log) -> dict:
+        if paused:
+            interrupt("ok?")
+        elif not did:
+            did.append("died")
+            raise RuntimeError("down")
+        return {"log": ["second"]}
+
+    def build(name: str) -> Any:
+        builder = StateGraph(Log)
+        builder.add_node("first", lambda state: {"log": ["first"]})
+        builder.add_node(name, second)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", name)
+        return builder.compile(checkpointer=saver)
+
+    old, new = build("second"), build("renamed")
+    if paused:
+        old.invoke({"log": []}, on("t"))
+    else:
+        with pytest.raises(RuntimeError):
+            old.invoke({"log": []}, on("t"))
+    resumed = new.invoke(Command(resume="yes") if paused else None, on("t"))
+    assert resumed["log"] == ["first"]
+    assert standing(new.get_state(on("t"))) == "finished"  # and it isn't
+
+
+@pytest.mark.parametrize("mode", ["sync", "exit"])
+def test_a_change_made_in_place_is_lost_unless_the_save_comes_after_it(mode) -> None:
+    def in_place(state: Log) -> None:
+        state["log"].append("in place")
+
+    seen, broken = [], [True]
+
+    def reader(state: Log) -> dict:
+        seen.append(list(state["log"]))
+        if broken:
+            raise RuntimeError(broken.pop())
+        return {}
+
+    builder = StateGraph(Log)
+    builder.add_node("in_place", in_place)
+    builder.add_node("reader", reader)
+    builder.add_edge(START, "in_place")
+    builder.add_edge("in_place", "reader")
+    graph = builder.compile(checkpointer=InMemorySaver())
+    with pytest.raises(RuntimeError):
+        graph.invoke({"log": ["start"]}, on("t"), durability=mode)
+    graph.invoke(None, on("t"))
+    # "exit" saves once, at the end. The default saves in the background, so there
+    # the result depends on which comes first.
+    after = ["start"] if mode == "sync" else ["start", "in place"]
+    assert seen == [["start", "in place"], after]
+
+
 def test_going_back_to_an_earlier_save_repeats_what_came_after_it() -> None:
     line = Line()
     line.broken = False
@@ -339,6 +436,22 @@ def test_an_error_and_every_setting_are_saved() -> None:
     assert "hunter2" in _stored(line.saver)
     kept = line.graph.get_state(on("t")).metadata
     assert (kept["customer_email"], kept["api_key"]) == (ADDRESS, "sk-invented")
+
+
+def test_a_message_of_your_own_keeps_the_error_s_text_out() -> None:
+    def careful(state: Log) -> dict:
+        try:
+            raise RuntimeError("login failed for password hunter2")
+        except RuntimeError as exc:
+            raise RuntimeError("login failed") from exc
+
+    builder = StateGraph(Log)
+    builder.add_node("careful", careful)
+    builder.add_edge(START, "careful")
+    saver = InMemorySaver()
+    with pytest.raises(RuntimeError):
+        builder.compile(checkpointer=saver).invoke({"log": []}, on("t"))
+    assert "login failed" in _stored(saver) and "hunter2" not in _stored(saver)
 
 
 def test_run_context_is_not_saved() -> None:
@@ -389,6 +502,45 @@ print(type(serde.loads_typed(serde.dumps_typed(form))).__name__)
             [sys.executable, "-c", code], env=env, capture_output=True, text=True
         )
         assert run.stdout.strip() == came_back
+
+
+def test_strict_loading_allows_the_types_that_the_state_names() -> None:
+    code = """
+from typing import Any, TypedDict
+from atlas.graph_triage import TriageResult
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, StateGraph
+class Forms(TypedDict):
+    named: TriageResult
+    anything: Any
+class Other(TriageResult): ...
+form = dict(reason="r", route="answer")
+both = {"named": TriageResult(**form), "anything": Other(**form)}
+builder = StateGraph(Forms)
+builder.add_node("one", lambda state: both)
+builder.add_edge(START, "one")
+graph = builder.compile(checkpointer=InMemorySaver())
+config = {"configurable": {"thread_id": "t"}}
+graph.invoke({}, config)
+values = graph.get_state(config).values
+print(type(values["named"]).__name__, type(values["anything"]).__name__)
+"""
+    strict = {**os.environ, "LANGGRAPH_STRICT_MSGPACK": "true"}
+    run = subprocess.run(
+        [sys.executable, "-c", code], env=strict, capture_output=True, text=True
+    )
+    assert run.stdout.strip() == "TriageResult dict", run.stderr
+
+
+def test_every_save_before_the_masking_rule_holds_the_address() -> None:
+    saver = InMemorySaver()
+    agent = guarded_resolve(scripted("Hello."), checkpointer=saver)
+    agent.invoke(ask(f"I'm {ADDRESS}"), on("t"))
+    oldest_first = [
+        ADDRESS in str((save.values, [task.result for task in save.tasks]))
+        for save in agent.get_state_history(on("t"))
+    ][::-1]
+    assert sum(oldest_first) == 3 and oldest_first[:3] == [True] * 3
 
 
 def test_masking_by_a_rule_leaves_the_first_save_and_masking_before_does_not() -> None:
@@ -473,8 +625,49 @@ def test_a_killed_process_is_carried_on_by_another(
 
 
 @requires_postgres
-def test_two_questions_at_once_lose_one_on_postgres_too(postgres) -> None:
-    assert _two_at_once(postgres) == ["one?", "answer to one?"]
+@AT_ONCE
+def test_two_questions_at_once_on_postgres_too(postgres, slow_one, kept) -> None:
+    assert _two_at_once(postgres, slow_one) == kept
+
+
+ASK_AND_STOP = """
+import os, sys
+from langchain_core.tools import tool
+from langgraph.checkpoint.postgres import PostgresSaver
+from atlas.resolve_guarded import guarded_resolve
+from tests.test_shared_point import call, scripted
+@tool
+def set_ticket_status(ticket_id: str, status: str) -> str:
+    "Change a ticket's status."
+    os._exit(1)  # it must not run here
+dsn, thread = sys.argv[1:]
+wants = call("set_ticket_status", ticket_id="T-1001", status="pending")
+with PostgresSaver.from_conn_string(dsn) as saver:
+    guarded_resolve(scripted(wants), [set_ticket_status], saver).invoke(
+        {"messages": [("user", "Please mark it pending")]},
+        {"configurable": {"thread_id": thread}})
+    os._exit(9)
+"""
+
+
+@requires_postgres
+def test_a_pause_outlives_the_program_and_the_change_is_made_once(postgres) -> None:
+    thread, ran = str(uuid.uuid4()), []
+    child = subprocess.run([sys.executable, "-c", ASK_AND_STOP, DSN, thread])
+    assert child.returncode == 9
+
+    @tool
+    def set_ticket_status(ticket_id: str, status: str) -> str:
+        """Change a ticket's status."""
+        ran.append((ticket_id, status))
+        return "changed"
+
+    agent = guarded_resolve(scripted("Done."), [set_ticket_status], postgres)
+    assert standing(agent.get_state(on(thread))) == "paused"
+    yes = Command(resume={"decisions": [{"type": "approve"}]})
+    assert agent.invoke(yes, on(thread))["messages"][-1].content == "Done."
+    assert ran == [("T-1001", "pending")]
+    assert standing(agent.get_state(on(thread))) == "finished"
 
 
 @requires_postgres
@@ -500,16 +693,26 @@ class Flip:
         return bytes(b ^ 90 for b in ciphertext)
 
 
+def aes() -> EncryptedSerializer:
+    pytest.importorskip("Crypto", reason="needs pycryptodome")
+    return EncryptedSerializer.from_pycryptodome_aes(key=b"0" * 32)
+
+
 class Mixed(TypedDict):
     note: str
     items: list
+    amount: int
 
 
 @requires_postgres
-def test_encryption_misses_plain_text_and_settings(postgres, route) -> None:
-    postgres.serde = EncryptedSerializer(Flip())
+@pytest.mark.parametrize("cipher", [lambda: EncryptedSerializer(Flip()), aes])
+def test_encryption_misses_plain_text_numbers_and_settings(
+    postgres, route, cipher
+) -> None:
+    postgres.serde = cipher()
     builder = StateGraph(Mixed)
-    builder.add_node("one", lambda state: {"note": "in-a-note", "items": ["in-a-list"]})
+    written = {"note": "in-a-note", "items": ["in-a-list"], "amount": 918273645}
+    builder.add_node("one", lambda state: written)
     builder.add_edge(START, "one")
     config = on(str(uuid.uuid4()))
     thread = config["configurable"]["thread_id"]
@@ -518,10 +721,15 @@ def test_encryption_misses_plain_text_and_settings(postgres, route) -> None:
     assert _rows_with("in-a-list", thread) == 0
     assert _rows_with("in-a-note", thread) > 0
     assert _rows_with("in-a-setting", thread) > 0
+    assert _rows_with("918273645", thread) > 0
 
     atlas, thread = saved_atlas(postgres), str(uuid.uuid4())
     atlas.invoke(ask(f"I'm {ADDRESS}. {WINDOW}"), on(thread))
     assert _rows_with(ADDRESS, thread) == 0  # messages are covered
+
+    line = Line(postgres)
+    line.die(on(thread := str(uuid.uuid4())))
+    assert _rows_with("hunter2", thread) == 0  # and so is an error's text
 
 
 @requires_postgres
