@@ -10,10 +10,11 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.managed import RemainingSteps
 from langgraph.types import Command, RetryPolicy
 
@@ -56,13 +57,33 @@ def _steps(question: dict, compiled=graph, config: dict | None = None) -> list[s
             ["triage", "retrieve", "retrieve", "escalate"],
         ),
         (
-            ["Hello there, Atlas", "Do you sell submarines?"],
+            ["Hello there, Atlas", "Do you have submarines?"],
             ["triage", *["retrieve"] * 3, "escalate"],
         ),
     ],
 )
 def test_the_route_each_question_takes(said: list[str], steps: list[str]) -> None:
     assert _steps(_ask(*said)) == steps
+
+
+@pytest.mark.parametrize(
+    "earlier", ["What's the refund window?", "How do I reset my password?"]
+)
+def test_a_new_subject_is_not_answered_from_the_last_one(earlier: str) -> None:
+    """The third search borrows the message before only when the newest one has
+    a single main word. Otherwise the old subject finds the old article."""
+    atlas = builder.compile(checkpointer=InMemorySaver())
+    atlas.invoke(_ask(earlier), THREAD)
+
+    steps = _steps(_ask("Do you sell submarines?"), atlas, THREAD)
+    assert steps == ["triage", "retrieve", "retrieve", "escalate"]
+    assert atlas.get_state(THREAD).values["retrieved"] == []
+
+
+def test_a_one_word_change_of_subject_still_finds_the_old_article() -> None:
+    """A known weak spot, stated in the chapter."""
+    result = graph.invoke(_ask("What's the refund window?", "Submarines?"))
+    assert "Refunds are available" in result["messages"][-1].content
 
 
 def test_no_search_is_sent_twice(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,7 +132,7 @@ def test_a_broken_search_goes_to_a_person_at_the_first_failure(
 
 
 def test_the_longest_run_is_five_steps_and_needs_a_limit_of_six() -> None:
-    longest = _ask("Hello there, Atlas", "Do you sell submarines?")
+    longest = _ask("Hello there, Atlas", "Do you have submarines?")
 
     assert len(_steps(longest, config={"recursion_limit": 6})) == 5
     with pytest.raises(GraphRecursionError):
@@ -144,7 +165,7 @@ START_VALUES = {"retrieve_attempts": 0, "error": None}
 
 def test_without_the_count_reset_the_second_question_has_no_searches_left() -> None:
     atlas = _without("retrieve_attempts")
-    atlas.invoke({**_ask("Hello", "Do you sell submarines?"), **START_VALUES}, THREAD)
+    atlas.invoke({**_ask("Hello", "Do you have submarines?"), **START_VALUES}, THREAD)
 
     # Retrieve still runs once, with nothing left to ask, and finds nothing.
     steps = _steps(_ask("How do I reset my password?"), atlas, THREAD)
@@ -176,7 +197,7 @@ def test_without_emptying_the_passages_the_old_ones_answer() -> None:
 
 def test_with_the_resets_each_question_starts_clean() -> None:
     atlas = builder.compile(checkpointer=InMemorySaver())
-    atlas.invoke(_ask("Hello", "Do you sell submarines?"), THREAD)
+    atlas.invoke(_ask("Hello", "Do you have submarines?"), THREAD)
 
     steps = _steps(_ask("How do I reset my password?"), atlas, THREAD)
     assert steps == ["triage", "retrieve", "retrieve", "answer"]
@@ -250,10 +271,24 @@ def test_a_command_does_not_replace_a_fixed_edge_out_of_the_same_node() -> None:
     assert sorted(result["log"]) == ["first", "second", "third"]
 
 
-def test_a_routing_function_that_raises_repeats_the_node_before_it() -> None:
-    class Odd(Exception):
-        pass
+class Odd(Exception):
+    """An error LangGraph has never seen, so its default policy retries it."""
 
+
+@pytest.mark.parametrize(
+    ("error", "runs"),
+    [
+        (ConnectionError, 3),
+        (Odd, 3),
+        (KeyError, 1),
+        (ValueError, 1),
+        (TypeError, 1),
+        (RuntimeError, 1),
+    ],
+)
+def test_a_choice_that_raises_a_retried_error_repeats_the_node_before_it(
+    error: type[Exception], runs: int
+) -> None:
     ran = []
 
     def first(state: Log) -> dict:
@@ -261,15 +296,15 @@ def test_a_routing_function_that_raises_repeats_the_node_before_it() -> None:
         return {"log": ["first"]}
 
     def choose(state: Log) -> str:
-        raise Odd("the choice broke")
+        raise error("the choice broke")
 
     parts = StateGraph(Log)
     parts.add_node("first", first, retry_policy=FAST)
     parts.add_edge(START, "first")
     parts.add_conditional_edges("first", choose, [END])
-    with pytest.raises(Odd):
+    with pytest.raises(error):
         parts.compile().invoke({"log": []})
-    assert len(ran) == 3
+    assert len(ran) == runs
 
 
 def test_a_write_to_an_undeclared_field_is_dropped_in_silence() -> None:
@@ -282,19 +317,14 @@ def test_a_write_to_an_undeclared_field_is_dropped_in_silence() -> None:
 # --- The step limit
 
 
-class Caller(TypedDict):
-    calls: int
-
-
 @tool
 def ping() -> str:
     """Answers at once."""
     return "pong"
 
 
-def test_an_agent_inside_a_step_keeps_its_own_limit() -> None:
-    """The outer run allows 10 rounds. The agent runs to its own limit of 31."""
-    calls = []
+def _restless_agent(calls: list):
+    """An agent whose scripted model asks for a tool on every turn."""
 
     class Restless(GenericFakeChatModel):
         def bind_tools(self, *args: object, **kwargs: object) -> "Restless":
@@ -308,23 +338,53 @@ def test_an_agent_inside_a_step_keeps_its_own_limit() -> None:
 
     agent = create_agent(Restless(messages=replies()), [ping])
     assert agent.config["recursion_limit"] == 9_999
-    agent = agent.with_config(recursion_limit=31)
+    return agent
 
-    parts = StateGraph(Caller)
-    parts.add_node("ask", lambda state: agent.invoke({"messages": [("user", "go")]}))
+
+def _run_inside(step: object) -> None:
+    parts = StateGraph(MessagesState)
+    parts.add_node("ask", step)
     parts.add_edge(START, "ask")
+    parts.compile().invoke(_ask("go"), {"recursion_limit": 10})
+
+
+def test_an_agent_called_inside_a_step_keeps_its_own_limit() -> None:
+    """The outer run allows 10 rounds. The agent runs to its own limit of 31."""
+    calls = []
+    agent = _restless_agent(calls).with_config(recursion_limit=31)
+
     with pytest.raises(GraphRecursionError, match="limit of 31"):
-        parts.compile().invoke({"calls": 0}, {"recursion_limit": 10})
+        _run_inside(lambda state: agent.invoke(state))
     assert len(calls) == 16
 
 
-def test_a_graph_can_see_the_limit_coming() -> None:
+def test_an_agent_added_as_the_node_keeps_to_the_outer_limit() -> None:
+    calls = []
+    with pytest.raises(GraphRecursionError, match="limit of 10 "):
+        _run_inside(_restless_agent(calls))
+    assert len(calls) == 5
+
+
+def test_an_agent_called_with_the_config_keeps_to_the_outer_limit() -> None:
+    calls = []
+    agent = _restless_agent(calls)
+
+    def ask(state: MessagesState, config: RunnableConfig) -> dict:
+        return agent.invoke(state, config)
+
+    with pytest.raises(GraphRecursionError, match="limit of 10 "):
+        _run_inside(ask)
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize(("left", "leaves"), [(2, True), (1, False)])
+def test_a_graph_can_leave_while_two_steps_are_left(left: int, leaves: bool) -> None:
     class Counted(TypedDict):
         log: Annotated[list, operator.add]
         left: RemainingSteps
 
     def choose(state: Counted) -> Literal["work", "wrap_up"]:
-        return "wrap_up" if state["left"] <= 2 else "work"
+        return "wrap_up" if state["left"] <= left else "work"
 
     parts = StateGraph(Counted)
     parts.add_node("work", lambda state: {"log": ["work"]})
@@ -332,6 +392,10 @@ def test_a_graph_can_see_the_limit_coming() -> None:
     parts.add_edge(START, "work")
     parts.add_conditional_edges("work", choose)
 
+    if not leaves:
+        with pytest.raises(GraphRecursionError):
+            parts.compile().invoke({"log": []}, {"recursion_limit": 10})
+        return
     result = parts.compile().invoke({"log": []}, {"recursion_limit": 10})
     assert result["log"][-1] == "wrap_up"
 

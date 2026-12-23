@@ -271,8 +271,8 @@ def test_retrieve_with_the_embedded_adapter_retries_a_miss_then_escalates(
     monkeypatch.setattr(graph, "search_kb", make_search_kb(kb))
 
     # Two messages, so the question has three different searches (Chapter 6).
-    state = _ask("what is zzz qqq xxx")
-    state["messages"].insert(0, HumanMessage("zzz"))
+    state = _ask("what is zzz")
+    state["messages"].insert(0, HumanMessage("qqq"))
     routes = []
     for _ in range(graph.MAX_RETRIEVE_ATTEMPTS):
         state = {**state, **graph.retrieve(state)}

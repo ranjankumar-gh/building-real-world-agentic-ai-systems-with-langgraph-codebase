@@ -114,11 +114,11 @@ def _state(**overrides) -> AtlasState:
     return base
 
 
-# Two customer messages give a question three different searches (Chapter 6):
-# as asked, its main words, and the main words of both messages.
+# Three different searches (Chapter 6): as asked, its main word, and, because one
+# main word says little, the main words of both messages.
 FOLLOW_UP = [
     {"role": "user", "content": "Hello there, Atlas"},
-    {"role": "user", "content": "Do you sell submarines?"},
+    {"role": "user", "content": "Do you have submarines?"},
 ]
 
 
@@ -1468,6 +1468,24 @@ def test_a_knowledge_base_miss_retries_then_escalates_end_to_end(monkeypatch):
     assert result["retrieved"] == []
     assert result["retrieve_attempts"] == 2
     assert result["ticket"]["status"] == "escalated"
+
+
+@pytest.mark.parametrize(
+    "earlier", ["What's the refund window?", "How do I reset my password?"]
+)
+def test_a_new_subject_is_not_answered_from_the_last_one(monkeypatch, earlier):
+    """Chapter 6: the second question on a thread, about something the
+    articles don't cover, must not fetch the first question's article."""
+    monkeypatch.setattr(graph_module, "classify", lambda messages: _decision("retrieve"))
+    config = {"configurable": {"thread_id": f"test-thread-new-subject-{earlier}"}}
+    first = graph.invoke({"messages": [{"role": "user", "content": earlier}]}, config)
+    assert first["retrieved"]
+
+    second = graph.invoke(
+        {"messages": [{"role": "user", "content": "Do you sell submarines?"}]}, config
+    )
+    assert second["retrieved"] == []
+    assert second["ticket"]["status"] == "escalated"
 
 
 def test_the_scripted_triage_sees_the_budgeted_slice():
