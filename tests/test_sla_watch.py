@@ -169,10 +169,11 @@ def test_a_stale_or_ownerless_claim_is_released_by_the_next_scan(claim):
 
 
 def test_claim_holds_until_the_ttl_and_a_send_holds_for_good():
-    now = datetime.now(UTC)
+    expired = _claim(age=CLAIM_TTL)
+    now = datetime.now(UTC)  # after the claim is built, so its age is >= the TTL
 
     assert claim_holds(_claim(age=CLAIM_TTL - timedelta(minutes=1)), now)
-    assert not claim_holds(_claim(age=CLAIM_TTL), now)
+    assert not claim_holds(expired, now)
     assert claim_holds({"status": "sent"}, now)
     assert not claim_holds(None, now)
 
