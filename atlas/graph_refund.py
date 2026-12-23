@@ -34,6 +34,7 @@ from atlas.effects import (
     charge_refund,
     find_refund,
     idempotency_key,
+    receipt_text,
 )
 from atlas.graph_branching import answer, route_after_retrieve
 from atlas.graph_saved import standing
@@ -117,11 +118,13 @@ UNSURE = "I couldn't confirm your refund. It may have been made, so a person wil
 
 
 def receipt_for(ticket: dict) -> str | None:
-    """The receipt, if the service can show one. Looking changes nothing."""
+    """The receipt, if the service can show one for this ticket and this amount. A
+    receipt for another amount is an earlier refund. Looking changes nothing."""
     try:
-        return find_refund(idempotency_key(ticket["id"]))
+        found = find_refund(idempotency_key(ticket["id"]))
     except RefundError:
         return None  # still nobody knows
+    return found if found == receipt_text(ticket["id"], ticket["amount"]) else None
 
 
 def refund_unsure(

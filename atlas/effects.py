@@ -50,10 +50,15 @@ class RefundRefused(ValueError):
     """The service said no. Asking again would get the same answer."""
 
 
+def receipt_text(ticket_id: str, amount: float) -> str:
+    """The same words each time, so two receipts can be compared."""
+    return f"Refund of ${amount:.2f} issued for {ticket_id}."
+
+
 def charge_refund(key: str, ticket_id: str, amount: float) -> str:
     """Pay a refund once for each key, and never more than the customer paid."""
     with _ONE_AT_A_TIME:  # the check and the payment are one move
-        receipt = f"Refund of ${amount:.2f} issued for {ticket_id}."
+        receipt = receipt_text(ticket_id, amount)
         if key in _LEDGER:
             if _LEDGER[key] != receipt:
                 raise RefundRefused(f"{key} was used for a different refund")
