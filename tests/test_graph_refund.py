@@ -589,6 +589,36 @@ def test_a_stuck_refund_that_cannot_be_found_may_have_been_made(
     assert left.values["ticket"] == {**TICKET, "status": "escalated"}
 
 
+def test_silence_about_a_second_amount_does_not_bring_back_the_first_receipt(
+    route, monkeypatch
+) -> None:
+    """The look finds a refund under this name, but not the one that was asked for."""
+    atlas = refunding_atlas(InMemorySaver())
+    atlas.invoke(question("Refund me", TICKET), on("t"))
+    Service(monkeypatch, "down", "down", "down")
+    more = {**TICKET, "amount": 5.0}
+    result = atlas.invoke(question("Refund $5 more", more), on("t"))
+    assert "couldn't confirm" in said(result) and paid() == 20.0
+    assert not result["refund_done"]
+
+
+def test_giving_up_on_a_second_amount_does_not_bring_back_the_first_receipt(
+    route, monkeypatch
+) -> None:
+    def dies(*args: Any) -> str:
+        raise Killed
+
+    atlas = refunding_atlas(InMemorySaver())
+    atlas.invoke(question("Refund me", TICKET), on("t"))
+    monkeypatch.setattr(graph_refund, "charge_refund", dies)
+    more = {**TICKET, "amount": 5.0}
+    with pytest.raises(Killed):
+        atlas.invoke(question("Refund $5 more", more), on("t"), durability="sync")
+    assert carry_on(atlas, on("t"), {}, limit=0) == "stuck"
+    left = atlas.get_state(on("t")).values
+    assert "It may have been made" in said(left) and not left["refund_done"]
+
+
 def test_a_stuck_step_that_only_reads_says_nothing_about_a_refund(monkeypatch) -> None:
     def dies(messages: list) -> None:
         raise Killed
