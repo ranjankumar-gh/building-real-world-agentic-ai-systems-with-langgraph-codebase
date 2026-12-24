@@ -7,10 +7,11 @@ the decision in an audit log.
 What this module adds to atlas/graph_refund.py:
 
 - `approval_gate`, a step that asks a person and does nothing else. Its answers are
-  checked against a schema before they're saved, so a wrong one can be sent again;
+  checked against a schema before they're saved, so a wrong one can be sent again. Its
+  own check of a changed amount is for a program that answers the graph directly;
 - `approval` in the state, the record of who decided what, and when;
-- `decide`, the way in for an answer. It names the question it answers, and an answer
-  that comes too late counts as a no;
+- `decide`, the way in for an answer. It names the question it answers, an answer that
+  comes too late counts as a no, and one that can't be used leaves the question open;
 - `hear`, the way in for a customer's message. While a person is deciding, the message
   goes onto the slip, and the person is asked again.
 
@@ -22,11 +23,12 @@ Importing this module needs no API key. The tests put a scripted choice in Triag
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt, RetryPolicy, interrupt
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from atlas import graph_refund
@@ -41,6 +43,7 @@ from atlas.graph_refund import (
     retrieve,
 )
 from atlas.graph_saved import standing
+from atlas.middleware import same_job
 
 
 class AtlasState(graph_refund.AtlasState):
@@ -69,6 +72,9 @@ class Reject(Signed, total=False):
     reason: str
 
 
+ANSWERS = TypeAdapter(Approve | Edit | Reject)
+
+
 def slip(state: AtlasState) -> dict:
     """What the person sees. The facts come from the ticket, not from the model."""
     ticket = state["ticket"]
@@ -80,6 +86,11 @@ def slip(state: AtlasState) -> dict:
         "amount": ticket["amount"],
         "customer_wrote": wrote[-3:],  # a customer's words, and not a fact
     }
+
+
+NOT_APPROVED = (  # true for a no, for silence, and for a change that isn't allowed
+    "This refund wasn't approved, so I haven't made it. I'm passing you to a person."
+)
 
 
 def approval_gate(state: AtlasState) -> Command[Literal["refund", "escalate"]]:
@@ -101,7 +112,9 @@ def approval_gate(state: AtlasState) -> Command[Literal["refund", "escalate"]]:
         return Command(update={"approval": record, "ticket": changed}, goto="refund")
     else:
         why = f"edited amount {said['amount']} out of policy"
-    return Command(update={"approval": record, "error": why}, goto="escalate")
+    told = [AIMessage(NOT_APPROVED)]
+    left = {"approval": record, "error": why, "messages": told}
+    return Command(update=left, goto="escalate")
 
 
 def triage(state: AtlasState) -> dict:
@@ -149,23 +162,40 @@ TWO_DAYS = timedelta(days=2)
 TOO_LATE = {"type": "reject", "reason": "nobody answered in time", "by": "the clock"}
 
 
-def fits(asked: Interrupt, said: dict) -> bool:
-    """Resolve's rule saves an answer before it checks it, and a bad one jams the
-    pause. So check its shape first: one decision for each call, of a kind that's
-    allowed. The refund's question has a schema, and LangGraph checks that."""
-    calls = asked.value.get("review_configs")
-    if calls is None:
+def usable(decision: Any, call: dict, allowed: list[str]) -> bool:
+    """One of a reviewer's decisions, about one of Resolve's calls."""
+    if not isinstance(decision, dict) or decision.get("type") not in allowed:
+        return False
+    if decision["type"] != "edit":
         return True
-    given = said.get("decisions", [])
-    return len(given) == len(calls) and all(
-        decision.get("type") in call["allowed_decisions"]
-        for decision, call in zip(given, calls)
+    edit = decision.get("edited_action")
+    whole = isinstance(edit, dict) and isinstance(edit.get("args"), dict)
+    return whole and "name" in edit and same_job(call, edit)
+
+
+def fits(asked: Interrupt, said: Any) -> bool:
+    """Can this answer be used? If it can't, the question stays open, and the person
+    can try again. Resolve's rule saves an answer before it checks it, and a bad one
+    jams the pause, so nothing that could do that gets past here."""
+    calls = asked.value.get("action_requests")
+    if calls is None:  # the refund
+        try:
+            answer = ANSWERS.validate_python(said, strict=True)
+        except ValidationError:
+            return False
+        return answer["type"] != "edit" or 0 < answer["amount"] <= asked.value["amount"]
+    given = said.get("decisions") if isinstance(said, dict) else None
+    allowed = [config["allowed_decisions"] for config in asked.value["review_configs"]]
+    return (
+        isinstance(given, list)
+        and len(given) == len(calls)
+        and all(map(usable, given, calls, allowed))
     )
 
 
 def no_to(asked: Interrupt) -> dict:
     """The answer when nobody gave one, in the shape that this question takes."""
-    calls = asked.value.get("review_configs")
+    calls = asked.value.get("action_requests")
     if calls is None:
         return TOO_LATE
     no = {"type": "reject", "message": "Nobody answered in time."}
@@ -185,9 +215,9 @@ def decide(
     asked = next((i for i in now.interrupts if i.id == question_id), None)
     if asked is None:
         return "not waiting"  # answered, replaced by a newer question, or never asked
-    if not fits(asked, said):
-        return "unusable"
     late = datetime.now(UTC) - datetime.fromisoformat(now.created_at) > limit
+    if not late and not fits(asked, said):
+        return "unusable"  # still open, so they can try again
     resume = {question_id: no_to(asked) if late else said}
     atlas.invoke(Command(resume=resume), config, durability="sync", **options)
     return "expired" if late else standing(atlas.get_state(config))

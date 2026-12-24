@@ -23,7 +23,13 @@ from typing_extensions import TypedDict
 
 from atlas import effects, graph_approved, graph_refund
 from atlas.effects import RefundRefused, charge_refund, idempotency_key
-from atlas.graph_approved import TOO_LATE, approving_atlas, decide, hear
+from atlas.graph_approved import (
+    NOT_APPROVED,
+    TOO_LATE,
+    approving_atlas,
+    decide,
+    hear,
+)
 from atlas.graph_refund import carry_on, question
 from atlas.graph_saved import standing
 from atlas.resolve_guarded import guarded_resolve
@@ -128,6 +134,17 @@ def test_with_a_schema_the_wrong_answer_is_not_kept() -> None:
     asks.start()
     with pytest.raises(ValueError):
         asks.graph.invoke(Command(resume={"type": "maybe"}), T)
+    asks.graph.invoke(yes(), T)
+    assert asks.did[-1] == "acted on one"
+
+
+def test_a_stuck_run_asks_again_when_it_is_run_from_the_save_it_waits_at() -> None:
+    asks = Asks(saver=InMemorySaver())
+    old = asks.start()
+    with pytest.raises(ValueError):
+        asks.graph.invoke(Command(resume={"type": "maybe"}), T)
+    asks.graph.invoke(None, asks.graph.get_state(T).config)  # the save's own ID
+    assert open_question(asks.graph).id != old.id
     asks.graph.invoke(yes(), T)
     assert asks.did[-1] == "acted on one"
 
@@ -254,6 +271,15 @@ def test_a_wrong_answer_to_the_ready_made_rule_jams_it(wrong) -> None:
     assert desk.did == [] and standing(desk.agent.get_state(T)) == "paused"
 
 
+def test_the_ready_made_rule_is_freed_in_the_same_way() -> None:
+    desk = Desk(calls(PAY, BIG))
+    with pytest.raises(ValueError):
+        desk.say(APPROVE)
+    desk.agent.invoke(None, desk.agent.get_state(T).config)
+    desk.say(APPROVE, REJECT)
+    assert desk.did == [("pay", "T-1", 20.0)]
+
+
 def test_an_edit_can_run_another_tool_even_one_that_needs_a_yes() -> None:
     desk = Desk(calls(PAY), interrupt_on={"pay": True, "wipe": True})
     desk.say(edit("wipe", ticket="T-1"))
@@ -357,19 +383,25 @@ def test_no_pays_nothing_and_the_customer_hears_of_a_person(atlas) -> None:
     state = atlas.get_state(T).values
     assert paid() == 0 and state["error"] == "refund rejected: used for a year"
     assert state["ticket"] == {**TICKET, "status": "escalated"}
-    assert said(atlas) == "I'm passing you to a person."
+    assert said(atlas) == NOT_APPROVED
 
 
-def test_a_smaller_amount_is_paid_and_a_larger_one_is_not(atlas) -> None:
-    for thread, amount in (("big", 2000.0), ("none", 0.0), ("nan", float("nan"))):
-        hear(atlas, on(thread), "Refund me", TICKET)
-        asked = open_question(atlas, on(thread))
-        decide(atlas, on(thread), asked.id, {"type": "edit", "amount": amount})
-        assert paid() == 0
-        assert "out of policy" in atlas.get_state(on(thread)).values["error"]
+@pytest.mark.parametrize("amount", [2000.0, 0.0, -5.0, float("nan")])
+def test_an_amount_that_is_not_allowed_leaves_the_question_open(atlas, amount) -> None:
+    """A slip of the finger gets another try."""
     hear(atlas, T, "Refund me", TICKET)
-    decide(atlas, T, open_question(atlas).id, {"type": "edit", "amount": 5.0})
+    asked = open_question(atlas)
+    assert decide(atlas, T, asked.id, {"type": "edit", "amount": amount}) == "unusable"
+    assert open_question(atlas).id == asked.id and paid() == 0
+    assert decide(atlas, T, asked.id, {"type": "edit", "amount": 5.0}) == "finished"
     assert paid() == 5.0 and atlas.get_state(T).values["ticket"]["amount"] == 5.0
+
+
+def test_the_gate_refuses_that_amount_when_the_graph_is_answered_directly(atlas):
+    hear(atlas, T, "Refund me", TICKET)
+    atlas.invoke(Command(resume={"type": "edit", "amount": 2000.0}), T)
+    assert "out of policy" in atlas.get_state(T).values["error"]
+    assert paid() == 0 and said(atlas) == NOT_APPROVED
 
 
 def test_an_edit_after_a_refund_on_that_ticket_is_refused(atlas) -> None:
@@ -403,9 +435,12 @@ def test_an_edited_amount_is_not_given_the_receipt_of_an_earlier_refund(
 def test_a_wrong_answer_can_be_followed_by_a_right_one(atlas) -> None:
     hear(atlas, T, "Refund me", TICKET)
     asked = open_question(atlas)
-    for wrong in ({"type": "ok"}, {"type": "edit"}, {"type": "edit", "amount": "all"}):
-        with pytest.raises(ValueError):
-            decide(atlas, T, asked.id, wrong)
+    amounts = ({}, {"amount": "all"}, {"amount": "5"}, {"amount": True})
+    edits = [{"type": "edit", **amount} for amount in amounts]
+    for wrong in ({"type": "ok"}, "yes", None, *edits):
+        assert decide(atlas, T, asked.id, wrong) == "unusable"
+    with pytest.raises(ValueError):  # sent to the graph itself
+        atlas.invoke(Command(resume={asked.id: {"type": "ok"}}), T)
     assert decide(atlas, T, asked.id, YES) == "finished" and paid() == 20.0
 
 
@@ -445,6 +480,8 @@ def test_a_yes_and_a_no_at_the_same_moment_pay_and_one_record_is_lost(
         person.join()
     assert paid() == 20.0
     assert atlas.get_state(T).values["approval"]["decision"] == last
+    records = [s.values.get("approval") or {} for s in atlas.get_state_history(T)]
+    assert {"approve", "reject"} <= {r.get("decision") for r in records}
 
 
 def test_an_answer_after_two_days_counts_as_a_no(atlas) -> None:
@@ -453,6 +490,13 @@ def test_an_answer_after_two_days_counts_as_a_no(atlas) -> None:
     assert decide(atlas, T, asked.id, YES, limit=timedelta(0)) == "expired"
     assert paid() == 0
     assert atlas.get_state(T).values["approval"]["by"] == TOO_LATE["by"]
+    assert said(atlas) == NOT_APPROVED
+
+
+def test_a_late_answer_is_a_no_even_if_it_is_unusable(atlas) -> None:
+    hear(atlas, T, "Refund me", TICKET)
+    asked = open_question(atlas)
+    assert decide(atlas, T, asked.id, {"type": "ok"}, limit=timedelta(0)) == "expired"
 
 
 def test_a_message_while_a_person_decides_reaches_them_and_asks_again(atlas) -> None:
@@ -541,6 +585,14 @@ def test_facts_that_change_elsewhere_are_caught_by_the_service(atlas) -> None:
         charge_refund(idempotency_key("T-1001"), "T-1001", 20.0)
 
 
+def test_a_smaller_refund_by_hand_is_not_caught(atlas) -> None:
+    """The service knows the total and not the reason: 20 and 20 is under 49."""
+    hear(atlas, T, "Refund me", TICKET)
+    charge_refund("by hand", "T-1001", 20.0)
+    decide(atlas, T, open_question(atlas).id, YES)
+    assert paid() == 40.0
+
+
 # --- Resolve asks only before a ticket is closed ------------------------------------
 
 
@@ -580,7 +632,13 @@ def test_decide_keeps_an_answer_that_would_jam_resolve_away_from_it() -> None:
     agent = resolve(status("resolved"))
     asked = open_question(agent)
     respond = {"type": "respond", "message": "Closed."}
-    for wrong in ({"decisions": []}, {"decisions": [respond]}, YES):
+    whole = {"name": "set_ticket_status", "args": {"ticket_id": "T-1001"}}
+    broken = [{}, {"edited_action": None}, {"edited_action": {"name": whole["name"]}}]
+    broken += [{"edited_action": {"args": whole["args"]}}]
+    broken += [{"edited_action": {**whole, "args": "resolved"}}]
+    edits = [{"decisions": [{"type": "edit", **parts}]} for parts in broken]
+    shapes = ({"decisions": []}, {"decisions": [respond]}, YES, {"decisions": ["yes"]})
+    for wrong in (*shapes, {"decisions": "yes"}, None, *edits):
         assert decide(agent, T, asked.id, wrong) == "unusable"
     assert decide(agent, T, asked.id, {"decisions": [REJECT]}) == "finished"
     assert _TICKETS["T-1001"]["status"] == "open"
@@ -603,7 +661,9 @@ def test_an_expired_question_is_a_no_for_resolve_too() -> None:
 )
 def test_an_edit_to_another_ticket_or_tool_does_nothing(change) -> None:
     agent = resolve(status("resolved"))
-    decide(agent, T, open_question(agent).id, {"decisions": [change]})
+    asked = open_question(agent)
+    assert decide(agent, T, asked.id, {"decisions": [change]}) == "unusable"
+    agent.invoke(Command(resume={"decisions": [change]}), T)  # past `decide`
     [result] = results(agent.get_state(T).values["messages"])
     assert result.content.startswith("Not done") and result.status == "error"
     assert {t["status"] for t in _TICKETS.values() if "notes" in t} >= {"open"}
