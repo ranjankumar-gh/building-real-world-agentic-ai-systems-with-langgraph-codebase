@@ -242,6 +242,8 @@ def triage(state: AtlasState) -> dict:
         "retrieve_attempts": 0,
         "error": None,
         "retrieved": Overwrite([]),  # bypass dedup_by_id: start empty
+        "approval": None,  # Chapter 11: a yes covers one refund, and not the next
+        "refund_done": False,
     }
 
 
@@ -259,6 +261,8 @@ def triage_with_command(
         "retrieve_attempts": 0,
         "error": None,
         "retrieved": Overwrite([]),
+        "approval": None,
+        "refund_done": False,
     }
     return Command(update=update, goto=route)
 
@@ -502,7 +506,7 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
         except RefundRefused as exc:  # <8>
             _audit(runtime, config, customer_id,
                    {**row, "outcome": f"provider refused: {exc}"}, event="refund")
-            return refund_failed(state)
+            return refund_failed(state, refused=True)
         except RefundError as exc:
             _audit(runtime, config, customer_id,
                    {**row, "outcome": f"failed: {exc}"}, event="refund")
@@ -629,10 +633,12 @@ def refund(state: AtlasState) -> dict:
     return {"messages": [AIMessage(result)], "refund_done": True}
 
 
-def refund_failed(state: AtlasState) -> Command:
+def refund_failed(state: AtlasState, refused: bool = False) -> Command:
     # No receipt, so nobody here can say whether the refund was made. It says
     # that much to the customer, and a person looks the refund up by its key.
     sorry = "I couldn't confirm your refund, so a person will check it."
+    if refused:  # the service said no, so it wasn't made (the audit row has why)
+        sorry = "I can't make that refund, so a person will help."
     return Command(
         update={
             "error": "refund not confirmed; needs manual review",
@@ -821,6 +827,8 @@ def build_graph(
                 "retrieve_attempts": 0,
                 "error": None,
                 "retrieved": Overwrite([]),
+                "approval": None,
+                "refund_done": False,
             }
 
     return _make_builder(

@@ -142,6 +142,8 @@ def test_triage_calls_classify_and_wraps_its_result_in_a_delta(monkeypatch):
         "retrieve_attempts": 0,
         "error": None,
         "retrieved": Overwrite([]),
+        "approval": None,
+        "refund_done": False,
     }
 
 
@@ -188,6 +190,8 @@ def test_triage_with_command_updates_state_and_names_the_next_node_together(
         "retrieve_attempts": 0,
         "error": None,
         "retrieved": Overwrite([]),
+        "approval": None,
+        "refund_done": False,
     }
     assert result.goto == "retrieve"
 
@@ -1527,3 +1531,50 @@ def test_a_scripted_route_is_read_past_a_thinking_block():
     )
 
     assert result["route"] == "answer"
+
+
+def test_an_old_approval_does_not_outlive_its_question(monkeypatch):
+    """Chapter 11: a yes covers one refund. Until this reset, an approved refund that
+    failed left a yes behind, and a run sent straight to `refund` could spend it."""
+    ticket = {"id": "T-1001", "amount": 20.0}
+    config = _suspend_refund(monkeypatch, "test-thread-old-yes", ticket)
+
+    def down(*args):
+        raise RefundError("no reply")
+
+    charge = graph_module.charge_refund
+    monkeypatch.setattr(graph_module, "charge_refund", down)
+    graph.invoke(Command(resume={"type": "approve"}), config)
+    monkeypatch.setattr(graph_module, "charge_refund", charge)
+
+    monkeypatch.setattr(graph_module, "classify", lambda messages: _decision("answer"))
+    graph.invoke({"messages": [("user", "Thanks")]}, config)
+    state = graph.get_state(config).values
+    assert state["approval"] is None and state["refund_done"] is False
+
+    result = graph.invoke(Command(goto="refund", update={"ticket": ticket}), config)
+    assert not result["refund_done"]
+
+
+def test_build_graphs_own_triage_clears_the_old_approval_too():
+    fixture = build_graph(model=ScriptedModel([AIMessage("answer")]))
+    config = {"configurable": {"thread_id": "test-thread-built-old-yes"}}
+    old = {"decision": "approve", "by": "lead"}
+    start = {"messages": [("user", "hi")], "approval": old, "refund_done": True}
+    result = fixture.invoke(start, config)
+    assert result["approval"] is None and result["refund_done"] is False
+
+
+def test_a_refund_the_service_refuses_is_not_called_unconfirmed(monkeypatch):
+    ticket = {"id": "T-404", "amount": 20.0}  # nobody paid for it
+    config = _suspend_refund(monkeypatch, "test-thread-refused", ticket)
+    result = graph.invoke(Command(resume={"type": "approve"}), config)
+    said = "I can't make that refund, so a person will help."
+    assert result["messages"][-1].text == said
+
+
+def test_a_refused_approval_is_explained_to_the_customer(monkeypatch):
+    ticket = {"id": "T-1001", "amount": 20.0}
+    config = _suspend_refund(monkeypatch, "test-thread-said-no", ticket)
+    result = graph.invoke(Command(resume={"type": "reject"}), config)
+    assert result["messages"][-1].text == graph_approved.NOT_APPROVED
