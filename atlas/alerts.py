@@ -8,19 +8,24 @@ that a day without a report means that the alarm is broken.
 
 `waiting` lists the customers who are waiting for a person, longest first: a question
 that's open (Chapter 11), a run that stopped and that nobody has carried on (Chapter 10),
-and a conversation in which Atlas promised a person. A colleague who answers with
-`reply` takes a customer off the list. If she writes again before that, she stays on.
+a message that never got an answer because its run failed (Chapter 19), and a
+conversation in which Atlas promised a person. A colleague who answers with `reply` takes
+a customer off the list. If she writes again before that, she stays on. Run `reply`
+through Chapter 19's `start`: two colleagues who reply at once can lose one reply.
 
 What this doesn't do. Nothing here runs by itself or sends anything: something has to
 call it on a clock. `waiting` reads every save there is, which is fine for a small shop,
 and a large one keeps a table. A run that's going right now is on the list too, for a
 few seconds. A run that failed before its first save isn't on it, because the record
-doesn't know about it (Chapter 19). A model that writes "a person" in an answer puts its
-customer on the list, and then a colleague looks for nothing.
+doesn't know about it (Chapter 19). A promise is known by the words "a person": "somebody
+will call you" is missed, and a customer who's told that something takes a person five
+minutes is listed. It reads only the conversations of the graph that it's handed.
 """
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
+from numbers import Real
 from typing import Literal
 
 from langchain_core.messages import AIMessage
@@ -67,14 +72,14 @@ SIGNALS: tuple[Signal, ...] = (
         limit=24.0,
         bad="above",
         source="the first line of `waiting`",
-        who="The support lead",
+        who="The support manager",
         does="answer that customer today, and then the next on the list",
     ),
     Signal(
         name="share of runs with a failed step",
         limit=0.02,
         bad="above",
-        source="runs whose state has an `error`, or that stopped",
+        source="runs whose state has an `error`, that stopped, or that never answered",
         who="The engineer on call",
         does="open the newest one, and see which service failed",
     ),
@@ -113,12 +118,19 @@ SIGNALS: tuple[Signal, ...] = (
 )
 
 
+def number(observed: dict[str, float], name: str) -> float | None:
+    """The number, if it is one. An average over no runs is often NaN, and NaN is past no
+    limit, so it counts as missing. So does a text."""
+    value = observed.get(name)
+    return value if isinstance(value, Real) and isfinite(value) else None
+
+
 def breaches(observed: dict[str, float]) -> list[Breach]:
     """Every number that's past its limit. One that didn't come in isn't one of them:
     `unmeasured` has those, because "not measured" isn't "fine"."""
     found = []
     for signal in SIGNALS:
-        value = observed.get(signal.name)
+        value = number(observed, signal.name)
         if value is None:
             continue
         if value > signal.limit if signal.bad == "above" else value < signal.limit:
@@ -127,7 +139,7 @@ def breaches(observed: dict[str, float]) -> list[Breach]:
 
 
 def unmeasured(observed: dict[str, float]) -> list[str]:
-    return [s.name for s in SIGNALS if observed.get(s.name) is None]
+    return [s.name for s in SIGNALS if number(observed, s.name) is None]
 
 
 def report(observed: dict[str, float]) -> str:
@@ -146,10 +158,13 @@ def why_waiting(saved: StateSnapshot) -> str | None:
     stands = standing(saved)
     if stands != "finished":
         return stands  # "paused" for a question, or "unfinished"
-    for message in reversed(saved.values.get("messages") or []):
+    messages = saved.values.get("messages") or []
+    if messages and (messages[-1].type != "ai" or not messages[-1].text.strip()):
+        return "never answered"  # her own words are the last, or an empty reply
+    for message in reversed(messages):
         if message.name == COLLEAGUE:
             return None
-        if message.type == "ai" and "a person" in message.text:
+        if message.type == "ai" and "a person" in message.text.lower():
             return "promised a person"  # all of Atlas's own sentences say it like that
     return None
 

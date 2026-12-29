@@ -7,11 +7,13 @@ import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphRecursionError
 
 from atlas.alerts import (
     SIGNALS,
@@ -23,6 +25,7 @@ from atlas.alerts import (
     waiting,
 )
 from atlas.graph_approved import decide, hear
+from atlas.live import LIVE, Busy, finish, start, watch
 from tests.test_resolve_mounted import (
     PENDING,
     RESOLVED,
@@ -39,6 +42,13 @@ from tests.test_resolve_mounted import (
 FINE = {s.name: s.limit for s in SIGNALS}  # exactly at the limit is still fine
 WAIT = "longest wait for a person, in hours"
 DSN = os.environ.get("ATLAS_POSTGRES_TEST_DSN", "")
+
+
+@pytest.fixture(autouse=True)
+def nothing_going():
+    LIVE.clear()
+    yield
+    LIVE.clear()
 
 
 # --- The numbers ---------------------------------------------------------------
@@ -59,7 +69,7 @@ def test_the_report_says_something_every_day():
     late = report({**FINE, WAIT: 30})
     assert late == (
         "longest wait for a person, in hours is 30, above its limit of 24. "
-        "The support lead: answer that customer today, and then the next on the list."
+        "The support manager: answer that customer today, and then the next on the list."
     )
 
 
@@ -69,6 +79,11 @@ def test_a_number_that_did_not_come_in_is_not_a_good_number():
     lost = {k: v for k, v in FINE.items() if k != WAIT}
     assert report(lost) == f"No number came in for: {WAIT}."
     assert breaches({**FINE, WAIT: 0.0}) == [] and unmeasured({**FINE, WAIT: 0.0}) == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "0.5", None, [1]])
+def test_what_is_not_a_number_is_reported_as_missing(value):
+    assert report({**FINE, WAIT: value}) == f"No number came in for: {WAIT}."
 
 
 # --- Who's waiting ---------------------------------------------------------------
@@ -141,6 +156,91 @@ def test_a_run_that_stopped_is_on_the_list_and_cannot_be_replied_past():
     assert why(atlas) == {"t": "unfinished"}
     with pytest.raises(ValueError, match="unfinished"):
         reply(atlas, on("t"), "Sorry")
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AttributeError, GraphRecursionError])
+def test_a_message_that_never_got_an_answer_is_on_the_list(error):
+    """These errors aren't caught, and the record then has nothing left to do in it."""
+    broken = []
+
+    def answers_once(state, runtime):
+        broken.append(1)
+        if len(broken) == 2:
+            raise error("stop")
+        return {"messages": [AIMessage("Hello.")]}
+
+    atlas = finished_atlas(None, node=answers_once)
+    talk(atlas, "t", "Hi")
+    before = datetime.now(UTC)
+    with pytest.raises(error):
+        talk(atlas, "t", "Hold my ticket")
+    [(since, _, reason)] = waiting(atlas)
+    assert reason == "never answered" and since >= before
+    assert talk(atlas, "t", "Hello?") == "Hello."
+    assert waiting(atlas) == []
+
+
+def test_the_real_step_limit_and_a_missing_context_leave_her_on_the_list():
+    atlas = finished_atlas(scripted(PENDING, "It's on hold."))
+    said = {"messages": [("user", "Hold my ticket")], "ticket": TICKET}
+    with pytest.raises(GraphRecursionError):
+        atlas.invoke(said, {**on("steps"), "recursion_limit": 3}, context=WHO)
+    with pytest.raises(AttributeError):
+        atlas.invoke(said, on("context"))
+    assert set(why(atlas).values()) <= {"never answered", "unfinished"}
+    assert set(why(atlas)) == {"steps", "context"}
+
+
+def test_an_empty_answer_is_no_answer():
+    atlas = finished_atlas(scripted(""))
+    talk(atlas, "t", "Hi")
+    assert why(atlas) == {"t": "never answered"}
+
+
+def test_a_run_that_is_still_going_is_unfinished_and_not_never_answered():
+    reached, go = Event(), Event()
+
+    def slow(state, runtime):
+        reached.set()
+        assert go.wait(10)
+        return {"messages": [AIMessage("Hello.")]}
+
+    atlas = finished_atlas(None, node=slow)
+    chat = start(atlas, None, "C-7", lambda n: talk(atlas, n, "Hi"))
+    assert reached.wait(10)
+    during = why(atlas)
+    go.set()
+    assert finish(10) == []
+    assert during == {chat: "unfinished"}
+    assert waiting(atlas) == []
+
+
+def test_through_start_the_second_colleague_is_told_and_no_reply_is_lost():
+    atlas = finished_atlas(goes_down(PENDING))
+    chat = start(atlas, None, "C-7", lambda n: talk(atlas, n, "Hold my ticket"))
+    assert finish(10) == []
+    reached, go = Event(), Event()
+
+    def first(name: str) -> None:
+        reached.set()
+        assert go.wait(10)
+        reply(atlas, on(name), "It's on hold. Sam")
+
+    start(atlas, chat, "C-7", first)
+    assert reached.wait(10)
+    with pytest.raises(Busy):
+        start(atlas, chat, "C-7", lambda n: reply(atlas, on(n), "Done. Kim"))
+    go.set()
+    assert finish(10) == []
+    assert list(watch(atlas, chat, "C-7"))[-1] == "It's on hold. Sam"
+    assert waiting(atlas) == []
+
+
+@pytest.mark.parametrize("words", ["A person will call you.", "so a person will check"])
+def test_a_promise_counts_with_and_without_a_capital(words):
+    atlas = finished_atlas(scripted(words))
+    talk(atlas, "t", "Hi")
+    assert why(atlas) == {"t": "promised a person"}
 
 
 def test_the_longest_wait_comes_first_and_each_conversation_once():
