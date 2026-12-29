@@ -33,11 +33,12 @@ namespace, never the bare `("customer", customer_id)` prefix, and it keeps
 only items whose namespace is exactly that one. See
 tests/test_memory.py's 12-vs-123 tests.
 
-v1.3: `what_we_know` is what `recall` loads. A wish about how to be reached
-(`contact_wishes`) is fetched by its key every time, because a search might
-rank it out, and an issue older than `KEEP_FOR` allows is left out. Notes are
-masked and cut to one line (`as_note`) before they're stored, because they
-outlive the conversation and come back in later ones.
+v1.3: `recall` loads a customer's wishes about how to be reached (`load_wishes`)
+by key and every time, because a search might rank them out, and the notes that
+fit the question (`load_notes`) separately. An issue older than `KEEP_FOR`
+allows, or from the ticket at hand, is left out. The question that `remember`
+stores is masked and cut to one line (`as_note`), because notes outlive the
+conversation and come back in later ones.
 
 Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", turns
 the store into a memory that learns. `CustomerFact`/`Extraction` and
@@ -125,14 +126,31 @@ def relevant_memories(
 LONGEST_NOTE = 200  # characters
 KEEP_FOR = {"last_issue": timedelta(days=30)}  # a key not listed has no end date
 
-# "Don't call me", "never call or text", and taking it back: "you can call me again".
-NO = r"\b(?:don['\u2019]?t|do not|never|stop)\s+(?:ever\s+)?"
-YES = r"\b(?:you can|you may|feel free to)\s+"
 CHANNELS = {
-    "contact_call": r"(?:\w+\s+(?:or|and)\s+)?(?:call|phon|ring)\w*",
-    "contact_text": r"(?:\w+\s+(?:or|and)\s+)?text\w*",
-    "contact_email": r"(?:\w+\s+(?:or|and)\s+)?e-?mail\w*",
+    "contact_call": r"(?:call|phone?|ring)(?:ing)?",
+    "contact_text": r"text(?:ing)?",
+    "contact_email": r"e-?mail(?:ing)?",
 }
+VERB = "(?:" + "|".join(CHANNELS.values()) + ")"
+# "call", "call or text", or "call, text, or email"
+VERBS = rf"(?:(?:{VERB},\s+)*{VERB},?\s+(?:or|and)\s+{VERB}|{VERB})"
+# "Don't call me", "never call or text". Not "I never call" or "you never call me".
+DONT = (
+    r"(?<!\bi )(?<!\bwe )(?:don['\u2019]?t|do not|stop|(?<!\byou )never)"
+    r"\s+(?:ever\s+)?"
+)
+ENDS = (
+    r"(?:\s+(?:me|us)\b|(?=\s+(?:my|again|anymore|please|and|or|but)\b)"
+    r"|(?=\s*(?:[^\w\s]|$)))"
+)
+# The whole sentence has to be plain: "Call me from now on", not "Call me Ann".
+MAY = (
+    r"(?:(?:ok|okay|yes|actually|please|i changed my mind|from now on|you can|you may"
+    r"|feel free to|it['\u2019]s (?:ok|okay|fine) to),?\s+)*"
+)
+AGAIN = r"(?:,?\s+(?:again|now|instead|anytime|please|from now on))*"
+NEVER = re.compile(rf"\b{DONT}{VERBS}{ENDS}", re.IGNORECASE)
+AGREED = re.compile(rf"{MAY}{VERBS}\s+(?:me|us){AGAIN}", re.IGNORECASE)
 
 
 def as_note(text: str) -> str:
@@ -141,14 +159,18 @@ def as_note(text: str) -> str:
 
 
 def contact_wishes(text: str) -> dict[str, str]:
-    """What a customer says about being called, texted, or emailed, in their own
-    words. A few fixed phrases, and no model: it misses anything put another way."""
+    """What a customer says about being called, texted, or emailed: only the words
+    that match, so nothing else in the sentence is kept. A few fixed phrases, and no
+    model. It leans toward "don't": a refusal counts anywhere in a sentence, and a
+    permission only when it's the whole sentence."""
     found = {}
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
-        for key, verb in CHANNELS.items():
-            asks = rf"{NO}{verb}|{YES}{verb}\s+(?:me|us)\b"  # a yes has to be plain
-            if re.search(asks, sentence, re.IGNORECASE):
-                found[key] = as_note(sentence)
+        plain = sentence.strip(" .!")
+        said = NEVER.findall(plain) or [m[0] for m in [AGREED.fullmatch(plain)] if m]
+        for words in said:
+            for key, verb in CHANNELS.items():
+                if re.search(rf"\b{verb}\b", words, re.IGNORECASE):
+                    found[key] = words
     return found
 
 
@@ -157,13 +179,31 @@ def still_good(item: Item) -> bool:
     return limit is None or datetime.now(UTC) - item.updated_at <= limit
 
 
-def what_we_know(store: BaseStore, customer_id: str, question: str) -> dict[str, str]:
-    """The customer's wishes, by key and every time. Then the notes that fit the
-    question, unless they're too old."""
-    ns = profile_ns(customer_id)
-    wishes = [item for key in CHANNELS if (item := store.get(ns, key))]
-    found = [*wishes, *relevant_memories(store, customer_id, question)]
-    return {item.key: item.value["value"] for item in found if still_good(item)}
+def save_wishes(
+    store: BaseStore, customer_id: str, wishes: dict[str, str], ticket_id: str | None
+) -> dict[str, str]:
+    for key, words in wishes.items():
+        store.put(profile_ns(customer_id), key, {"value": words, "ticket": ticket_id})
+    return wishes
+
+
+def load_wishes(store: BaseStore, customer_id: str) -> dict[str, str]:
+    """By key, and every time. A search might rank them out."""
+    found = [store.get(profile_ns(customer_id), key) for key in CHANNELS]
+    return {item.key: item.value["value"] for item in found if item}
+
+
+def load_notes(
+    store: BaseStore, customer_id: str, question: str, ticket_id: str | None
+) -> dict[str, str]:
+    """The notes that fit the question, except an issue that's too old, or that
+    belongs to the ticket at hand."""
+    notes = {}
+    for item in relevant_memories(store, customer_id, question):
+        same = ticket_id is not None and item.value.get("ticket") == ticket_id
+        if still_good(item) and not (item.key == "last_issue" and same):
+            notes[item.key] = item.value["value"]
+    return notes
 
 
 def build_dev_store() -> InMemoryStore:

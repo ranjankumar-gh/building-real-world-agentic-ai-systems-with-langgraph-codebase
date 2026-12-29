@@ -66,11 +66,12 @@ from atlas.memory import (
     compact,
     contact_wishes,
     extractor,
+    load_notes,
+    load_wishes,
     profile_ns,
     reflect,
     relevant_memories,
     submit_langmem_reflection,
-    what_we_know,
 )
 
 requires_postgres = pytest.mark.skipif(
@@ -286,7 +287,8 @@ def test_live_postgres_prod_store_with_a_scripted_embedding(monkeypatch):
         store.put(("audit", who), "row", {"tool": "refund", "args": "secret"})
         assert sent == ["Never call me.", "Sync fails"]  # no ticket, and no audit row
 
-        known = what_we_know(store, who, "The sync again")
+        assert load_wishes(store, who) == {"contact_call": "Never call me."}
+        known = load_notes(store, who, "The sync again", ticket_id="T-2")
         assert known == {"contact_call": "Never call me.", "last_issue": "Sync fails"}
         store.delete(ns, "contact_call")
         store.delete(ns, "last_issue")
@@ -359,29 +361,65 @@ def test_relevant_memories_searches_within_the_customer_namespace_and_caps_at_li
     assert all(item.namespace[1] == "cust-1" for item in results)
 
 
+CALL, TEXT, EMAIL = "contact_call", "contact_text", "contact_email"
+
+
 @pytest.mark.parametrize(
-    ("said", "keys"),
+    ("said", "wishes"),
     [
-        ("Don't call me.", {"contact_call"}),
-        ("Please don\u2019t ever call me", {"contact_call"}),
-        ("I can't believe you can call this support", set()),
-        ("Do not call or text me!", {"contact_call", "contact_text"}),
-        ("Stop emailing me. Thanks", {"contact_email"}),
-        ("You can phone me again", {"contact_call"}),
-        ("I'd rather you didn't ring", set()),  # missed: put another way
-        ("Why don't you call me back?", set()),
-        ("Nobody called me", set()),
+        ("Don't call me.", {CALL: "Don't call me"}),
+        ("Please don\u2019t ever call me", {CALL: "don\u2019t ever call me"}),
+        ("Stop emailing me. Thanks", {EMAIL: "Stop emailing me"}),
+        ("Email me, never phone.", {CALL: "never phone"}),
+        ("Don't text me, call me.", {TEXT: "Don't text me"}),
+        ("Don't call and don't text me", {CALL: "Don't call", TEXT: "don't text me"}),
+        # and taking it back
+        ("Call me from now on.", {CALL: "Call me from now on"}),
+        ("Please call me", {CALL: "Please call me"}),
+        ("I changed my mind, call me", {CALL: "I changed my mind, call me"}),
+        # neither
+        ("You can call me Ann.", {}),
+        ("You never called me back", {}),
+        ("You never call me back", {}),
+        ("Why don't you call me back?", {}),
+        ("I never call your office", {}),
+        ("It's not true that you can call me", {}),
+        ("Don't call the API", {}),
+        # missed: put another way
+        ("I'd rather not get phone calls", {}),
+        # wrong, on the side of "don't"
+        ("Don't call me ma'am", {CALL: "Don't call me"}),
     ],
 )
-def test_contact_wishes_finds_fixed_phrases_and_misses_the_rest(said, keys):
-    assert set(contact_wishes(said)) == keys
+def test_contact_wishes_finds_fixed_phrases_and_leans_toward_dont(said, wishes):
+    assert contact_wishes(said) == wishes
 
 
-def test_only_the_sentence_with_the_wish_is_kept():
-    said = "I'm furious. Never call me at ana@example.com or anywhere. Bye."
-    assert contact_wishes(said) == {
-        "contact_call": "Never call me at [REDACTED_EMAIL] or anywhere."
+@pytest.mark.parametrize(
+    "said", ["You can call or text me again", "Don't call or text me"]
+)
+def test_one_wish_about_two_ways_fills_both_places(said):
+    assert contact_wishes(said) == {CALL: said, TEXT: said}
+
+
+def test_a_list_of_three_fills_three_places():
+    assert set(contact_wishes("don't call, text, or email me")) == {CALL, TEXT, EMAIL}
+
+
+@pytest.mark.parametrize("unclear", ["You can call me on Monday.", "You can call me Ann."])
+def test_an_unclear_sentence_does_not_undo_a_refusal_before_it(unclear):
+    assert contact_wishes(f"Never call me. {unclear}") == {CALL: "Never call me"}
+
+
+def test_of_two_plain_wishes_the_later_one_counts():
+    assert contact_wishes("Never call me. Sorry. You can call me.") == {
+        CALL: "You can call me"
     }
+
+
+def test_only_the_words_of_the_wish_are_kept():
+    said = "x " * 300 + "so never call me on +1 555 0100, my PIN is 4417."
+    assert contact_wishes(said) == {CALL: "never call me"}
 
 
 def _embed(texts: list[str]) -> list[list[float]]:
@@ -400,8 +438,7 @@ def test_a_search_can_rank_a_wish_out_and_the_key_still_finds_it():
 
     found = [item.key for item in relevant_memories(store, "C-1", question)]
     assert "contact_call" not in found and len(found) == 5
-    known = what_we_know(store, "C-1", question)
-    assert known["contact_call"] == "Never call me." and len(known) == 6
+    assert load_wishes(store, "C-1") == {"contact_call": "Never call me."}
 
 
 def test_a_search_by_meaning_returns_something_even_when_nothing_fits():

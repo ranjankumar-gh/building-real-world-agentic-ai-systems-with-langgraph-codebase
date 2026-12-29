@@ -65,6 +65,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langgraph.store.base import GetOp, PutOp, SearchOp
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Overwrite
 
@@ -492,7 +493,7 @@ def test_recall_and_remember_skip_a_ticket_with_no_customer():
     no_customer = _state(messages=_conversation("hi"), ticket={"id": "T-1"})
 
     for state in (no_ticket, no_customer):
-        assert recall(state, runtime) == {}
+        assert recall(state, runtime) == {"customer_profile": {}}
         assert remember(state, runtime) == {}
 
 
@@ -577,14 +578,14 @@ def test_a_contact_wish_is_kept_until_the_customer_changes_it():
     runtime = Runtime(store=InMemoryStore())
     said = "Never call me. My sync fails."
     assert recall(_customer(said, "T-1"), runtime) == {
-        "customer_profile": {"contact_call": "Never call me."}
+        "customer_profile": {"contact_call": "Never call me"}
     }
 
     later = recall(_customer("Where is my order?", "T-2"), runtime)
-    assert later == {"customer_profile": {"contact_call": "Never call me."}}
+    assert later == {"customer_profile": {"contact_call": "Never call me"}}
 
     changed = recall(_customer("You can call me again.", "T-3"), runtime)
-    assert changed == {"customer_profile": {"contact_call": "You can call me again."}}
+    assert changed == {"customer_profile": {"contact_call": "You can call me again"}}
 
 
 def test_a_wish_survives_an_escalated_ticket_and_reaches_the_next_one(monkeypatch):
@@ -598,13 +599,25 @@ def test_a_wish_survives_an_escalated_ticket_and_reaches_the_next_one(monkeypatc
         _ticket_input("Any news?", "T-2", "C-1"), {"configurable": {"thread_id": "w2"}}
     )
 
-    kept = {"contact_call": "Don\u2019t phone me, I work nights."}
+    kept = {"contact_call": "Don\u2019t phone me"}
     assert second["customer_profile"] == kept
 
 
+UNKNOWN = "A wish couldn't be saved or loaded. Ask first."
+
+
 class BrokenStore(InMemoryStore):
+    """Refuses the kinds of request it's told to: every one, unless you say."""
+
+    def __init__(self, *refused: type):
+        super().__init__()
+        self.refused = refused or (PutOp, GetOp, SearchOp)
+
     def batch(self, ops):
-        raise ConnectionError("the store is down")
+        ops = list(ops)
+        if any(isinstance(op, self.refused) for op in ops):
+            raise ConnectionError("the store is down")
+        return super().batch(ops)
 
 
 def test_a_store_that_is_down_costs_the_memory_and_not_the_answer(monkeypatch, caplog):
@@ -618,10 +631,81 @@ def test_a_store_that_is_down_costs_the_memory_and_not_the_answer(monkeypatch, c
         g = graph_module.builder.compile(store=store)
         result = g.invoke(_ticket_input("My sync fails.", "T-1", "C-1"))
         assert result["messages"][-1].content.startswith("Re-run the sync.")
+        assert result["customer_profile"] == {"contact_unknown": UNKNOWN}
     assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
-        "recall failed",
+        "load_wishes failed",
+        "load_notes failed",
         "remember failed",
     ] * 2
+
+
+def _profile(store: InMemoryStore, said: str) -> dict:
+    return recall(_customer(said, "T-2"), Runtime(store=store))["customer_profile"]
+
+
+def test_a_failed_search_does_not_hide_a_wish():
+    store = BrokenStore(SearchOp)
+    store.put(profile_ns("C-1"), "contact_call", {"value": "Never call me"})
+    assert _profile(store, "Hello") == {"contact_call": "Never call me"}
+
+
+def test_a_failed_write_keeps_the_new_wish_for_this_run_and_loads_the_old_one():
+    store = BrokenStore()
+    store.refused = ()
+    store.put(profile_ns("C-1"), "contact_text", {"value": "Don't text me"})
+    store.refused = (PutOp,)
+    assert _profile(store, "Never call me.") == {
+        "contact_text": "Don't text me",
+        "contact_call": "Never call me",
+        "contact_unknown": UNKNOWN,
+    }
+
+
+def test_every_new_message_is_searched_for_a_wish_and_no_answered_one():
+    store = InMemoryStore()
+    say = [HumanMessage("Never text me."), AIMessage("Fine."), HumanMessage("Hi!")]
+    say += [HumanMessage("Never call me."), HumanMessage("My sync fails.")]
+    state = _state(messages=say, ticket={"id": "T-1", "customer_id": "C-1"})
+    recall(state, Runtime(store=store))
+    kept = [i.key for i in store.search(profile_ns("C-1"))]
+    assert kept == ["contact_call"]
+
+
+def test_one_customers_notes_never_stay_for_the_next_one(monkeypatch):
+    """One conversation that changes hands while the store is down, and then has
+    no customer at all."""
+    monkeypatch.setattr(
+        graph_module, "classify", lambda messages: _decision("escalate")
+    )
+    store = BrokenStore()
+    store.refused = ()
+    g = graph_module.builder.compile(store=store, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "shared"}}
+    first = g.invoke(_ticket_input("Never call me.", "T-1", "C-1"), config)
+    assert first["customer_profile"] == {"contact_call": "Never call me"}
+
+    store.refused = (PutOp, GetOp, SearchOp)
+    second = g.invoke(_ticket_input("Hello", "T-2", "C-2"), config)
+    assert second["customer_profile"] == {"contact_unknown": UNKNOWN}
+    third = {"messages": [HumanMessage("Hi")], "ticket": {"id": "T-3"}}
+    assert g.invoke(third, config)["customer_profile"] == {}
+
+
+def test_a_follow_up_does_not_quote_its_own_ticket(monkeypatch):
+    monkeypatch.setattr(
+        graph_module, "classify", lambda messages: _decision("retrieve")
+    )
+    hit = {"id": "kb:1", "text": "Re-run the sync.", "score": 1.0}
+    monkeypatch.setattr(graph_module, "search_kb", lambda messages: [hit])
+    g = build_graph()
+    config = {"configurable": {"thread_id": "same"}}
+    g.invoke(_ticket_input("My sync fails.", "T-1", "C-1"), config)
+    again = g.invoke(_ticket_input("And the other one?", "T-1", "C-1"), config)
+    assert again["messages"][-1].content.startswith("Re-run the sync.")
+
+    other = {"configurable": {"thread_id": "other"}}
+    later = g.invoke(_ticket_input("Hello", "T-2", "C-1"), other)
+    assert "My sync fails." in later["messages"][-1].content
 
 
 def test_whoever_names_a_customer_gets_that_customers_last_issue(monkeypatch):

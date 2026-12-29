@@ -317,6 +317,33 @@ def test_build_resolved_graph_runs_the_mounted_agent_not_the_stub(
     assert result["messages"][-1].content == "resolved"
 
 
+def test_a_wish_from_one_conversation_reaches_resolve_in_the_next(monkeypatch) -> None:
+    """Chapter 13's wish, on the finished graph: said on a ticket that went to a
+    person, and handed to the mounted agent on the next one."""
+    from atlas.resolve import build_resolved_graph
+
+    agent = FakeAgent()
+    monkeypatch.setattr(resolve_module, "mount_resolve_agent", lambda: agent)
+    graph = build_resolved_graph()
+    for ticket, route, said in (
+        ("T-1", "escalate", "Never call me. I want a person."),
+        ("T-2", "answer", "Hello"),
+    ):
+        monkeypatch.setattr(
+            graph_module, "classify", lambda messages, route=route: _decision(route)
+        )
+        graph.invoke(
+            {
+                "messages": [{"role": "user", "content": said}],
+                "ticket": {"id": ticket, "customer_id": "C-wish"},
+            },
+            {"configurable": {"thread_id": f"wish-{ticket}"}},
+        )
+
+    [call] = agent.calls
+    assert "- contact_call: Never call me" in str(call)
+
+
 def test_the_mounted_variant_adds_one_layer_and_leaves_the_base_stack_alone() -> None:
     """`mount_resolve_agent` is `resolve_agent` plus `ReferenceContext`, the
     innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its twelve entries."""

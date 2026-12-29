@@ -119,9 +119,11 @@ the node-facing side of the cross-thread store (`atlas/memory.py` holds the
 store's own shape: `profile_ns`, `relevant_memories`, the dev/prod backend
 swap) - and wires both into Atlas. Both reach the store through
 `runtime.store`, the same `Runtime` handle every node already receives.
-`recall` runs first on every turn (START -> recall -> triage). It writes down
-what the message says about being called, texted, or emailed, and then loads
+`recall` runs first on every turn (START -> recall -> triage). It saves what
+the new messages say about being called, texted, or emailed, and then loads
 `customer_profile`: those wishes by key, and the notes that fit the question.
+Each step fails alone (`attempt`). A wish that couldn't be saved or loaded
+leaves `contact_unknown` in the profile, for whoever reads it next.
 `answer` passes that profile to `compose_answer`, which names the last issue.
 `remember` runs after `answer` (answer -> remember -> END) and keeps the
 question that opened the ticket under `last_issue`, masked and cut to one
@@ -185,6 +187,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from itertools import takewhile
 from typing import Literal
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -204,7 +207,14 @@ from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency
 from atlas.graph_approved import approval_gate
 from atlas.graph_refund import escalate, hand_over
 from atlas.helpers import compose_answer, search_kb
-from atlas.memory import as_note, contact_wishes, profile_ns, what_we_know
+from atlas.memory import (
+    as_note,
+    contact_wishes,
+    load_notes,
+    load_wishes,
+    profile_ns,
+    save_wishes,
+)
 from atlas.naive import ChatModel
 from atlas.queries import next_search
 from atlas.research import research_graph
@@ -654,17 +664,32 @@ def refund_failed(state: AtlasState, refused: bool = False) -> Command:
     )
 
 
+def attempt(step: Callable, *args) -> dict | None:
+    """None means that the step failed. Notes aren't worth losing an answer over."""
+    try:
+        return step(*args)
+    except Exception:  # any error of the store or the embedding service
+        log.exception("%s failed", step.__name__)
+        return None
+
+
 def recall(state: AtlasState, runtime: Runtime) -> dict:
-    """Before anything else: write down a wish about how to be reached, then load
-    what is known about this customer."""
+    """Save a wish in the new messages, then load what's known. If one step fails,
+    the others still count."""
     ticket = state.get("ticket") or {}
     if "customer_id" not in ticket:
-        return {}  # nobody to look up
-    customer, question = ticket["customer_id"], text_of(state["messages"][-1])
-    for key, words in contact_wishes(question).items():
-        note = {"value": words, "ticket": ticket.get("id")}
-        runtime.store.put(profile_ns(customer), key, note)
-    return {"customer_profile": what_we_know(runtime.store, customer, question)}
+        return {"customer_profile": {}}  # nobody to look up, and nobody's notes
+    store, customer, ticket_id = runtime.store, ticket["customer_id"], ticket.get("id")
+    new = [*takewhile(lambda m: m.type == "human", reversed(state["messages"]))]
+    question = "\n".join(text_of(m) for m in reversed(new))
+    said = contact_wishes(question)
+    saved = attempt(save_wishes, store, customer, said, ticket_id)
+    wishes = attempt(load_wishes, store, customer)
+    notes = attempt(load_notes, store, customer, question, ticket_id)
+    profile = {**(notes or {}), **(wishes or {}), **said}
+    if saved is None or wishes is None:
+        profile["contact_unknown"] = "A wish couldn't be saved or loaded. Ask first."
+    return {"customer_profile": profile}
 
 
 def remember(state: AtlasState, runtime: Runtime) -> dict:
@@ -682,13 +707,10 @@ def remember(state: AtlasState, runtime: Runtime) -> dict:
     return {}
 
 
-def without_memory(
-    state: AtlasState, error: NodeError
-) -> Command[Literal["triage", "__end__"]]:
-    """The store can't be reached. The customer still gets an answer, from an Atlas
-    that knows only what this conversation has already loaded."""
+def without_memory(state: AtlasState, error: NodeError) -> Command[Literal["__end__"]]:
+    """`remember` failed. The customer has the answer already."""
     log.error("%s failed", error.node, exc_info=error.error)
-    return Command(goto="triage" if error.node == "recall" else END)
+    return Command(goto=END)
 
 
 def derive_sources(state: AtlasState) -> list[str]:
@@ -739,7 +761,7 @@ def _make_builder(
     b = StateGraph(AtlasState)
     # Chapter 13: memory on both sides of the turn - recall before triage,
     # remember after answer. Neither is worth losing an answer over.
-    b.add_node("recall", recall, error_handler=without_memory)
+    b.add_node("recall", recall)
     b.add_node("remember", remember, error_handler=without_memory)
     b.add_node(
         "triage",
