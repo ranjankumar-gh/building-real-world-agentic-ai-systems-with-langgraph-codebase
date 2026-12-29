@@ -11,7 +11,8 @@ What this module adds to atlas/graph_triage.py:
   read, and `refund_unsure` for the one that pays;
 - `question`, which says with every message which ticket it's about, or that there's
   none, so that the last question's ticket can't be refunded by mistake;
-- `carry_on`, which counts how often a run has been carried on from one save.
+- `carry_on`, which counts how often a run has been carried on from one save, and
+  `give_up`, which ends it after the last try and says what's known about a refund.
 
 Importing this module needs no API key. The tests put a scripted choice in Triage.
 """
@@ -115,16 +116,31 @@ def hand_over(state: AtlasState, error: NodeError) -> Command[Literal["escalate"
 
 
 UNSURE = "I couldn't confirm your refund. It may have been made, so a person will check."
+MAYBE = (  # the same, for somebody who may not have asked for a refund
+    "Sorry, I couldn't finish this. I also can't tell whether a refund was made on "
+    "your ticket, so I'm passing you to a person who will check."
+)
+
+
+def look_up(ticket: dict) -> str | None:
+    """The receipt, if the service can show one for this ticket and this amount. A
+    receipt for another amount is an earlier refund. Looking changes nothing. It
+    raises whatever the service's client raises."""
+    if not {"id", "amount"} <= ticket.keys():
+        return None  # no refund could have been made from this ticket
+    found = find_refund(idempotency_key(ticket["id"]))
+    return found if found == receipt_text(ticket["id"], ticket["amount"]) else None
 
 
 def receipt_for(ticket: dict) -> str | None:
-    """The receipt, if the service can show one for this ticket and this amount. A
-    receipt for another amount is an earlier refund. Looking changes nothing."""
+    """`look_up`, for a caller that says the same thing when the look fails as when it
+    finds nothing. The stand-in raises only `RefundError`, and a real client raises
+    more, so every failure is caught: this runs where nothing else would catch it."""
     try:
-        found = find_refund(idempotency_key(ticket["id"]))
-    except RefundError:
+        return look_up(ticket)
+    except Exception:
+        log.exception("couldn't look up the refund")
         return None  # still nobody knows
-    return found if found == receipt_text(ticket["id"], ticket["amount"]) else None
 
 
 def refund_unsure(
@@ -174,7 +190,11 @@ def refunding_atlas(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
 def give_up(atlas: CompiledStateGraph, config: dict, step: str) -> None:
     """End a run that keeps dying in one step, and tell the customer what's known. The
     save is written as if Escalate had made it (or the refund step, if the service has
-    a receipt), so the run is finished and the step won't run again."""
+    a receipt), so the run is finished and the step won't run again.
+
+    Any other step may be waiting only because the save after a refund was lost, so the
+    look is made for each. A receipt may also be last week's, and then the customer has
+    asked something else, so outside the refund step a person gets it all the same."""
     ticket = atlas.get_state(config).values.get("ticket") or {}
     sorry = "Sorry, I couldn't finish this, so I'm passing you to a person."
     if step == "refund":
@@ -183,6 +203,13 @@ def give_up(atlas: CompiledStateGraph, config: dict, step: str) -> None:
             atlas.update_state(config, done, as_node="refund")
             return
         sorry = UNSURE
+    else:
+        try:
+            if receipt := look_up(ticket):
+                sorry = f"{receipt} {sorry}"
+        except Exception:  # any failure: this must end with somebody told
+            log.exception("couldn't look up the refund")
+            sorry = MAYBE
     left = {
         "error": f"stuck in {step}, which may have acted",
         "messages": [AIMessage(sorry)],

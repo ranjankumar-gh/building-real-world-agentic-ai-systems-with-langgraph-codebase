@@ -67,8 +67,8 @@ from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Overwrite
 
+from atlas import effects, graph_approved, graph_refund
 from atlas import graph as graph_module
-from atlas import graph_approved
 from atlas.breaks import ScriptedModel
 from atlas.context import BUDGET, trim_history
 from atlas.effects import RefundError
@@ -1595,3 +1595,62 @@ def test_a_refused_approval_is_explained_to_the_customer(monkeypatch):
     config = _suspend_refund(monkeypatch, "test-thread-said-no", ticket)
     result = graph.invoke(Command(resume={"type": "reject"}), config)
     assert result["messages"][-1].text == graph_approved.NOT_APPROVED
+
+
+@pytest.mark.parametrize("make", ["approving_atlas", "the finished graph"])
+@pytest.mark.parametrize("dies_in", ["triage", "refund"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_giving_up_on_a_paid_refund_in_the_graphs_with_an_approval(
+    monkeypatch, make, dies_in, fails
+):
+    """Chapter 10's `carry_on` and `give_up`, on the graphs that ask first."""
+
+    class Killed(BaseException):
+        pass
+
+    def die(*args):
+        if dies_in == "refund":
+            effects.charge_refund(*args)
+        raise Killed
+
+    def no_answer(key):
+        raise TimeoutError(key)
+
+    monkeypatch.setattr(graph_module, "classify", lambda messages: _decision("refund"))
+    monkeypatch.setattr(graph_refund, "classify", lambda messages: _decision("refund"))
+    if make == "approving_atlas":
+        atlas = graph_approved.approving_atlas(InMemorySaver())
+    else:
+        atlas = graph_module._make_builder(graph_module.triage).compile(
+            checkpointer=InMemorySaver(), store=InMemoryStore()
+        )
+    config = {"configurable": {"thread_id": "t"}}
+    ticket = {"id": "T-1001", "amount": 20.0}
+    asked = graph_refund.question("Refund me", ticket)
+    name = "classify" if dies_in == "triage" else "charge_refund"
+    if dies_in == "triage":  # paid, and nothing after Triage was saved
+        effects.charge_refund("refund:T-1001", "T-1001", 20.0)
+    else:
+        atlas.invoke(asked, config, durability="sync")
+        asked = Command(resume={"type": "approve"})
+    for module in (graph_module, graph_refund):
+        monkeypatch.setattr(module, name, die)
+    with pytest.raises(Killed):
+        atlas.invoke(asked, config, durability="sync")
+    if fails:
+        monkeypatch.setattr(graph_refund, "find_refund", no_answer)
+
+    left = atlas.get_state(config)
+    assert left.next == (dies_in,)
+    assert graph_refund.carry_on(atlas, config, {}, limit=0) == "stuck"
+
+    left = atlas.get_state(config)
+    said = left.values["messages"][-1].text
+    receipt = "Refund of $20.00 issued for T-1001."
+    known = {"triage": f"{receipt} Sorry, I couldn't finish this", "refund": receipt}
+    unknown = {"triage": graph_refund.MAYBE, "refund": graph_refund.UNSURE}
+    assert left.next == () and said.startswith((unknown if fails else known)[dies_in])
+    finished = dies_in == "refund" and not fails
+    assert left.values.get("refund_done", False) is finished
+    assert (left.values["ticket"].get("status") == "escalated") is not finished
+    assert effects._REFUNDS["T-1001"]["refunded"] == 20.0

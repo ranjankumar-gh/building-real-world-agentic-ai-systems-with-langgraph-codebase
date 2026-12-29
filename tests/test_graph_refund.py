@@ -636,6 +636,94 @@ def test_a_stuck_step_that_only_reads_says_nothing_about_a_refund(monkeypatch) -
     assert said(left.values).endswith("passing you to a person.")
 
 
+def pay_first() -> None:
+    charge_refund(idempotency_key("T-1001"), "T-1001", 20.0)
+
+
+def nothing() -> None:
+    """Nobody has paid."""
+
+
+def unreachable(error: Exception) -> Any:
+    def look(key: str) -> str:
+        raise error
+
+    return look
+
+
+PASSED_ON = "Sorry, I couldn't finish this, so I'm passing you to a person."
+RECEIPT = "Refund of $20.00 issued for T-1001."
+OLD = "Can you reopen this ticket?"
+
+
+@pytest.mark.parametrize(
+    ("asked", "ticket", "before", "fails", "hears"),
+    [
+        ("Refund me", TICKET, pay_first, None, f"{RECEIPT} {PASSED_ON}"),
+        (OLD, TICKET, pay_first, None, f"{RECEIPT} {PASSED_ON}"),
+        (OLD, TICKET, nothing, None, PASSED_ON),
+        (OLD, None, nothing, None, PASSED_ON),
+        ("Refund me", TICKET, pay_first, RefundError("x"), graph_refund.MAYBE),
+        ("Refund me", TICKET, pay_first, TimeoutError("x"), graph_refund.MAYBE),
+        (OLD, {"id": "T-1001"}, pay_first, None, PASSED_ON),
+        (OLD, {"id": "T-1001"}, pay_first, TimeoutError("x"), PASSED_ON),
+        (OLD, {"status": "open"}, nothing, None, PASSED_ON),
+        (OLD, {**TICKET, "amount": 10.0}, pay_first, None, PASSED_ON),
+        (OLD, {**TICKET, "amount": None}, nothing, None, graph_refund.MAYBE),
+    ],
+    ids=[
+        "paid, and the save was lost",
+        "refunded last week, and a new question",
+        "not paid",
+        "no ticket",
+        "the service is down",
+        "the look fails in another way",
+        "no amount",
+        "no amount, and the service is down",
+        "no id",
+        "an earlier refund of another amount",
+        "an amount that can't be read",
+    ],
+)
+def test_giving_up_at_triage_says_what_is_known_and_calls_a_person(
+    monkeypatch, asked, ticket, before, fails, hears
+) -> None:
+    def dies(messages: list) -> None:
+        raise Killed
+
+    before()
+    monkeypatch.setattr(graph_refund, "classify", dies)
+    if fails:
+        monkeypatch.setattr(graph_refund, "find_refund", unreachable(fails))
+    atlas = refunding_atlas(InMemorySaver())
+    with pytest.raises(Killed):
+        atlas.invoke(question(asked, ticket), on("t"), durability="sync")
+    assert carry_on(atlas, on("t"), {}, limit=0) == "stuck"
+    left = atlas.get_state(on("t"))
+    assert standing(left) == "finished" and said(left.values) == hears
+    assert left.values["ticket"]["status"] == "escalated"
+    assert not left.values.get("refund_done")
+
+
+@pytest.mark.parametrize("error", [RefundError("x"), TimeoutError("x")])
+def test_a_look_that_fails_never_stops_the_refund_steps_handover(
+    route, monkeypatch, error
+) -> None:
+    """Both ways out: the tries ran out, and the program kept dying."""
+    monkeypatch.setattr(graph_refund, "find_refund", unreachable(error))
+    Service(monkeypatch, "lost", "lost", "lost", "die")
+    atlas = refunding_atlas(InMemorySaver())
+    result = atlas.invoke(question("Refund me", TICKET), on("handler"))
+    assert said(result) == graph_refund.UNSURE and paid() == 20.0
+    assert result["ticket"]["status"] == "escalated"
+
+    with pytest.raises(Killed):
+        atlas.invoke(question("Refund me", TICKET), on("t"), durability="sync")
+    assert carry_on(atlas, on("t"), {}, limit=0) == "stuck"
+    left = atlas.get_state(on("t"))
+    assert standing(left) == "finished" and said(left.values) == graph_refund.UNSURE
+
+
 class DiesBeforeSave(InMemorySaver):
     """One step's result is stored, and the program dies before the next save."""
 
