@@ -148,7 +148,7 @@ def test_the_main_agent_has_the_planning_tool_its_prompt_names(monkeypatch):
         {"configurable": {"thread_id": "planning", "customer_id": "cust-42"}},
     )
 
-    assert {"write_todos", "task", "source_lookup"} <= offered[0]
+    assert {"write_todos", "task"} <= offered[0]
 
 
 def test_research_namespace_raises_outside_a_graph_run():

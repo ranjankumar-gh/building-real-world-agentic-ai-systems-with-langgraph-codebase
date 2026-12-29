@@ -221,6 +221,11 @@ _TAGGED = re.compile(
 )
 
 
+# One end of a wrapper. A long file is read a page at a time, so a page can have only
+# the opening tag or only the closing one.
+_LABEL = re.compile(r'<untrusted-content source="[^"<>]*">|</untrusted-content>')
+
+
 # The tools that run `screen_untrusted` on their own result. Only these may
 # hand back a wrapper; from any other tool, a wrapper is the tool's output.
 SCREENED_AT_SOURCE = frozenset({"source_lookup"})
@@ -229,16 +234,19 @@ SCREENED_AT_SOURCE = frozenset({"source_lookup"})
 def _rescreen(content: Content, source: str) -> Content | None:
     """`screen_untrusted` for a tool result; None means withhold it. A tool
     in SCREENED_AT_SOURCE keeps its own wrapper once rescanned; any other
-    tool's wrapper is opened, scanned and re-tagged under its own name."""
+    tool's wrapper is opened, scanned and re-tagged under its own name, also
+    in the middle of a text: a helper may copy a source into its file with
+    the wrapper on. In a file, half a wrapper is taken off too."""
     if isinstance(content, str):
         prescreened = source in SCREENED_AT_SOURCE
         if content == WITHHELD and prescreened:
             return content
-        if tagged := _TAGGED.fullmatch(content):
-            inner = html.unescape(tagged[1])
-            if scan_for_injection(inner):
-                return None
-            return content if prescreened else tag_untrusted(inner, source)
+        if prescreened and (tagged := _TAGGED.fullmatch(content)):
+            return None if scan_for_injection(html.unescape(tagged[1])) else content
+        if not prescreened:
+            content = _TAGGED.sub(lambda m: html.unescape(m[1]), content)
+        if source == "read_file" and _LABEL.search(content):
+            content = html.unescape(_LABEL.sub("", content))
     return None if scan_for_injection(content) else tag_untrusted(content, source)
 
 

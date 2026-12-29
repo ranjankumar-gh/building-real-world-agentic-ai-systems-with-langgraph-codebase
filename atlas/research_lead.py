@@ -79,14 +79,15 @@ def asked(messages: Sequence[AnyMessage]) -> int:
 
 
 class LastWord(AgentMiddleware):
-    """After `limit` tools, the next reply can only be an answer, or a report."""
+    """After `limit` tools, the next reply can only be an answer, or a report. It counts
+    the saved messages, because a summary shortens only what the model is sent."""
 
     def __init__(self, limit: int) -> None:
         super().__init__()
         self.limit = limit
 
     def _closed(self, request: ModelRequest) -> ModelRequest:
-        if asked(request.messages) < self.limit:
+        if asked(request.state["messages"]) < self.limit:
             return request
         prompt = f"{request.system_prompt}\n\n{LAST_WORD}"
         return request.override(
