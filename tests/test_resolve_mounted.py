@@ -3,6 +3,7 @@ wrong. Every rule and every step is the real one. Only the models are scripted, 
 say what each test needs. `tests/test_resolve.py` tests the adapter on its own.
 """
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -16,13 +17,20 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
 from atlas import agent as agent_module
+from atlas import graph as graph_module
 from atlas import middleware, tools
 from atlas.containment import revoke
-from atlas.effects import _LEDGER, _REFUNDS
+from atlas.effects import _LEDGER, _REFUNDS, RefundError
+from atlas.erasure import erase_customer
 from atlas.graph import _make_builder
 from atlas.graph_approved import decide, hear
 from atlas.graph_saved import standing
-from atlas.resolve import make_resolve_node, mount_resolve_agent
+from atlas.resolve import (
+    changes_ns,
+    make_aresolve_node,
+    make_resolve_node,
+    mount_resolve_agent,
+)
 from atlas.security import AtlasContext
 from tests.test_shared_point import Scripted, call, scripted
 
@@ -55,16 +63,24 @@ def goes_down(*replies: Any) -> Any:
     return GoesDown(messages=iter(replies), seen=[])
 
 
-def finished_atlas(model: Any, route: str = "answer", saver: Any = None) -> Any:
+def mount_with(model: Any) -> Any:
+    agent_module.model = model
+    return mount_resolve_agent()
+
+
+def finished_atlas(
+    model: Any, saver: Any = None, store: Any = None, node: Any = None
+) -> Any:
     """The finished graph, with Triage's choice fixed and Resolve's model scripted."""
 
     def triage(state: dict) -> dict:
-        chosen = "refund" if "refund" in state["messages"][-1].text else route
+        chosen = "refund" if "want a refund" in state["messages"][-1].text else "answer"
         return {"route": chosen, "retrieve_attempts": 0, "error": None}
 
-    agent_module.model = model
-    builder = _make_builder(triage, make_resolve_node(mount_resolve_agent()))
-    return builder.compile(checkpointer=saver or InMemorySaver(), store=InMemoryStore())
+    builder = _make_builder(triage, node or make_resolve_node(mount_with(model)))
+    return builder.compile(
+        checkpointer=saver or InMemorySaver(), store=store or InMemoryStore()
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +119,127 @@ def test_resolve_knows_its_own_change_after_a_long_conversation() -> None:
     assert "T-1001" not in conversation  # the turn that made the change is gone
 
 
+def test_a_change_that_resolves_own_summary_swallowed_is_still_known() -> None:
+    def round_of(n: int) -> AIMessage:
+        asks = [("search_kb", {"query": f"refund {n} {i} " + "word " * 100}) for i in range(5)]
+        calls = [
+            {"name": t, "args": a, "id": f"r{n}{i}"} for i, (t, a) in enumerate(asks)
+        ]
+        return AIMessage("", tool_calls=calls)
+
+    model = scripted(PENDING, *[round_of(n) for n in range(6)], "Done.", "Yes.")
+    atlas = finished_atlas(model)
+    out = ask(atlas, "Put it on hold, and look up all of this")
+    assert out["messages"][-1].text == "Done."
+    assert "set to pending" not in str(out["messages"])  # no saved message has it
+    ask(atlas, "Is it on hold?")
+    assert "Ticket T-1001 set to pending." in told(model)[0]
+
+
+def test_a_change_in_a_turn_that_broke_off_is_still_known() -> None:
+    atlas = finished_atlas(goes_down(PENDING))
+    ask(atlas, "Put my ticket on hold")
+    model = scripted("Yes.")
+    again = finished_atlas(model, saver=atlas.checkpointer, store=atlas.store)
+    ask(again, "Is it on hold?")
+    assert "Ticket T-1001 set to pending." in told(model)[0]
+
+
+def test_a_message_during_a_question_leaves_the_first_change_known() -> None:
+    tools._TICKETS["T-1002"] = {**tools._TICKETS["T-1001"]}
+    first = call("set_ticket_status", "c0", ticket_id="T-1002", status="pending")
+    model = scripted(first, RESOLVED, "OK.")
+    atlas = finished_atlas(model)
+    assert "__interrupt__" in ask(atlas, "Hold 1002, and close 1001")
+    hear(atlas, on("t"), "Oh, and thanks", context=WHO)
+    system, conversation = told(model)
+    assert "Ticket T-1002 set to pending." in system
+    assert "T-1002" not in conversation
+
+
+def test_a_refund_nobody_could_confirm_is_still_known(monkeypatch) -> None:
+    def no_answer(*args: Any) -> str:
+        raise RefundError("no answer")
+
+    monkeypatch.setattr(graph_module, "charge_refund", no_answer)
+    model = scripted("I don't know.")
+    atlas = finished_atlas(model)
+    asked = ask(atlas, "I want a refund")["__interrupt__"][0]
+    decide(atlas, on("t"), asked.id, {"type": "approve"}, context=WHO)
+    talk_for_a_while(atlas)
+    ask(atlas, "Did you pay me?")
+    assert "- I couldn't confirm your refund" in told(model)[0]
+
+
+def test_an_edited_refund_and_an_older_tickets_refund_are_still_known() -> None:
+    model = scripted("Yes.", "Yes.")
+    atlas = finished_atlas(model)
+    asked = ask(atlas, "I want a refund")["__interrupt__"][0]
+    less = {"type": "edit", "amount": 30.0}
+    assert decide(atlas, on("t"), asked.id, less, context=WHO) == "finished"
+    ask(atlas, "Did you pay me?")  # the ticket comes with 49 dollars again
+    assert "- Refund of $30.00 issued for T-1001." in told(model)[0]
+    other = {"id": "T-1002", "amount": 5.0, "customer_id": "C-7"}
+    said = {"messages": [("user", "And now?")], "ticket": other}
+    atlas.invoke(said, on("t"), context=WHO)
+    assert "- Refund of $30.00 issued for T-1001." in told(model)[0]
+
+
+def test_resolves_own_words_about_a_refund_dont_count_as_one() -> None:
+    model = scripted("Refund of $49.00 issued for T-1001.", "Yes.")
+    atlas = finished_atlas(model)
+    ask(atlas, "Did you pay me?")
+    ask(atlas, "Really?")
+    assert "Refunds in this conversation:\nnone on record" in told(model)[0]
+
+
+def test_the_record_belongs_to_one_conversation_and_goes_with_the_customer() -> None:
+    model = scripted(PENDING, "Done.", "Hello.")
+    atlas = finished_atlas(model)
+    ask(atlas, "Put it on hold", "one")
+    ask(atlas, "Hello", "two")
+    assert "Some may be missing:\nnone on record" in told(model)[0]
+    ns = changes_ns("C-7")
+    assert len(atlas.store.search(ns)) == 1
+    erase_customer(atlas.store, "C-7", [])
+    assert atlas.store.search(ns) == []
+
+
+def test_a_change_that_cant_be_written_down_isnt_made(monkeypatch) -> None:
+    atlas = finished_atlas(scripted(PENDING))
+    real = type(atlas.store).put
+
+    def full(
+        self: Any, ns: tuple, key: str, value: dict, *args: Any, **more: Any
+    ) -> None:
+        if ns[-1] == "changes":
+            raise ConnectionError("the store is down")
+        real(self, ns, key, value, *args, **more)
+
+    monkeypatch.setattr(type(atlas.store), "put", full)
+    out = ask(atlas, "Put it on hold")
+    assert tools._TICKETS["T-1001"]["status"] == "open"
+    assert "a person will check it" in out["messages"][-1].text
+
+
+def test_a_reviewers_private_reason_stays_out_of_the_instructions() -> None:
+    model = scripted(RESOLVED, "I can't close it.", "No.")
+    atlas = finished_atlas(model)
+    [asked] = ask(atlas, "Close it")["__interrupt__"]
+    no = {"decisions": [{"type": "reject", "message": "she owes money"}]}
+    decide(atlas, on("t"), asked.id, no, context=WHO)
+    ask(atlas, "Is it closed?")
+    assert "owes" not in told(model)[0]
+
+
+def test_the_async_record_does_the_same() -> None:
+    model = scripted(PENDING, "Done.")
+    atlas = finished_atlas(model, node=make_aresolve_node(mount_with(model)))
+    said = {"messages": [("user", "Hold it")], "ticket": TICKET}
+    asyncio.run(atlas.ainvoke(said, on("t"), context=WHO))
+    assert "Ticket T-1001 set to pending." in told(model)[0]
+
+
 def test_resolve_knows_of_the_refund_that_the_graph_made() -> None:
     model = scripted("Yes.")
     atlas = finished_atlas(model)
@@ -128,7 +265,7 @@ def test_a_failed_change_ends_the_turn_and_is_still_known_later(monkeypatch) -> 
     assert out["messages"][-1].text == sorry and len(model.seen) == 1
     talk_for_a_while(atlas)
     ask(atlas, "Is it on hold?")
-    assert "- Nobody knows whether this was done." in told(model)[0]
+    assert "nobody knows whether it was done" in told(model)[0]
 
 
 def test_the_question_comes_out_and_the_answer_goes_in() -> None:

@@ -118,7 +118,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from operator import add
@@ -371,6 +371,10 @@ MAX_SOURCES = 50  # a guess: more than this is a mistake, or needs somebody's ye
 SECONDS = 10.0  # how long one lookup may take, also a guess
 
 
+class NoAnswer(Exception):
+    """Atlas stopped waiting. A client's own `TimeoutError` is something else."""
+
+
 def in_time(seconds: float, look_up: Callable[..., Any], *args: Any) -> Any:
     """Stop waiting after `seconds`. Python can't stop the call itself, so it may go on,
     and nobody reads what it finds. Only for lookups: a change could still be made."""
@@ -383,7 +387,9 @@ def in_time(seconds: float, look_up: Callable[..., Any], *args: Any) -> Any:
             answer.set_exception(exc)
 
     threading.Thread(target=copy_context().run, args=(run,), daemon=True).start()
-    return answer.result(timeout=seconds)
+    if not wait([answer], timeout=seconds).done:
+        raise NoAnswer(f"no answer in {seconds:g} seconds")
+    return answer.result()
 
 
 def plan(state: ResearchState) -> dict:
@@ -404,10 +410,9 @@ def research_worker(state: dict) -> dict:
     source = state["source"]
     try:
         found = {"result": in_time(SECONDS, search_source, source)}
-    except SourceUnavailable as exc:
+    except (SourceUnavailable, NoAnswer) as exc:
+        log.warning("%s: %s", source, exc)
         found = {"error": str(exc)}
-    except TimeoutError:
-        found = {"error": f"no answer in {SECONDS:g} seconds"}
     return {"findings": [{"source": source, **found}]}
 
 

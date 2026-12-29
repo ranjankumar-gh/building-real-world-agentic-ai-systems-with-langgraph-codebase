@@ -17,7 +17,12 @@ from collections.abc import Callable
 import pytest
 
 from atlas import research
-from atlas.research import SourceRateLimited, research_builder, research_graph
+from atlas.research import (
+    SourceRateLimited,
+    SourceUnavailable,
+    research_builder,
+    research_graph,
+)
 from atlas.run import run_research
 
 NAMES = "email login search files chat calls maps ads pay api"
@@ -91,6 +96,27 @@ def test_one_that_never_answers_is_given_up_on(pages, monkeypatch) -> None:
     late = {"source": "status/pay", "error": "no answer in 0.5 seconds"}
     assert late in out["findings"]
     assert pages.at_once == 1  # we stopped waiting, and the call itself goes on
+
+
+def test_a_pages_own_time_limit_isnt_ours_and_every_failure_is_logged(
+    pages, caplog
+) -> None:
+    pages.fail = {
+        "status/pay": TimeoutError,
+        "status/ads": lambda: SourceUnavailable("gone"),
+    }
+    out = research_graph.invoke({"sources": PAGES})
+    errors = {f["source"]: f["error"] for f in out["findings"] if "error" in f}
+    assert errors == {"status/pay": "the lookup failed", "status/ads": "gone"}
+    assert "status/pay" in caplog.text and "status/ads" in caplog.text
+
+
+def test_silent_pages_go_on_in_the_background_past_the_cap(pages, monkeypatch) -> None:
+    monkeypatch.setattr(research, "SECONDS", 0.2)
+    silent = [f"status/{i}" for i in range(50)]
+    pages.wait = dict.fromkeys(silent, 12)
+    out = run_research(silent, "silent", max_concurrency=8)
+    assert out["missing"] == silent and pages.at_once == 50
 
 
 @pytest.mark.parametrize(

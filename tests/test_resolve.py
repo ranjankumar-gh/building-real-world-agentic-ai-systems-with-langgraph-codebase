@@ -346,9 +346,9 @@ def test_a_wish_from_one_conversation_reaches_resolve_in_the_next(monkeypatch) -
     assert "- contact_call: Never call me" in str(call)
 
 
-def test_the_mounted_variant_adds_one_layer_and_leaves_the_base_stack_alone() -> None:
-    """`mount_resolve_agent` is `resolve_agent` plus `ReferenceContext`, the
-    innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its fourteen entries."""
+def test_the_mounted_variant_adds_two_layers_and_leaves_the_base_stack_alone() -> None:
+    """`mount_resolve_agent` is `resolve_agent` plus `ReferenceContext` and
+    `ChangeRecord`, the innermost layers; `RESOLVE_MIDDLEWARE` itself keeps its fourteen entries."""
     from atlas.agent import RESOLVE_MIDDLEWARE, resolve_agent
 
     mounted = resolve_module.mount_resolve_agent()

@@ -251,7 +251,10 @@ class InjectionGuard(AgentMiddleware):
         content = _rescreen(message.content, source)
         if content is None:
             return ToolMessage(  # <1>
-                WITHHELD, tool_call_id=message.tool_call_id, status="error"
+                WITHHELD,
+                name=message.name,
+                tool_call_id=message.tool_call_id,
+                status="error",
             )
         message.content = content
         return message
