@@ -16,11 +16,14 @@ report that says so. `ToolCallLimitMiddleware` refuses a helper past `MAX_ASKED`
 `LastWord` then takes the tools away, so that the lead has to answer with what it has.
 
 A step limit on the lead doesn't reach a helper, which is called inside a tool. So
-each helper has its own: `LastWord` after `MAX_LOOKUPS` searches, so that it reports
-how far it got, and `call_limit` behind that.
+each helper has the same two of its own, at `MAX_LOOKUPS` searches: more are refused,
+also when it asks for a hundred in one reply, and then it can only report how far it
+got. `say_lookup_failed` tells it about a search that failed, so that it can still report
+what the others found.
 
 What this doesn't do. The lead reads the web helper's report next to the customer's
-words, and may ask the web again, so a stranger's page can ask for them. After a
+words, and may ask the web again, so a stranger's page can ask for them. A fact that's
+only in a message that a summary has replaced doesn't reach the helper. After a
 restart, one reply can ask `MAX_ASKED` helpers again. And nothing here checks whether a
 conversation has one customer, or one question at a time (Chapter 9).
 """
@@ -103,24 +106,38 @@ class LastWord(AgentMiddleware):
         return await handler(self._closed(request))
 
 
+def say_lookup_failed(exc: Exception, request: ToolCallRequest) -> str:
+    log.error("%s failed", request.tool_call["name"], exc_info=exc)
+    return "This search failed, so nothing was read. Say so in your report."
+
+
+def helper_rules() -> list[AgentMiddleware]:
+    return [
+        call_limit,
+        ToolCallLimitMiddleware(run_limit=MAX_LOOKUPS),
+        LastWord(MAX_LOOKUPS),
+        ToolErrorMiddleware(say_lookup_failed, tools=[search_kb, web_search_tool]),
+    ]
+
+
 docs_helper = create_agent(
     model="claude-sonnet-5",
     tools=[search_kb],
     system_prompt=REPORT,
-    middleware=[call_limit, LastWord(MAX_LOOKUPS)],
+    middleware=helper_rules(),
     name="doc-research",
 )
 web_helper = create_agent(
     model="claude-sonnet-5",
     tools=[web_search_tool],
     system_prompt=REPORT,
-    middleware=[call_limit, LastWord(MAX_LOOKUPS)],
+    middleware=helper_rules(),
     name="web-research",
 )
 
 HER_WORDS = (
     "What the customer wrote, oldest first. "
-    "If the job contradicts these words, they win, and you say so:"
+    "If the job contradicts these words, look up both, and say so:"
 )
 
 

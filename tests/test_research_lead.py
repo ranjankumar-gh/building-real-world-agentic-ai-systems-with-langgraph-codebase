@@ -162,10 +162,10 @@ def test_an_email_address_is_taken_out_of_a_task_for_the_web(play):
     assert "ana@example.com" not in str(script.to("web")[0].messages)
 
 
-def test_the_helper_is_told_the_order_and_which_words_win():
+def test_the_helper_is_told_the_order_and_what_to_do_about_a_contradiction():
     page = briefing("Find it.", [HumanMessage("Germany."), HumanMessage("No, France.")])
     _, label, *words = page.split("\n")
-    assert "oldest first" in label and "they win, and you say so" in label
+    assert "oldest first" in label and "look up both, and say so" in label
     assert words == ["Germany.", "No, France."]
 
 
@@ -314,6 +314,54 @@ def test_a_helper_at_its_limit_reports_how_far_it_got(play):
     assert [call.tool_choice for call in before] == [None] * MAX_LOOKUPS
     assert last.tool_choice == {"type": "none"}
     assert so_far.content in reports(out)[0]
+
+
+def test_a_hundred_searches_in_one_reply_run_seven(play, monkeypatch):
+    ran = []
+
+    def look(query: str) -> str:
+        ran.append(query)
+        return "30 days"
+
+    monkeypatch.setattr(search_kb, "func", look)
+    script = play(
+        lead=[calls(DOCS), ANSWER], docs=[calls(*[("search_kb", "refund")] * 100), OURS]
+    )
+
+    out = build_lead().invoke(ask())
+
+    assert len(ran) == MAX_LOOKUPS
+    assert script.to("docs")[-1].tool_choice == {"type": "none"}
+    assert OURS.content in reports(out)[0]
+
+
+def test_a_failed_search_does_not_lose_what_the_helper_already_found(play, monkeypatch):
+    results = ["30 days", TimeoutError("search is down")]
+
+    def look(query: str) -> str:
+        result = results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr(search_kb, "func", look)
+    report = AIMessage("It's 30 days. The search for Germany failed.")
+    script = play(lead=[calls(DOCS), ANSWER], docs=[LOOK, LOOK, report])
+
+    out = build_lead().invoke(ask())
+
+    assert "This search failed" in script.to("docs")[-1].messages[-1].content
+    assert report.content in reports(out)[0]
+
+
+def test_the_most_calls_that_one_question_can_cost(play):
+    """Six helpers with seven searches each, one search in each reply."""
+    script = play(
+        lead=[calls(DOCS)] * MAX_ASKED + [ANSWER],
+        docs=([LOOK] * MAX_LOOKUPS + [OURS]) * MAX_ASKED,
+    )
+    build_lead().invoke(ask())
+    assert len(script.sent) == 55
 
 
 def test_a_report_that_reads_like_an_order_is_withheld(play):
