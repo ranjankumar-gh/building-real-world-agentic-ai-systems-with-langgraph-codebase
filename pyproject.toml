@@ -24,6 +24,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    # The encrypted-saves test (Chapter 9) skips without it.
+    "pycryptodome>=3.20",
     "pytest>=9.1.1",
 ]
 

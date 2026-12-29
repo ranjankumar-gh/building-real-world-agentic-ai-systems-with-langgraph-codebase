@@ -158,7 +158,7 @@ def approving_atlas(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
 
 # --- The two ways in while a person is deciding ----------------------------------
 
-TWO_DAYS = timedelta(days=2)
+THREE_DAYS = timedelta(days=3)
 TOO_LATE = {"type": "reject", "reason": "nobody answered in time", "by": "the clock"}
 
 
@@ -207,7 +207,7 @@ def decide(
     config: dict,
     question_id: str,
     said: dict,
-    limit: timedelta = TWO_DAYS,
+    limit: timedelta = THREE_DAYS,
     **options: Any,
 ) -> str:
     """Pass one answer to the one question it was given for."""
