@@ -18,11 +18,20 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 
-from atlas.research_lead import LAST_WORD, MAX_ASKED, REPORT, briefing, build_lead
+from atlas.research_lead import (
+    HER_WORDS,
+    LAST_WORD,
+    MAX_ASKED,
+    MAX_LOOKUPS,
+    REPORT,
+    briefing,
+    build_lead,
+)
 from atlas.tools import search_kb
 
 QUESTION = "I'm in Germany. How does our refund window compare with other vendors'?"
-DOCS_TASK, WEB_TASK = "Find our refund window.", "Find other vendors' refund policy."
+DOCS_TASK = "Find our refund window, to compare it with other vendors'."
+WEB_TASK = "Find other vendors' refund windows for customers in Germany."
 Reply = AIMessage | BaseException
 
 
@@ -121,7 +130,7 @@ def test_the_customers_words_reach_the_docs_helper_and_not_the_web_one(play):
 
     assert out["messages"][-1].content == ANSWER.content
     assert script.to("docs")[0].messages[-1].content == (
-        f"Your job: {DOCS_TASK}\nWhat the customer wrote:\n{QUESTION}"
+        f"Your job: {DOCS_TASK}\n{HER_WORDS}\n{QUESTION}"
     )
     assert script.to("web")[0].messages[-1].content == f"Your job: {WEB_TASK}"
 
@@ -142,6 +151,32 @@ def test_an_email_address_is_taken_out_of_the_customers_words():
     page = briefing("Find it.", [HumanMessage("I'm ana@example.com, in Germany.")])
     assert "ana@example.com" not in page
     assert "in Germany" in page
+
+
+def test_an_email_address_is_taken_out_of_a_task_for_the_web(play):
+    script = play(
+        lead=[calls(("ask_web", "Find refunds for ana@example.com")), ANSWER],
+        web=[SEARCH, THEIRS],
+    )
+    build_lead().invoke(ask())
+    assert "ana@example.com" not in str(script.to("web")[0].messages)
+
+
+def test_the_helper_is_told_the_order_and_which_words_win():
+    page = briefing("Find it.", [HumanMessage("Germany."), HumanMessage("No, France.")])
+    _, label, *words = page.split("\n")
+    assert "oldest first" in label and "they win, and you say so" in label
+    assert words == ["Germany.", "No, France."]
+
+
+def test_a_summary_is_not_passed_off_as_the_customers_words():
+    summary = HumanMessage(
+        "The customer is in France.",
+        additional_kwargs={"lc_source": "summarization"},  # as LangChain marks it
+    )
+    page = briefing("Find it.", [summary, HumanMessage("I'm in Germany.")])
+    assert "France" not in page
+    assert "Germany" in page
 
 
 def test_what_each_briefing_costs():
@@ -166,7 +201,7 @@ def test_what_each_briefing_costs():
 
     assert "Germany" not in job.content
     assert "Germany" in briefing(DOCS_TASK, earlier)
-    assert (task_only, with_words, everything) == (166, 198, 5250)
+    assert (task_only, with_words, everything) == (198, 250, 5282)
 
 
 def test_a_helper_that_raises_is_reported_and_the_other_one_still_counts(play):
@@ -265,6 +300,20 @@ def test_a_step_limit_on_the_lead_does_not_reach_a_helper(play):
     play(lead=[calls(DOCS)] * 5, docs=[LOOK, OURS] * 5)
     with pytest.raises(GraphRecursionError):
         build_lead().invoke(ask(), {"recursion_limit": 5})
+
+
+def test_a_helper_at_its_limit_reports_how_far_it_got(play):
+    so_far = AIMessage("Page A says 30 days. I couldn't find a rule for Germany.")
+    script = play(
+        lead=[calls(DOCS), ANSWER], docs=[LOOK] * MAX_LOOKUPS + [so_far]
+    )
+
+    out = build_lead().invoke(ask())
+
+    *before, last = script.to("docs")
+    assert [call.tool_choice for call in before] == [None] * MAX_LOOKUPS
+    assert last.tool_choice == {"type": "none"}
+    assert so_far.content in reports(out)[0]
 
 
 def test_a_report_that_reads_like_an_order_is_withheld(play):

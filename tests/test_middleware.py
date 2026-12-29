@@ -29,6 +29,7 @@ scanned. `test_pii_detector_is_a_regex_pattern_string_not_a_broken_callable`
 guards against that regression."""
 
 import asyncio
+import time
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
@@ -407,6 +408,19 @@ def test_authority_gate_passes_through_other_tools_unconditionally():
 
 
 # --- Chapter 20: trace/wire PII redaction share one EMAIL_PATTERN ----------
+
+
+def test_masking_a_long_unbroken_text_is_quick():
+    """Without a cap on the part before the @, the time grows with the square of the
+    length: over three seconds for these 20,000 characters, and four times that for
+    twice as many."""
+    start = time.perf_counter()
+    assert redact_email("a" * 40_000) == "a" * 40_000
+    assert time.perf_counter() - start < 2
+
+
+def test_two_addresses_joined_by_a_plus_are_both_masked():
+    assert redact_email("a@x.com+b@y.com") == "[REDACTED_EMAIL]" * 2
 
 
 def test_redact_email_masks_every_address_in_the_text():

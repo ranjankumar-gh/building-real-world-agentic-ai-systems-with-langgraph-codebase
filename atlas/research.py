@@ -3,8 +3,10 @@ research extension, built as a hand-rolled tool-calling supervisor.
 
 The chapter's own code is `atlas/research_lead.py`, where a helper is an ordinary
 tool. That's shorter, it lets two helpers work at once, and it's the one to copy.
-This graph is what later chapters run, and it still has two uses: your own code runs
-between a helper's report and the lead, and each helper is a step on the graph's map.
+This graph is what later chapters run, and it still has one use: each helper, and
+where a case goes after its report, is on the graph's map. A rule around the lead can
+send a case elsewhere too (`StopWhenUnsure` in `atlas/middleware.py`), but no arrow
+shows it.
 
 Chapter 15 put this split to its own test, and it isn't worth it for the two short
 lookups here: seven model calls, one after another, against two for one agent with
