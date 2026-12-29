@@ -14,11 +14,12 @@ to the current text; they are listed because a v1.0 copy will not have them.
 
 ## Corrections since v1.2 (2026-12-29)
 
-The v1.2 text doesn't have this one. Tag `code-v1.2.1` is `code-v1.2` with this fix.
+The v1.2 text doesn't have these two. Tag `code-v1.2.1` is `code-v1.2` with both fixes.
 
 | Where | Was | Now |
 |---|---|---|
 | Ch20, `atlas/tracing.py`, `mask_email` | LangSmith's anonymizer stops ten levels down by default, so an email address nested deeper in a run's inputs or outputs, such as in a tool call's arguments, was sent to the trace unmasked | `create_anonymizer(...)` gets `max_depth=1000`. If you copied the listing, add that argument, and check the traces that you have already sent |
+| Ch20, `atlas/middleware.py`, `EMAIL_PATTERN` (Ch19 quotes it) | On long text without a space, such as an encoded file, looking for addresses took time that grew with the square of the length: about 3 seconds for 20,000 characters | The pattern no longer tries every starting point at any length, and takes about 0.03 seconds. If you copied it, copy the new one from `atlas/middleware.py` |
 
 ---
 

@@ -29,6 +29,7 @@ scanned. `test_pii_detector_is_a_regex_pattern_string_not_a_broken_callable`
 guards against that regression."""
 
 import asyncio
+import time
 
 import pytest
 from langchain.agents import create_agent
@@ -395,6 +396,23 @@ def test_redact_email_masks_every_address_in_the_text():
     assert redact_email("reach jane@example.com or john@example.com") == (
         "reach [REDACTED_EMAIL] or [REDACTED_EMAIL]"
     )
+
+
+def test_masking_a_long_unbroken_text_is_quick():
+    """The old pattern took time that grew with the square of the length: over ten
+    seconds for these 40,000 characters."""
+    start = time.perf_counter()
+    assert redact_email("a" * 40_000) == "a" * 40_000
+    assert time.perf_counter() - start < 2
+
+
+def test_a_long_address_is_masked_from_its_first_character():
+    address = "reply+" + "A" * 90 + "@reply.example.com"
+    assert redact_email(f"to {address} today") == "to [REDACTED_EMAIL] today"
+
+
+def test_two_addresses_joined_by_a_plus_are_both_masked():
+    assert redact_email("a@x.com+b@y.com") == "[REDACTED_EMAIL]" * 2
 
 
 def test_redact_email_leaves_text_without_an_email_untouched():

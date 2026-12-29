@@ -29,8 +29,9 @@ Each chapter and appendix also has its own git tag, matching the book's own chap
 first printing built it, so a chapter whose code changed in the v1.2 revision no longer matches its
 tag. Use `code-v1.2` for the code the book prints.
 
-If you send traces to LangSmith, use `code-v1.2.1` instead. It is the same code with one fix: email
-addresses nested more than ten levels deep are now masked too (see [ERRATA.md](ERRATA.md)).
+If you send traces to LangSmith, use `code-v1.2.1` instead. It is the same code with two fixes:
+email addresses nested more than ten levels deep are now masked too, and masking is no longer slow on
+long text without spaces (see [ERRATA.md](ERRATA.md)).
 
 ## Running the tests
 
