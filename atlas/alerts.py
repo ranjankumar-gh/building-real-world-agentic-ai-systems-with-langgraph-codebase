@@ -1,45 +1,45 @@
-"""Chapter 20, "Observability" - the detection half.
+"""Chapter 20, "Which Step Went Wrong?" - finding out before a customer tells you.
 
-See "What to page on: turning traces into detection". Chapters 19-21 gave
-Atlas reconstruction: a trace explains any run you already know went wrong.
-None of it tells you a run went wrong. `atlas/monitor.py` scores a sample and
-writes the score back to LangSmith, where it becomes a trend line someone has
-to remember to look at.
+`SIGNALS` are the few numbers that somebody acts on. Each has a limit, where the number
+comes from, and who does what when it's past the limit. The limits are Atlas's own, and
+all but the first are made up: set yours from what you've promised. `breaches` compares,
+and collects nothing itself. `report` always says something, also on a good day, so
+that a day without a report means that the alarm is broken.
 
-This module is the missing comparison. It holds the signals worth paging on,
-the threshold for each, and a pure function that turns observed values into
-breaches. Deliberately pure: deciding "is this bad" is separable from
-gathering the numbers and from delivering the page, and only the decision
-needs to be pinned by a test.
+`waiting` lists the customers who are waiting for a person, longest first: a question
+that's open (Chapter 11), a run that stopped and that nobody has carried on (Chapter 10),
+and a conversation in which Atlas promised a person. A colleague who answers with
+`reply` takes a customer off the list. If she writes again before that, she stays on.
 
-The thresholds below are the ones Chapter 1 said the team would set, written
-down at last. They are Atlas's, not universal - a support assistant that
-escalates 25% of tickets may be healthy where one that escalates 25% of
-refunds is not. Pick yours from what the product promises, then let an
-alert defend that promise.
+What this doesn't do. Nothing here runs by itself or sends anything: something has to
+call it on a clock. `waiting` reads every save there is, which is fine for a small shop,
+and a large one keeps a table. A run that's going right now is on the list too, for a
+few seconds. A run that failed before its first save isn't on it, because the record
+doesn't know about it (Chapter 19). A model that writes "a person" in an answer puts its
+customer on the list, and then a colleague looks for nothing.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
-Direction = Literal["above", "below"]
+from langchain_core.messages import AIMessage
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import StateSnapshot
+
+from atlas.graph_saved import standing
 
 
 @dataclass(frozen=True)
 class Signal:
-    """One thing worth waking someone up for.
-
-    `source` names where the number comes from, because a threshold nobody
-    can compute is decoration. Every source below is something Atlas already
-    records by Chapter 21 - no new instrumentation, only the comparison
-    nobody had written.
-    """
+    """One number that somebody acts on."""
 
     name: str
-    threshold: float
-    direction: Direction
+    limit: float
+    bad: Literal["above", "below"]
     source: str
-    why: str
+    who: str
+    does: str
 
 
 @dataclass(frozen=True)
@@ -48,97 +48,139 @@ class Breach:
     observed: float
 
     def __str__(self) -> str:
-        arrow = ">" if self.signal.direction == "above" else "<"
-        return (
-            f"{self.signal.name}: {self.observed:g} {arrow} {self.signal.threshold:g}"
-            f" ({self.signal.why})"
-        )
+        s = self.signal
+        told = f"{s.name} is {self.observed:g}, {s.bad} its limit of {s.limit:g}"
+        return f"{told}. {s.who}: {s.does}."
 
 
-# Chapter 1 set these as Atlas's success criteria and then nothing measured
-# them for twenty-six chapters. This is where they stop being aspirations.
 SIGNALS: tuple[Signal, ...] = (
     Signal(
-        name="resolution_rate",
-        threshold=0.80,
-        direction="below",
-        source="share of runs ending at `answer` rather than `escalate`, "
-        "from the routing decision already on every trace (Ch20)",
-        why="Chapter 1's headline promise; a slide here is the agent quietly "
-        "handing work back to humans",
+        name="share resolved without a person",
+        limit=0.80,  # Chapter 1's promise
+        bad="below",
+        source="runs that ended in an answer, among the requests Atlas covers",
+        who="Whoever owns Atlas",
+        does="read ten conversations that a person took over",
     ),
     Signal(
-        name="tool_error_rate",
-        threshold=0.02,
-        direction="above",
-        source="share of runs with a non-null `error` channel, written by "
-        "`retrieve` when the KB is unavailable (Ch6)",
-        why="the failure Atlas is designed to survive, and the one that turns "
-        "into escalations if it persists",
+        name="longest wait for a person, in hours",
+        limit=24.0,
+        bad="above",
+        source="the first line of `waiting`",
+        who="The support lead",
+        does="answer that customer today, and then the next on the list",
     ),
     Signal(
-        name="p95_time_to_first_token_s",
-        threshold=2.0,
-        direction="above",
-        source="first `messages` chunk on the stream, per run (Ch19)",
-        why="the only latency the customer actually feels; total runtime can "
-        "double without anyone noticing if the first token is fast",
+        name="share of runs with a failed step",
+        limit=0.02,
+        bad="above",
+        source="runs whose state has an `error`, or that stopped",
+        who="The engineer on call",
+        does="open the newest one, and see which service failed",
     ),
     Signal(
-        name="cost_per_resolution_usd",
-        threshold=0.05,
-        direction="above",
-        source="tenant token spend (Ch23) divided by resolutions in the window",
-        why="the number that decides whether the agent is cheaper than the "
-        "human it replaced - the one an invoice reveals too late",
+        name="seconds to the first line of news, for 95 of 100",
+        limit=2.0,
+        bad="above",
+        source="the page that shows it (Chapter 19): from her message to the first line",
+        who="The engineer on call",
+        does="see whether the servers are full",
     ),
     Signal(
-        name="oldest_pending_interrupt_h",
-        threshold=24.0,
-        direction="above",
-        source="age of the oldest thread suspended at an approval gate (Ch11)",
-        why="suspended runs are the one kind of state nothing reclaims; a "
-        "growing approval backlog is invisible until a customer asks",
+        name="seconds to the reply, for 95 of 100",
+        limit=60.0,
+        bad="above",
+        source="start and end of each trace that ended in a reply",
+        who="The engineer on call",
+        does="find the slowest step in the slowest trace",
     ),
     Signal(
-        name="online_quality_score",
-        threshold=0.85,
-        direction="below",
-        source="`atlas/monitor.py`'s sampled judge score (Ch21)",
-        why="catches the silent failure mode: confident, fluent, wrong - which "
-        "no exception handler will ever fire on",
+        name="dollars for each resolved ticket",
+        limit=0.05,
+        bad="above",
+        source="what the models cost (Chapter 23), divided by resolved tickets",
+        who="Whoever owns Atlas",
+        does="look for runs that called a model far more often than the rest",
+    ),
+    Signal(
+        name="share of answers judged right",
+        limit=0.85,
+        bad="below",
+        source="a sample, judged as in Chapter 21",
+        who="Whoever owns Atlas",
+        does="read the ones that were judged wrong",
     ),
 )
 
 
 def breaches(observed: dict[str, float]) -> list[Breach]:
-    """Every signal the observed window violates.
-
-    A signal missing from `observed` is skipped rather than treated as
-    healthy: not measuring something is a different state from measuring it
-    and finding it fine, and silently reading the first as the second is how
-    a dashboard ends up green through an outage.
-    """
-    found: list[Breach] = []
+    """Every number that's past its limit. One that didn't come in isn't one of them:
+    `unmeasured` has those, because "not measured" isn't "fine"."""
+    found = []
     for signal in SIGNALS:
-        if signal.name not in observed:
+        value = observed.get(signal.name)
+        if value is None:
             continue
-        value = observed[signal.name]
-        bad = (
-            value > signal.threshold
-            if signal.direction == "above"
-            else value < signal.threshold
-        )
-        if bad:
-            found.append(Breach(signal=signal, observed=value))
+        if value > signal.limit if signal.bad == "above" else value < signal.limit:
+            found.append(Breach(signal, value))
     return found
 
 
 def unmeasured(observed: dict[str, float]) -> list[str]:
-    """Signals with no observed value this window.
+    return [s.name for s in SIGNALS if observed.get(s.name) is None]
 
-    Worth reporting alongside the breaches: a signal that stops arriving is
-    usually a broken collector, and a broken collector looks exactly like
-    good news.
-    """
-    return [s.name for s in SIGNALS if s.name not in observed]
+
+def report(observed: dict[str, float]) -> str:
+    """Send this every day, whatever it says, to a person who'd miss it."""
+    late = [str(breach) for breach in breaches(observed)]
+    lost = [f"No number came in for: {name}." for name in unmeasured(observed)]
+    good = f"All {len(SIGNALS)} numbers came in, and none is past its limit."
+    return "\n".join(late + lost) or good
+
+
+COLLEAGUE = "colleague"
+
+
+def why_waiting(saved: StateSnapshot) -> str | None:
+    """Why the customer needs a person, as of this save, or None if she doesn't."""
+    stands = standing(saved)
+    if stands != "finished":
+        return stands  # "paused" for a question, or "unfinished"
+    for message in reversed(saved.values.get("messages") or []):
+        if message.name == COLLEAGUE:
+            return None
+        if message.type == "ai" and "a person" in message.text:
+            return "promised a person"  # all of Atlas's own sentences say it like that
+    return None
+
+
+def waiting(atlas: CompiledStateGraph) -> list[tuple[datetime, str, str]]:
+    """Since when, which conversation, and why: the longest wait comes first."""
+    found = []
+    saves = atlas.checkpointer.list(None)
+    for name in {save.config["configurable"]["thread_id"] for save in saves}:
+        since = reason = None
+        for saved in atlas.get_state_history({"configurable": {"thread_id": name}}):
+            why = why_waiting(saved)  # newest first, back to the last time she was fine
+            if why is None:
+                break
+            since, reason = saved.created_at, reason or why
+        if since:
+            found.append((datetime.fromisoformat(since), name, reason))
+    return sorted(found)
+
+
+def reply(atlas: CompiledStateGraph, config: dict, text: str) -> None:
+    """A colleague's own words to the customer, in the record. If a question is open or
+    a run has stopped, that comes first: `decide` (Chapter 11), `carry_on` (Chapter 10)."""
+    if (stands := standing(atlas.get_state(config))) != "finished":
+        raise ValueError(f"This conversation is {stands}, so a reply would skip a step.")
+    said = {"messages": [AIMessage(text, name=COLLEAGUE)]}
+    atlas.update_state(config, said, as_node="remember")
+
+
+def longest_wait(atlas: CompiledStateGraph, now: datetime | None = None) -> float:
+    """In hours, for `SIGNALS`. Nobody waiting is a wait of 0, and that's a number."""
+    if not (line := waiting(atlas)):
+        return 0.0
+    return ((now or datetime.now(UTC)) - line[0][0]).total_seconds() / 3600

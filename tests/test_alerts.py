@@ -1,99 +1,179 @@
-"""Chapter 20, "Observability" - atlas/alerts.py.
+"""Chapter 20, "Which Step Went Wrong?" - atlas/alerts.py.
 
-See "What to page on: turning traces into detection". `breaches` is a pure
-function over observed values, so the decision it makes is testable without a
-metrics backend, a scheduler, or a live LangSmith project - which is the
-reason the deciding was separated from the gathering in the first place.
-"""
+The numbers are compared, and nothing here collects or sends them. `waiting` is tested
+on the finished Atlas, with every way in which it can leave a customer to a person."""
 
-from atlas.alerts import SIGNALS, Breach, breaches, unmeasured
+import os
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import InMemorySaver
+
+from atlas.alerts import (
+    SIGNALS,
+    breaches,
+    longest_wait,
+    reply,
+    report,
+    unmeasured,
+    waiting,
+)
+from atlas.graph_approved import decide, hear
+from tests.test_resolve_mounted import (
+    PENDING,
+    RESOLVED,
+    TICKET,
+    WHO,
+    finished_atlas,
+    goes_down,
+    on,
+    real_model,  # noqa: F401
+    scripted,
+    seeds,  # noqa: F401
+)
+
+FINE = {s.name: s.limit for s in SIGNALS}  # exactly at the limit is still fine
+WAIT = "longest wait for a person, in hours"
+DSN = os.environ.get("ATLAS_POSTGRES_TEST_DSN", "")
 
 
-def _healthy() -> dict[str, float]:
-    """A window where every signal sits on the good side of its threshold."""
-    return {
-        "resolution_rate": 0.91,
-        "tool_error_rate": 0.004,
-        "p95_time_to_first_token_s": 1.1,
-        "cost_per_resolution_usd": 0.021,
-        "oldest_pending_interrupt_h": 3.0,
-        "online_quality_score": 0.93,
-    }
+# --- The numbers ---------------------------------------------------------------
 
 
-def test_a_healthy_window_pages_nobody():
-    assert breaches(_healthy()) == []
-
-
-def test_every_signal_can_actually_fire():
-    """A threshold nobody can cross is decoration. Each signal is pushed to
-    its bad side one at a time, so no signal is silently unreachable."""
+def test_every_limit_can_be_passed_and_says_who_does_what():
+    assert breaches(FINE) == []
     for signal in SIGNALS:
-        observed = _healthy()
-        observed[signal.name] = (
-            signal.threshold * 2 if signal.direction == "above" else signal.threshold / 2
-        )
-
-        fired = breaches(observed)
-
-        assert [b.signal.name for b in fired] == [signal.name]
+        past = signal.limit * (2 if signal.bad == "above" else 0.5)
+        found = breaches({**FINE, signal.name: past})
+        assert [b.signal for b in found] == [signal]
+        assert signal.who in str(found[0]) and signal.does in str(found[0])
+        assert signal.source
 
 
-def test_resolution_slipping_below_chapter_ones_promise_fires():
-    """Chapter 1 promised at least 80% resolved without a human handoff, then
-    nothing measured it for twenty-six chapters."""
-    fired = breaches({**_healthy(), "resolution_rate": 0.72})
-
-    assert len(fired) == 1
-    assert fired[0].signal.name == "resolution_rate"
-    assert fired[0].observed == 0.72
-
-
-def test_a_value_exactly_on_the_threshold_does_not_fire():
-    """Thresholds are inclusive of the healthy side. A signal that pages at
-    exactly its target trains people to ignore it."""
-    for signal in SIGNALS:
-        observed = {**_healthy(), signal.name: signal.threshold}
-
-        assert breaches(observed) == []
-
-
-def test_several_signals_can_breach_at_once():
-    fired = breaches(
-        {**_healthy(), "resolution_rate": 0.5, "tool_error_rate": 0.4}
+def test_the_report_says_something_every_day():
+    assert report(FINE) == f"All {len(SIGNALS)} numbers came in, and none is past its limit."
+    late = report({**FINE, WAIT: 30})
+    assert late == (
+        "longest wait for a person, in hours is 30, above its limit of 24. "
+        "The support lead: answer that customer today, and then the next on the list."
     )
 
-    assert {b.signal.name for b in fired} == {"resolution_rate", "tool_error_rate"}
 
-
-def test_a_missing_signal_is_not_treated_as_healthy():
-    """Not measuring something is a different state from measuring it and
-    finding it fine. Reading the first as the second is how a dashboard stays
-    green through an outage."""
+def test_a_number_that_did_not_come_in_is_not_a_good_number():
     assert breaches({}) == []
-    assert set(unmeasured({})) == {s.name for s in SIGNALS}
+    assert unmeasured({}) == [s.name for s in SIGNALS]
+    lost = {k: v for k, v in FINE.items() if k != WAIT}
+    assert report(lost) == f"No number came in for: {WAIT}."
+    assert breaches({**FINE, WAIT: 0.0}) == [] and unmeasured({**FINE, WAIT: 0.0}) == []
 
 
-def test_unmeasured_reports_only_what_is_actually_absent():
-    assert unmeasured(_healthy()) == []
-    assert unmeasured({"resolution_rate": 0.9}) == [
-        s.name for s in SIGNALS if s.name != "resolution_rate"
-    ]
+# --- Who's waiting ---------------------------------------------------------------
 
 
-def test_a_breach_renders_the_number_the_threshold_and_the_reason():
-    """The page has to say why it woke someone up, not just that it did."""
-    fired = breaches({**_healthy(), "resolution_rate": 0.5})
-
-    rendered = str(fired[0])
-    assert "resolution_rate" in rendered
-    assert "0.5" in rendered and "0.8" in rendered
-    assert "Chapter 1" in rendered
+def talk(atlas, thread: str, text: str) -> str:
+    out = hear(atlas, on(thread), text, TICKET, context=WHO)
+    return out["messages"][-1].text
 
 
-def test_every_signal_names_where_its_number_comes_from():
-    """A threshold with no source is unactionable - the on-call engineer has
-    to be able to go compute it."""
-    for signal in SIGNALS:
-        assert signal.source.strip()
-        assert signal.why.strip()
+def why(atlas) -> dict[str, str]:
+    return {name: reason for _, name, reason in waiting(atlas)}
+
+
+def test_an_answered_customer_is_not_waiting():
+    atlas = finished_atlas(scripted("Hello."))
+    talk(atlas, "t", "Hi")
+    assert waiting(atlas) == []
+    assert longest_wait(atlas) == 0.0
+
+
+def test_an_open_question_counts_from_her_message_until_somebody_decides():
+    atlas = finished_atlas(scripted("Hello.", RESOLVED, RESOLVED, "It's closed."))
+    talk(atlas, "t", "Hi")
+    before = datetime.now(UTC)
+    talk(atlas, "t", "Close my ticket")
+    [(since, name, reason)] = waiting(atlas)
+    assert (name, reason) == ("t", "paused")
+    assert since >= before  # and not since "Hi", which was answered
+    talk(atlas, "t", "Please hurry")
+    assert waiting(atlas) == [(since, "t", "paused")]
+    asked = atlas.get_state(on("t")).interrupts[0]
+    decide(atlas, on("t"), asked.id, {"decisions": [{"type": "approve"}]}, context=WHO)
+    assert waiting(atlas) == []
+
+
+def test_a_promise_holds_when_she_writes_again_until_a_colleague_answers():
+    atlas = finished_atlas(goes_down(PENDING))
+    assert "a person" in talk(atlas, "t", "Hold my ticket")
+    [(since, _, reason)] = waiting(atlas)
+    assert reason == "promised a person"
+    atlas.update_state(on("t"), {"messages": [("user", "Hello?")]}, as_node="remember")
+    atlas.update_state(
+        on("t"), {"messages": [AIMessage("Hi, how can I help?")]}, as_node="remember"
+    )
+    assert waiting(atlas) == [(since, "t", "promised a person")]
+    day = longest_wait(atlas, since + timedelta(hours=25))
+    assert day == pytest.approx(25)
+    reply(atlas, on("t"), "I've checked it, and it's on hold. Sam")
+    assert waiting(atlas) == []
+
+
+def test_after_a_colleagues_reply_the_conversation_goes_on():
+    atlas = finished_atlas(scripted("You're welcome."))
+    atlas.update_state(
+        on("t"), {"messages": [AIMessage("So a person will check.")]}, as_node="remember"
+    )
+    reply(atlas, on("t"), "Checked. Sam")
+    assert talk(atlas, "t", "Thanks") == "You're welcome."
+    assert waiting(atlas) == []
+
+
+def test_a_run_that_stopped_is_on_the_list_and_cannot_be_replied_past():
+    def stops(state, runtime):
+        raise SystemExit  # what a kill leaves behind: a step that never finished
+
+    atlas = finished_atlas(None, node=stops)
+    with pytest.raises(SystemExit):
+        talk(atlas, "t", "Hold my ticket")
+    assert why(atlas) == {"t": "unfinished"}
+    with pytest.raises(ValueError, match="unfinished"):
+        reply(atlas, on("t"), "Sorry")
+
+
+def test_the_longest_wait_comes_first_and_each_conversation_once():
+    atlas = finished_atlas(scripted(RESOLVED, RESOLVED))
+    talk(atlas, "z-first", "Close it")
+    talk(atlas, "a-second", "Close it")
+    assert [name for _, name, _ in waiting(atlas)] == ["z-first", "a-second"]
+
+
+def test_every_sentence_that_promises_a_person_says_it_the_same_way():
+    """`why_waiting` looks for "a person", so a new sentence has to have it."""
+    promises = []
+    for path in Path("atlas").glob("*.py"):
+        source = re.sub(r'"\s*\n\s*"', "", path.read_text(encoding="utf-8"))
+        promises += re.findall(r'"([^"\n]*(?:passing you|will check|will help)[^"\n]*)"', source)
+    assert len(promises) >= 8
+    assert [p for p in promises if "a person" not in p] == []
+
+
+@pytest.mark.skipif(not DSN, reason="needs a live Postgres")
+def test_the_list_is_read_back_from_postgres_by_another_connection():
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    name = f"wait-{uuid4().hex}"
+    with PostgresSaver.from_conn_string(DSN) as saver:
+        saver.setup()
+        talk(finished_atlas(scripted(RESOLVED), saver), name, "Close it")
+    with PostgresSaver.from_conn_string(DSN) as saver:
+        atlas = finished_atlas(scripted("It's closed."), saver)
+        assert why(atlas)[name] == "paused"
+        saver.delete_thread(name)
+        assert name not in why(atlas)
+
+
+def test_the_two_savers_agree_on_an_empty_record():
+    assert waiting(finished_atlas(scripted(), InMemorySaver())) == []

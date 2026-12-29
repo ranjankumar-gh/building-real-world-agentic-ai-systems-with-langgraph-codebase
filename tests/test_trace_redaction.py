@@ -21,6 +21,7 @@ import copy
 import json
 import re
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -185,6 +186,15 @@ def _run(graph: Any, how: str) -> None:
         graph.invoke(inputs, config, context=context)
 
 
+def _ready(client: ls.Client) -> ls.Client:
+    """The client asks the server in the background whether it takes zstd, and sends
+    whatever comes earlier uncompressed. So wait for the answer before the run."""
+    end = time.monotonic() + 30
+    while client.compressed_traces is None and time.monotonic() < end:
+        time.sleep(0.01)
+    return client
+
+
 def _sent(server: ThreadingHTTPServer, client: ls.Client) -> bytes:
     client.flush()
     assert "zstd" in server.encodings  # type: ignore[attr-defined]
@@ -193,7 +203,7 @@ def _sent(server: ThreadingHTTPServer, client: ls.Client) -> bytes:
 
 @pytest.mark.parametrize("how", ["invoke", "stream", "ainvoke"])
 def test_a_production_turn_exports_no_address(langsmith_api, monkeypatch, how):
-    client = configure_tracing("dev")
+    client = _ready(configure_tracing("dev"))
 
     _run(_production_graph(monkeypatch), how)
     sent = _sent(langsmith_api, client)
@@ -223,7 +233,7 @@ def test_without_the_anonymizer_the_same_turn_exports_the_address(
     langsmith_api, monkeypatch, how
 ):
     """The control: PIIMiddleware is in the stack and the trace is raw."""
-    client = configure_tracing("dev")
+    client = _ready(configure_tracing("dev"))
     client._anonymizer = None
 
     _run(_production_graph(monkeypatch), how)
@@ -235,7 +245,7 @@ def test_an_exception_that_quotes_the_address_is_masked_in_the_span(
     langsmith_api, monkeypatch
 ):
     """A failed step's `error` field holds the message and the traceback."""
-    client = configure_tracing("dev")
+    client = _ready(configure_tracing("dev"))
     graph = _production_graph(monkeypatch)
 
     def refuse(messages: list) -> None:

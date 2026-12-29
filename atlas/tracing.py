@@ -1,41 +1,35 @@
-"""Chapter 20, "Observability and Debugging with LangSmith" - Atlas's
-LangSmith tracing wiring.
+"""Chapter 20, "Which Step Went Wrong?" - Atlas's traces.
 
-See "Turning tracing on, by environment", "Naming the fleet", and
-"Redacting the trace, not just the wire". Environment variables switch
-tracing on and pick the project; LangChain/LangGraph runnables
-self-instrument once `LANGSMITH_TRACING` is set. The client that records
-the runs is installed in code, because that is where the trace-side PII
-redaction lives.
+`configure_tracing` sends traces to LangSmith. It installs `trace_client`, whose
+`mask_email` takes email addresses out before anything leaves the program, and nothing
+else: a name, a phone number, or a street address goes through as it is. Call it when
+the program starts. If you only set `LANGSMITH_TRACING`, LangChain builds a client of its
+own, which masks nothing.
 
-`mask_email` is LangSmith's own anonymizer, built from `atlas/middleware.py`'s
-`EMAIL_PATTERN` with PIIMiddleware's own replacement token, so the stored
-messages, the stream (`atlas/stream.py`), and the trace all write the same
-`[REDACTED_EMAIL]`. An anonymizer walks the strings in a run's serialized
-inputs, outputs, metadata, and error; `Client(hide_outputs=fn)` sees only
-outputs, and a client you construct but never install is never used - tracing
-falls back to a process-wide cached client unless `ls.configure(client=...)`
-sets one. The walk stops ten containers down unless `max_depth` says
-otherwise, and a model span spends eight of those before it reaches a tool
-call's arguments, so an address three objects deep in an argument would be
-sent as it is. `mask_email` raises the limit past any depth JSON output
-reaches. An address used as a dictionary KEY is still not masked.
+What the mask doesn't reach (langsmith 0.18.2): a run's name and tags, a dictionary's
+keys, and an attached file. It does reach inputs, outputs, errors, and metadata. The walk
+stops ten levels down unless `max_depth` says otherwise, and a model's span spends eight
+of those before it gets to a tool call's arguments. `EMAIL_PATTERN` and the token are
+Chapter 8's, so the stored messages, `stream_atlas`, and the trace write the same thing.
 
-`trace_config` puts the run name, tags, and metadata on the config at the
-entry point, once, so every span the run produces inherits them.
+`trace_config` names a run and tags it, so that you can find it again. `hear`, `decide`,
+and `carry_on` take it as their config. A run that goes in by `take_message` (Chapter 14)
+makes a config of its own, and is called LangGraph in the trace.
 
-Building and exercising this module needs no live LangSmith account. A
-`Client` does reach for its API in a background thread once constructed,
-so `tests/test_tracing.py` points it at a refused local port or a capturing
-session; no test in this repo calls LangSmith unless `LANGSMITH_API_KEY` is
-set (the one live test, skip-guarded).
+`sheet` prints one run's trace in your own terminal, with no account.
+
+The tests need no account either. Building a `Client` starts a background thread that
+reaches for its API, so they point it at a refused local port, at a server on this
+machine, or at a session that keeps each request instead of sending it.
 """
 
 import os
+from collections.abc import Iterator
 from typing import Literal
 
 import langsmith as ls
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tracers.schemas import Run
 from langsmith import Client
 from langsmith.anonymizer import create_anonymizer
 from langsmith.client import TracingMode
@@ -43,7 +37,7 @@ from langsmith.client import TracingMode
 from atlas.middleware import EMAIL_PATTERN
 
 mask_email = create_anonymizer(
-    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}],  # <1>
+    [{"pattern": EMAIL_PATTERN, "replace": "[REDACTED_EMAIL]"}],
     max_depth=1000,  # the default, 10, sends deeper strings unmasked
 )
 
@@ -51,16 +45,8 @@ mask_email = create_anonymizer(
 def install_trace_client(mode: TracingMode | None = None) -> Client:
     """Build the client every traced run uses, and install it process-wide."""
     client = Client(anonymizer=mask_email, tracing_mode=mode)
-    ls.configure(client=client)  # <2>
+    ls.configure(client=client)
     return client
-
-
-# 1. One pattern, one token: `pii` (atlas/middleware.py) is built from the
-#    same EMAIL_PATTERN and writes `[REDACTED_EMAIL]`, so a support engineer
-#    sees one token in the state, on the stream, and in the trace.
-# 2. `Client(...)` alone changes nothing: LangChain's tracer uses the
-#    process-wide client, and without `ls.configure` that is a default one
-#    it builds itself.
 
 
 def configure_tracing(env: str) -> Client:
@@ -113,3 +99,38 @@ def configure_otel_export(endpoint: str) -> Client:
 #    before the process builds its first client - the SDK caches it. The
 #    argument wins over the variable. Without the `otel` extra installed,
 #    the client warns and falls back to `langsmith`.
+
+
+def given(run: Run) -> str:
+    """What came in: the last message of a run, or a tool's arguments."""
+    if messages := (run.inputs or {}).get("messages"):
+        last = messages[-1]
+        return last[1] if isinstance(last, tuple) else getattr(last, "text", str(last))
+    return str((run.inputs or {}).get("input", run.inputs))
+
+
+def gave(run: Run) -> str:
+    """What came out: the last message, a tool's result, or a model's text and calls."""
+    if run.error:
+        return f"failed: {run.error.splitlines()[0]}"
+    out = run.outputs or {}
+    if run.run_type == "llm":
+        said = out["generations"][0][0]["message"]["kwargs"]
+        calls = [f"{call['name']}({call['args']})" for call in said.get("tool_calls", [])]
+        return " ".join([out["generations"][0][0]["text"], *calls]).strip()
+    last = out["messages"][-1] if out.get("messages") else out.get("output")
+    return getattr(last, "text", str(last))
+
+
+def sheet(run: Run, depth: int = 0) -> Iterator[str]:
+    """One run's trace: what each tool was given and gave back, and what each model
+    said. Only email addresses are masked, so keep it as private as the conversation."""
+    if depth == 0 or run.run_type in ("llm", "tool"):
+        indent = "    " * depth
+        if run.run_type != "llm":  # a model is given everything that came before
+            yield mask_email(f"{indent}{run.name} was given: {given(run)}")
+        name = "the model" if run.run_type == "llm" else run.name
+        yield mask_email(f"{indent}{name} gave back: {gave(run)}")
+        depth += 1
+    for step in sorted(run.child_runs, key=lambda step: step.start_time):
+        yield from sheet(step, depth)

@@ -1,8 +1,6 @@
-"""Chapter 20, "Observability and Debugging with LangSmith" -
-atlas/tracing.py.
+"""Chapter 20, "Which Step Went Wrong?" - atlas/tracing.py.
 
-See "Turning tracing on, by environment", "Naming the fleet", and
-"Redacting the trace, not just the wire". Nothing here talks to LangSmith.
+Nothing here talks to LangSmith.
 A `Client` starts a background thread that reaches for its API, so every
 test that builds one points `LANGSMITH_ENDPOINT` at a refused local port,
 or hands the client a session that captures each request instead of
@@ -269,6 +267,59 @@ def test_install_trace_client_returns_the_installed_client(offline_tracing_env):
     client = install_trace_client()
 
     assert langsmith.run_trees.get_cached_client() is client
+
+
+def _bodies(offline, work) -> bytes:
+    """What the installed kind of client sends while `work` runs."""
+    session = CaptureSession()
+    client = Client(
+        api_url=REFUSED,
+        api_key="fake-key",
+        session=session,
+        info={"version": "0.10.0"},
+        anonymizer=mask_email,
+    )
+    ls.configure(client=client)
+    with ls.tracing_context(enabled=True):
+        work(client)
+    client.flush()
+    return b"\n".join(session.bodies)
+
+
+def test_what_the_mask_does_not_reach(offline_tracing_env):
+    """A run's name, its tags, a dictionary's key, and an attached file, as the
+    chapter says. If the SDK starts to mask one of them, say so there."""
+
+    def work(client: Client) -> None:
+        with ls.trace(
+            f"name {ADDRESS}",
+            inputs={f"key {ADDRESS}": f"value {ADDRESS}"},
+            tags=[f"tag {ADDRESS}"],
+            metadata={"who": f"metadata {ADDRESS}"},
+            attachments={"file": ("text/plain", f"file {ADDRESS}".encode())},
+            client=client,
+        ):
+            pass
+
+    sent = _bodies(offline_tracing_env, work).decode(errors="replace")
+
+    for place in ("name", "key", "tag", "file"):
+        assert f"{place} {ADDRESS}" in sent
+    for place in ("value", "metadata"):
+        assert f"{place} [REDACTED_EMAIL]" in sent
+        assert f"{place} {ADDRESS}" not in sent
+
+
+def test_a_server_that_is_down_costs_the_trace_and_not_the_run(offline_tracing_env):
+    client = Client(api_url=REFUSED, api_key="fake-key", anonymizer=mask_email)
+    ls.configure(client=client)
+    builder = StateGraph(MessagesState)
+    builder.add_node("answer", lambda state: {"messages": [AIMessage("Done.")]})
+    builder.add_edge(START, "answer")
+    with ls.tracing_context(enabled=True):
+        out = builder.compile().invoke({"messages": [("user", "Hi")]})
+
+    assert out["messages"][-1].text == "Done."
 
 
 @requires_langsmith
