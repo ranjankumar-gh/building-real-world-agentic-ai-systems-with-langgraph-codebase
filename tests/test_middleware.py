@@ -419,6 +419,11 @@ def test_masking_a_long_unbroken_text_is_quick():
     assert time.perf_counter() - start < 2
 
 
+def test_a_long_address_is_masked_from_its_first_character():
+    address = "reply+" + "A" * 90 + "@reply.example.com"
+    assert redact_email(f"to {address} today") == "to [REDACTED_EMAIL] today"
+
+
 def test_two_addresses_joined_by_a_plus_are_both_masked():
     assert redact_email("a@x.com+b@y.com") == "[REDACTED_EMAIL]" * 2
 

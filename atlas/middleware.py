@@ -82,7 +82,7 @@ log = logging.getLogger("atlas")
 # Chapter 20: the ONE shared definition of "what is an email" - PIIMiddleware
 # below uses its .pattern string as a detector; atlas/tracing.py's trace
 # anonymizer uses the compiled pattern directly, as redact_email does.
-EMAIL_PATTERN = re.compile(r"[\w.+-]{1,64}@[\w-]+\.[\w.-]+")
+EMAIL_PATTERN = re.compile(r"(?:(?<![\w.+-])[\w.+-]+|[\w.+-]{1,64})@[\w-]+\.[\w.-]+")
 
 pii = PIIMiddleware(
     "email",
