@@ -10,9 +10,8 @@ multiplexing and namespace-normalization this chapter adds.
 
 The redaction tests drive a small graph whose mounted agent streams an email
 address split across token deltas, the way a real tokenizer splits one, and
-assert that no event on the stream carries the raw address. The disconnect
-tests pin the two drivers: closing `stream_atlas` stops an in-process run;
-closing `stream_detached` does not.
+assert that no event on the stream carries the raw address. The last test
+closes the reader, which stops the run. `tests/test_live.py` has the run that goes on.
 """
 
 import re
@@ -22,7 +21,6 @@ from types import SimpleNamespace
 from typing import Any, TypedDict
 
 import pytest
-
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_core.language_models import BaseChatModel
@@ -35,7 +33,7 @@ from langgraph.types import Interrupt
 
 from atlas import graph as graph_module
 from atlas.middleware import pii
-from atlas.stream import REDACTED, hold_back, redact, stream_atlas, stream_detached
+from atlas.stream import REDACTED, hold_back, redact, stream_atlas
 
 
 def _decision(route: str):
@@ -181,20 +179,6 @@ def test_stream_atlas_streams_the_resolved_graph_given_its_context(monkeypatch):
     assert not isinstance(reply, AIMessageChunk)
     assert reply.text == "Your refund is on its way."
     assert sources and all(source[0].startswith("answer:") for source in sources)
-
-
-def test_stream_detached_forwards_the_context_to_the_run(monkeypatch):
-    from atlas.security import AtlasContext
-
-    graph = _resolved_graph_with_a_token_model(monkeypatch)
-    config = {"configurable": {"thread_id": "test-thread-detached-resolved"}}
-    context = AtlasContext(role="customer", customer_id="c-1")
-    inputs = {"messages": [{"role": "user", "content": "where is my refund?"}]}
-
-    events = list(stream_detached(inputs, config, graph=graph, context=context))
-
-    [reply], _ = _model_messages(events)
-    assert reply.text == "Your refund is on its way."
 
 
 def test_the_resolved_graph_without_a_context_fails_at_the_first_gate(monkeypatch):
@@ -453,52 +437,63 @@ def test_closing_stream_atlas_stops_an_in_process_run_and_stream_none_resumes():
     assert graph.get_state(config).values["ran"] == ["n1", "n2", "n3"]
 
 
-def test_closing_stream_detached_closes_the_live_channel_not_the_run():
-    graph = _three_steps()
-    config = {"configurable": {"thread_id": "worker-drives"}}
-
-    events = stream_detached({"ran": []}, config, graph=graph, maxsize=1)
-    next(events)
-    events.close()
-
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if graph.get_state(config).values.get("ran") == ["n1", "n2", "n3"]:
-            break
-        time.sleep(0.05)
-    assert graph.get_state(config).values["ran"] == ["n1", "n2", "n3"]
+# --- What holding back does and doesn't protect -----------------------------------
 
 
-class RunFailed(Exception):
-    pass
+def _wire(*pieces: str, ends: bool = True) -> list[str]:
+    held: dict[str, str] = {}
+    last = len(pieces) - 1 if ends else None
+    return [
+        hold_back(
+            held,
+            AIMessageChunk(
+                content=piece, id="m", chunk_position="last" if n == last else None
+            ),
+        ).text
+        for n, piece in enumerate(pieces)
+    ]
 
 
-def test_stream_detached_raises_the_runs_error_instead_of_ending_quietly():
-    """A failed run must not look like a finished one to the reader - even
-    with a one-slot buffer that drops the oldest event."""
-
-    def boom(state: Steps) -> dict:
-        raise RunFailed("backend down")
-
-    builder = StateGraph(Steps)
-    builder.add_node("n1", lambda state: {"ran": ["n1"]})
-    builder.add_node("boom", boom)
-    builder.add_edge(START, "n1")
-    builder.add_edge("n1", "boom")
-    builder.add_edge("boom", END)
-    graph = builder.compile(checkpointer=InMemorySaver())
-    config = {"configurable": {"thread_id": "worker-fails"}}
-
-    events = stream_detached({"ran": []}, config, graph=graph, maxsize=1)
-
-    with pytest.raises(RunFailed, match="backend down"):
-        list(events)
+def test_an_address_in_many_pieces_or_very_long_is_masked_whole():
+    long = "a" * 200 + "@example.com"
+    assert "".join(_wire(*f"To {ADDRESS} now")) == f"To {REDACTED} now"
+    assert "".join(_wire(*f"To {long} now")) == f"To {REDACTED} now"
 
 
-def test_stream_detached_ends_cleanly_when_the_run_completes():
-    graph = _three_steps()
-    config = {"configurable": {"thread_id": "worker-completes"}}
+def test_what_has_more_than_one_word_goes_out_as_it_is():
+    assert "".join(_wire("Call Jane Doe, 555 ", "01 23.")) == "Call Jane Doe, 555 01 23."
+    assert "".join(_wire("jane at example dot com")) == "jane at example dot com"
 
-    events = list(stream_detached({"ran": []}, config, graph=graph))
 
-    assert [node for event in events for node in event["data"]] == ["n1", "n2", "n3"]
+def test_text_without_spaces_is_held_to_the_end_and_a_failure_loses_what_was_held():
+    assert _wire("\u8fd4\u91d1", "\u3067\u304d\u307e\u3059") == ["", "\u8fd4\u91d1\u3067\u304d\u307e\u3059"]
+    assert _wire("Your refund is app", "roved", ends=False) == ["Your refund is ", ""]
+
+
+class _GoesDownHalfway(TokenModel):
+    calls: int = 0
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        for n, piece in enumerate(["It's ", "approved ", "today."]):
+            if self.calls == 1 and n == 2:
+                raise ConnectionError("cut off")
+            yield ChatGenerationChunk(message=AIMessageChunk(content=piece))
+
+
+def test_a_second_try_shows_a_second_beginning():
+    """The first half can't be called back, and the retry starts from the top."""
+    from langgraph.types import RetryPolicy
+
+    model = _GoesDownHalfway()
+    builder = StateGraph(MessagesState)
+    builder.add_node(
+        "answer",
+        lambda state: {"messages": [model.invoke(state["messages"])]},
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0.01, retry_on=ConnectionError
+        ),
+    )
+    builder.add_edge(START, "answer")
+    events = list(stream_atlas(_inputs(), {}, graph=builder.compile()))
+    assert _answer_text(events) == "It's approved It's approved today."

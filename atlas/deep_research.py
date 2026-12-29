@@ -104,8 +104,8 @@ MAX_STEPS = 40  # tools that the lead can call for one question, helpers include
 @tool
 def source_lookup(source: str) -> str:
     """Look up findings for a single research source."""
-    writer = get_stream_writer()  # Chapter 19: progress, sent while the tool runs
-    writer({"progress": f"researching {source}"})
+    writer = get_stream_writer()  # Chapter 19: progress, and never what it was given
+    writer({"progress": "checking a source"})
     try:
         text = in_time(SECONDS, search_source, source)
     except (SourceUnavailable, NoAnswer) as exc:

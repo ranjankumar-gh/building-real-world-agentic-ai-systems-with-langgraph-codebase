@@ -104,7 +104,7 @@ def test_source_lookup_emits_custom_progress_via_get_stream_writer():
     mid-execution, not just what it returns."""
     _, custom_events = _run_source_lookup_in_a_graph("docs.internal/sla")
 
-    assert {"progress": "researching docs.internal/sla"} in custom_events
+    assert custom_events == [{"progress": "checking a source"}]  # and not which one
 
 
 def test_source_lookup_raises_outside_a_graph_run():

@@ -97,8 +97,8 @@ and always brings a finding, a `{"source", "result"}` or a `{"source", "error"}`
 one bad source can't cost the others theirs. `search_source` is a stand-in with three
 sources, in the style of `atlas/tools.py`. Atlas's support graph doesn't use
 `research_graph`, because Triage has no route that leads to research. `run_research`
-in `atlas/run.py` runs it with saves. Chapter 18's `atlas/deep_research.py` and
-Chapter 19's streaming example import `search_source` from here.
+in `atlas/run.py` runs it with saves. Chapter 18's `atlas/deep_research.py`
+imports `search_source` from here.
 
 Chapter 24, "Patterns from Production", retrofits this module with the
 memory horizon (Chapter 13's pattern) it had been missing:
