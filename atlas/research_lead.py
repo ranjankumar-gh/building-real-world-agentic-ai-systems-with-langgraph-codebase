@@ -137,8 +137,8 @@ class LastWord(AgentMiddleware):
 LEAD = (
     "You answer the customer, and helpers look things up for you. A helper sees only "
     "what you write in its task, so say what to find, why, and what to leave out. "
-    "Don't add a guess of your own to a task. If a report says something wasn't "
-    f"found, tell the customer so. {UNTRUSTED_NOTE}"
+    "Don't add a guess of your own to a task, and don't answer from memory. If a "
+    f"report says something wasn't found, tell the customer so. {UNTRUSTED_NOTE}"
 )
 
 
