@@ -310,13 +310,31 @@ def test_a_long_run_still_knows_that_it_made_a_change():
 
 
 def test_a_result_that_the_model_has_not_read_is_never_cleared():
-    with pytest.raises(DoesNotFit, match="not 200"):
+    with pytest.raises(DoesNotFit, match="over 200"):
         trim_history([QUESTION, *_lookup("c1", 50), *_lookup("c2", 500)], 200)
 
 
 def test_a_question_larger_than_its_slice_stops_the_call():
     with pytest.raises(DoesNotFit):
         trim_history([*_long_conversation(5), HumanMessage("x" * 4000)], 200)
+
+
+def test_the_error_counts_the_summary_too_and_names_the_limit_that_was_set():
+    summary = HumanMessage("s" * 2000, additional_kwargs={"lc_source": "summarization"})
+    whole = count_tokens_approximately([summary, HumanMessage("x" * 4000)])
+
+    with pytest.raises(DoesNotFit, match=f"is {whole} tokens, over 1000"):
+        trim_history([summary, HumanMessage("x" * 4000)], 1000)
+    assert trim_history([summary], 1000) == [summary]
+    with pytest.raises(DoesNotFit, match="over 100"):  # the summary alone is too large
+        trim_history([summary, QUESTION], 100)
+
+
+def test_what_comes_before_the_first_question_goes_even_when_it_would_fit():
+    greeting = AIMessage("Hello! How can I help?")
+
+    assert trim_history([greeting, QUESTION], 1000) == [QUESTION]
+    assert trim_history([SystemMessage("Be kind."), QUESTION], 1000) == [QUESTION]
 
 
 def test_after_such_a_stop_the_next_question_works():

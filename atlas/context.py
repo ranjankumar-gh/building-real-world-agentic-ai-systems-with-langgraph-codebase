@@ -58,7 +58,7 @@ CLEARED = "[Removed to save space. Look it up again if you need it.]"
 
 
 class DoesNotFit(ValueError):
-    """The newest turn is larger than its slice, even with old results cleared."""
+    """The newest turn, with any summary, is too large even with old lookups cleared."""
 
 
 def can_be_repeated(message: AnyMessage) -> bool:
@@ -73,8 +73,8 @@ def can_be_repeated(message: AnyMessage) -> bool:
 
 
 def clear_results(turn: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
-    """Clear the oldest lookups of one turn until it fits. The question, every call,
-    every change's result, and what the model hasn't read yet stay whole."""
+    """Clear the oldest lookups of one turn until it fits, if it can. The question,
+    every call, every change's result, and what the model hasn't read yet stay whole."""
     turn = list(turn)
     newest_call = max((i for i, m in enumerate(turn) if m.type == "ai"), default=0)
     for i, message in enumerate(turn[:newest_call]):
@@ -83,8 +83,6 @@ def clear_results(turn: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
         if can_be_repeated(message):
             cleared = {"content": CLEARED, "artifact": None}
             turn[i] = message.model_copy(update=cleared)
-    if (size := count_tokens_approximately(turn)) > max_tokens:
-        raise DoesNotFit(f"The newest turn needs {size} tokens, not {max_tokens}.")
     return turn
 
 
@@ -94,22 +92,25 @@ def is_summary(message: AnyMessage) -> bool:
 
 
 def trim_history(messages: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
-    """The newest question and what followed it, then the older turns that fit."""
+    """The newest question and what followed it, then the older turns that fit. What
+    comes before the first question goes, even when it would fit, except a summary."""
     messages = convert_to_messages(messages)  # a bare string is a question
-    if messages and is_summary(messages[0]):  # it stands in for turns that are gone
-        room = max_tokens - count_tokens_approximately(messages[:1])
-        return [messages[0], *trim_history(messages[1:], room)]
+    summary = [m for m in messages[:1] if is_summary(m)]  # the old turns are gone
+    turns = messages[len(summary) :]
+    room = max_tokens - count_tokens_approximately(summary)
     view = trim_messages(
-        messages,
-        max_tokens=max_tokens,
+        turns,
+        max_tokens=room,
         token_counter=count_tokens_approximately,
         strategy="last",
         start_on="human",  # a turn stays or goes as a whole
     )
-    if view or not messages:
-        return view
-    questions = [i for i, m in enumerate(messages) if m.type == "human"]
-    return clear_results(messages[questions[-1] if questions else 0 :], max_tokens)
+    if not view:  # the newest turn is too large
+        starts = [i for i, m in enumerate(turns) if m.type == "human"]
+        view = clear_results(turns[starts[-1] if starts else 0 :], room)
+    if (size := count_tokens_approximately([*summary, *view])) > max_tokens:
+        raise DoesNotFit(f"The shortest version is {size} tokens, over {max_tokens}.")
+    return [*summary, *view]
 
 
 class ContextBudget(AgentMiddleware):
