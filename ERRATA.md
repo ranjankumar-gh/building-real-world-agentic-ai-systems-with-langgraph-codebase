@@ -12,6 +12,16 @@ to the current text; they are listed because a v1.0 copy will not have them.
 
 ---
 
+## Corrections since v1.2 (2026-12-29)
+
+The v1.2 text doesn't have this one. Tag `code-v1.2.1` is `code-v1.2` with this fix.
+
+| Where | Was | Now |
+|---|---|---|
+| Ch20, `atlas/tracing.py`, `mask_email` | LangSmith's anonymizer stops ten levels down by default, so an email address nested deeper in a run's inputs or outputs, such as in a tool call's arguments, was sent to the trace unmasked | `create_anonymizer(...)` gets `max_depth=1000`. If you copied the listing, add that argument, and check the traces that you have already sent |
+
+---
+
 ## Corrections applied in v1.1 (2026-08-05)
 
 ### Code
