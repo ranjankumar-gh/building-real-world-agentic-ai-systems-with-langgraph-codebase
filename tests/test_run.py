@@ -552,6 +552,7 @@ def test_run_and_reflect_returns_first_and_the_next_thread_recalls_the_fact(
     )
 
     assert second["customer_profile"] == {
+        "contact_call": "Email me, never phone.",  # Chapter 13: kept word for word
         "last_issue": "Email me, never phone.",
         "contact_preference": "email only",
     }

@@ -38,13 +38,20 @@ Atlas's own checks hold even there. A third, skip-guarded on
 import os
 import re
 import sqlite3
+import time
 import uuid
 
+import psycopg
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.config import get_config, get_store
 from langgraph.runtime import Runtime
-from langgraph.store.base import ListNamespacesOp, MatchCondition, SearchOp
+from langgraph.store.base import (
+    IndexConfig,
+    ListNamespacesOp,
+    MatchCondition,
+    SearchOp,
+)
 from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres.base import PostgresStore, _namespace_to_text
 from pydantic import ValidationError
@@ -57,11 +64,13 @@ from atlas.memory import (
     build_langmem_pipeline,
     build_prod_store,
     compact,
+    contact_wishes,
     extractor,
     profile_ns,
     reflect,
     relevant_memories,
     submit_langmem_reflection,
+    what_we_know,
 )
 
 requires_postgres = pytest.mark.skipif(
@@ -247,6 +256,76 @@ def test_relevant_memories_over_fetches_so_sub_namespace_hits_cannot_starve_it()
 
 
 @requires_postgres
+def test_live_postgres_prod_store_with_a_scripted_embedding(monkeypatch):
+    """`build_prod_store` for real, except that no text leaves the machine: the
+    tables and the index from the migration script, a wish and an issue from one
+    conversation, and only the notes' words handed to the embedding."""
+    from langchain import embeddings
+    from langchain_core.embeddings import Embeddings
+
+    from scripts.setup_store import create_store_tables
+
+    sent: list[str] = []
+
+    class Scripted(Embeddings):
+        def embed_documents(self, texts):
+            sent.extend(texts)
+            return [v + [0.0] * 1531 for v in _embed(texts)]
+
+        def embed_query(self, text):
+            return self.embed_documents([text])[0]
+
+    monkeypatch.setattr(embeddings, "init_embeddings", lambda name: Scripted())
+    dsn, who = os.environ["ATLAS_POSTGRES_TEST_DSN"], f"P-{uuid.uuid4().hex}"
+    create_store_tables(dsn)
+    create_store_tables(dsn)  # a second run changes nothing
+    ns = profile_ns(who)
+    with build_prod_store(dsn) as store:
+        store.put(ns, "contact_call", {"value": "Never call me.", "ticket": "T-1"})
+        store.put(ns, "last_issue", {"value": "Sync fails", "ticket": "T-1"})
+        store.put(("audit", who), "row", {"tool": "refund", "args": "secret"})
+        assert sent == ["Never call me.", "Sync fails"]  # no ticket, and no audit row
+
+        known = what_we_know(store, who, "The sync again")
+        assert known == {"contact_call": "Never call me.", "last_issue": "Sync fails"}
+        store.delete(ns, "contact_call")
+        store.delete(ns, "last_issue")
+        store.delete(("audit", who), "row")
+
+
+@requires_postgres
+def test_live_postgres_end_dates_need_somebody_to_sweep():
+    """Nothing expires by itself: an item past its end date is still read, until a
+    sweep, unless `omit_expired` is on. An ordinary read moves the end date, and an
+    overwrite without `ttl` removes it."""
+    dsn, ns = os.environ["ATLAS_POSTGRES_TEST_DSN"], (uuid.uuid4().hex, "ttl")
+
+    def ends(key: str) -> object:
+        with psycopg.connect(dsn) as conn:
+            query = "SELECT expires_at FROM store WHERE prefix = %s AND key = %s"
+            return conn.execute(query, (".".join(ns), key)).fetchone()[0]
+
+    with PostgresStore.from_conn_string(dsn) as store:
+        store.setup()
+        store.put(ns, "short", {"value": "x"}, ttl=0.001)
+        store.put(ns, "long", {"value": "x"}, ttl=5)
+        time.sleep(0.5)
+        assert store.get(ns, "short", refresh_ttl=False) is not None
+
+        before = ends("long")
+        store.get(ns, "long")
+        assert ends("long") > before
+        store.put(ns, "long", {"value": "y"})
+        assert ends("long") is None
+
+        with PostgresStore.from_conn_string(dsn, ttl={"omit_expired": True}) as strict:
+            assert strict.get(ns, "short") is None  # hidden, and still in the table
+        assert store.sweep_ttl() >= 1
+        assert store.get(ns, "short") is None
+        store.delete(ns, "long")
+
+
+@requires_postgres
 def test_live_postgres_prefix_search_keeps_customers_apart():
     """Skipped by default. On a live PostgresStore (no index needed), neither
     the two-label prefix nor `relevant_memories` returns customer 123's row
@@ -278,6 +357,75 @@ def test_relevant_memories_searches_within_the_customer_namespace_and_caps_at_li
 
     assert len(results) == 5  # capped to the retrieved slice (limit=5)
     assert all(item.namespace[1] == "cust-1" for item in results)
+
+
+@pytest.mark.parametrize(
+    ("said", "keys"),
+    [
+        ("Don't call me.", {"contact_call"}),
+        ("Please don\u2019t ever call me", {"contact_call"}),
+        ("I can't believe you can call this support", set()),
+        ("Do not call or text me!", {"contact_call", "contact_text"}),
+        ("Stop emailing me. Thanks", {"contact_email"}),
+        ("You can phone me again", {"contact_call"}),
+        ("I'd rather you didn't ring", set()),  # missed: put another way
+        ("Why don't you call me back?", set()),
+        ("Nobody called me", set()),
+    ],
+)
+def test_contact_wishes_finds_fixed_phrases_and_misses_the_rest(said, keys):
+    assert set(contact_wishes(said)) == keys
+
+
+def test_only_the_sentence_with_the_wish_is_kept():
+    said = "I'm furious. Never call me at ana@example.com or anywhere. Bye."
+    assert contact_wishes(said) == {
+        "contact_call": "Never call me at [REDACTED_EMAIL] or anywhere."
+    }
+
+
+def _embed(texts: list[str]) -> list[list[float]]:
+    """A scripted embedding: one number for each word it knows. Not a real one."""
+    known = ("sync", "invoice", "tuesday", "call")
+    return [[float(w in t.lower()) for w in known] + [0.01] for t in texts]
+
+
+def test_a_search_can_rank_a_wish_out_and_the_key_still_finds_it():
+    store = InMemoryStore(index=IndexConfig(embed=_embed, dims=5, fields=["value"]))
+    ns = profile_ns("C-1")
+    store.put(ns, "contact_call", {"value": "Never call me."})
+    for i in range(6):
+        store.put(ns, f"note-{i}", {"value": f"Sync {i} failed on Tuesday"})
+    question = "Why did the sync fail on Tuesday?"
+
+    found = [item.key for item in relevant_memories(store, "C-1", question)]
+    assert "contact_call" not in found and len(found) == 5
+    known = what_we_know(store, "C-1", question)
+    assert known["contact_call"] == "Never call me." and len(known) == 6
+
+
+def test_a_search_by_meaning_returns_something_even_when_nothing_fits():
+    store = InMemoryStore(index=IndexConfig(embed=_embed, dims=5, fields=["value"]))
+    store.put(profile_ns("C-1"), "note", {"value": "Sync failed"})
+
+    [item] = relevant_memories(store, "C-1", "Where is my invoice?")
+    assert item.value["value"] == "Sync failed" and item.score < 0.01
+
+
+@pytest.mark.parametrize("last", ["A", "B"])
+def test_read_change_write_loses_one_of_two_updates_without_an_error(last):
+    """Two conversations read the same list, and each puts back its own copy. In
+    either order the later put wins. A key for each writer keeps both."""
+    store, ns = build_dev_store(), profile_ns("C-1")
+    store.put(ns, "open", {"value": []})
+    seen = {who: store.get(ns, "open").value["value"] for who in "AB"}
+    first = "B" if last == "A" else "A"
+    for who in (first, last):
+        store.put(ns, "open", {"value": [*seen[who], who]})
+        store.put(ns, f"open-{who}", {"value": who})
+
+    assert store.get(ns, "open").value["value"] == [last]
+    assert store.get(ns, "open-A") and store.get(ns, "open-B")
 
 
 def test_a_node_reaches_the_store_through_runtime_store():

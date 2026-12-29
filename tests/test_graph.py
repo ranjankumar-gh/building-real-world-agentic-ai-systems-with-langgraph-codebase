@@ -57,6 +57,7 @@ compiled graph through two conversations for one customer and a third for
 a different customer whose id shares a prefix (12 vs 123)."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -517,6 +518,131 @@ def test_recall_never_returns_a_different_customers_memory():
     )
 
     assert delta == {"customer_profile": {}}  # cust-b has no memory of its own
+
+
+def _customer(question: str, ticket_id: str, route: str = "retrieve") -> AtlasState:
+    ticket = {"id": ticket_id, "customer_id": "C-1"}
+    return _state(messages=[HumanMessage(question)], ticket=ticket, route=route)
+
+
+def _last_issue(store: InMemoryStore) -> str | None:
+    item = store.get(profile_ns("C-1"), "last_issue")
+    return item.value["value"] if item else None
+
+
+def test_a_thank_you_is_not_an_issue():
+    """Until v1.3, "Thanks, that's all" replaced the issue it was thanking for."""
+    runtime = Runtime(store=InMemoryStore())
+    remember(_customer("My sync fails.", "T-1"), runtime)
+
+    remember(_customer("Thanks, that's all", "T-1", route="answer"), runtime)
+    remember(_customer("Thanks, that's all", "T-2", route="answer"), runtime)
+
+    assert _last_issue(runtime.store) == "My sync fails."
+
+
+def test_a_follow_up_does_not_replace_the_question_that_opened_the_ticket():
+    runtime = Runtime(store=InMemoryStore())
+    remember(_customer("My sync fails.", "T-1"), runtime)
+
+    remember(_customer("What about the other one?", "T-1"), runtime)
+    assert _last_issue(runtime.store) == "My sync fails."
+
+    remember(_customer("Where is my invoice?", "T-2"), runtime)
+    assert _last_issue(runtime.store) == "Where is my invoice?"
+
+
+def test_what_is_stored_is_masked_and_short():
+    runtime = Runtime(store=InMemoryStore())
+    remember(_customer("I'm ana@example.com. " + "x" * 5_000, "T-1"), runtime)
+
+    kept = _last_issue(runtime.store)
+    assert kept.startswith("I'm [REDACTED_EMAIL]")  # the pattern takes the period
+    assert len(kept) == 200
+
+
+def test_an_old_issue_is_not_brought_up_again():
+    runtime = Runtime(store=InMemoryStore())
+    remember(_customer("My sync fails.", "T-1"), runtime)
+    item = runtime.store._data[profile_ns("C-1")]["last_issue"]
+    item.updated_at = datetime.now(UTC) - timedelta(days=31)
+
+    assert recall(_customer("Hello again", "T-2"), runtime) == {"customer_profile": {}}
+    assert _last_issue(runtime.store) == "My sync fails."  # hidden, and not deleted
+
+
+def test_a_contact_wish_is_kept_until_the_customer_changes_it():
+    """Chapter 12: a wish that no summary can lose. It's stored as it arrives, so it
+    holds even when the ticket goes to a person and `remember` never runs."""
+    runtime = Runtime(store=InMemoryStore())
+    said = "Never call me. My sync fails."
+    assert recall(_customer(said, "T-1"), runtime) == {
+        "customer_profile": {"contact_call": "Never call me."}
+    }
+
+    later = recall(_customer("Where is my order?", "T-2"), runtime)
+    assert later == {"customer_profile": {"contact_call": "Never call me."}}
+
+    changed = recall(_customer("You can call me again.", "T-3"), runtime)
+    assert changed == {"customer_profile": {"contact_call": "You can call me again."}}
+
+
+def test_a_wish_survives_an_escalated_ticket_and_reaches_the_next_one(monkeypatch):
+    monkeypatch.setattr(
+        graph_module, "classify", lambda messages: _decision("escalate")
+    )
+    g = build_graph()
+    say = "Don\u2019t phone me, I work nights. I want a person."
+    g.invoke(_ticket_input(say, "T-1", "C-1"), {"configurable": {"thread_id": "w1"}})
+    second = g.invoke(
+        _ticket_input("Any news?", "T-2", "C-1"), {"configurable": {"thread_id": "w2"}}
+    )
+
+    kept = {"contact_call": "Don\u2019t phone me, I work nights."}
+    assert second["customer_profile"] == kept
+
+
+class BrokenStore(InMemoryStore):
+    def batch(self, ops):
+        raise ConnectionError("the store is down")
+
+
+def test_a_store_that_is_down_costs_the_memory_and_not_the_answer(monkeypatch, caplog):
+    monkeypatch.setattr(
+        graph_module, "classify", lambda messages: _decision("retrieve")
+    )
+    hit = {"id": "kb:1", "text": "Re-run the sync.", "score": 1.0}
+    monkeypatch.setattr(graph_module, "search_kb", lambda messages: [hit])
+
+    for store in (BrokenStore(), None):  # None: compiled without a store at all
+        g = graph_module.builder.compile(store=store)
+        result = g.invoke(_ticket_input("My sync fails.", "T-1", "C-1"))
+        assert result["messages"][-1].content.startswith("Re-run the sync.")
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+        "recall failed",
+        "remember failed",
+    ] * 2
+
+
+def test_whoever_names_a_customer_gets_that_customers_last_issue(monkeypatch):
+    """What this chapter does NOT close. The ID comes from the ticket, so a caller
+    that may write any ticket reads any profile. Chapter 23 owes the check."""
+    monkeypatch.setattr(
+        graph_module, "classify", lambda messages: _decision("retrieve")
+    )
+    hit = {"id": "kb:1", "text": "Re-run the sync.", "score": 1.0}
+    monkeypatch.setattr(graph_module, "search_kb", lambda messages: [hit])
+    g = build_graph()
+    g.invoke(
+        _ticket_input("My card was stolen.", "T-1", "C-1"),
+        {"configurable": {"thread_id": "ana"}},
+    )
+
+    stranger = g.invoke(
+        _ticket_input("Hello?", "T-9", "C-1"), {"configurable": {"thread_id": "ben"}}
+    )
+
+    assert "My card was stolen." in stranger["messages"][-1].content
 
 
 def _ticket_input(question: str, ticket_id: str, customer_id: str) -> dict:

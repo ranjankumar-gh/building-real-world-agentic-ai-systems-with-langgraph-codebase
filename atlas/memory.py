@@ -33,6 +33,12 @@ namespace, never the bare `("customer", customer_id)` prefix, and it keeps
 only items whose namespace is exactly that one. See
 tests/test_memory.py's 12-vs-123 tests.
 
+v1.3: `what_we_know` is what `recall` loads. A wish about how to be reached
+(`contact_wishes`) is fetched by its key every time, because a search might
+rank it out, and an issue older than `KEEP_FOR` allows is left out. Notes are
+masked and cut to one line (`as_note`) before they're stored, because they
+outlive the conversation and come back in later ones.
+
 Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", turns
 the store into a memory that learns. `CustomerFact`/`Extraction` and
 `extractor` are the structured-output extraction step (Chapter 7's
@@ -69,6 +75,7 @@ import typing
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from langchain.agents import create_agent
@@ -78,6 +85,7 @@ from langgraph.store.base import BaseStore, IndexConfig, Item
 from langgraph.store.memory import InMemoryStore
 from pydantic import BaseModel, Field
 
+from atlas.middleware import redact_email
 from atlas.tools import text_of
 
 if typing.TYPE_CHECKING:  # annotations only: langmem stays a lazy import
@@ -114,6 +122,50 @@ def relevant_memories(
     return own[:limit]           # the profile's own cap on what enters the prompt
 
 
+LONGEST_NOTE = 200  # characters
+KEEP_FOR = {"last_issue": timedelta(days=30)}  # a key not listed has no end date
+
+# "Don't call me", "never call or text", and taking it back: "you can call me again".
+NO = r"\b(?:don['\u2019]?t|do not|never|stop)\s+(?:ever\s+)?"
+YES = r"\b(?:you can|you may|feel free to)\s+"
+CHANNELS = {
+    "contact_call": r"(?:\w+\s+(?:or|and)\s+)?(?:call|phon|ring)\w*",
+    "contact_text": r"(?:\w+\s+(?:or|and)\s+)?text\w*",
+    "contact_email": r"(?:\w+\s+(?:or|and)\s+)?e-?mail\w*",
+}
+
+
+def as_note(text: str) -> str:
+    """Masked first and then cut, so that no half of an address is left."""
+    return redact_email(text.strip())[:LONGEST_NOTE]
+
+
+def contact_wishes(text: str) -> dict[str, str]:
+    """What a customer says about being called, texted, or emailed, in their own
+    words. A few fixed phrases, and no model: it misses anything put another way."""
+    found = {}
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        for key, verb in CHANNELS.items():
+            asks = rf"{NO}{verb}|{YES}{verb}\s+(?:me|us)\b"  # a yes has to be plain
+            if re.search(asks, sentence, re.IGNORECASE):
+                found[key] = as_note(sentence)
+    return found
+
+
+def still_good(item: Item) -> bool:
+    limit = KEEP_FOR.get(item.key)
+    return limit is None or datetime.now(UTC) - item.updated_at <= limit
+
+
+def what_we_know(store: BaseStore, customer_id: str, question: str) -> dict[str, str]:
+    """The customer's wishes, by key and every time. Then the notes that fit the
+    question, unless they're too old."""
+    ns = profile_ns(customer_id)
+    wishes = [item for key in CHANNELS if (item := store.get(ns, key))]
+    found = [*wishes, *relevant_memories(store, customer_id, question)]
+    return {item.key: item.value["value"] for item in found if still_good(item)}
+
+
 def build_dev_store() -> InMemoryStore:
     """Development: a dict in RAM, gone on restart, no infrastructure.
     The dev/test default - exercises the exact `BaseStore` interface every
@@ -128,7 +180,9 @@ def build_prod_store(db_uri: str = DB_URI) -> Iterator[BaseStore]:
     `IndexConfig` is what turns `search`'s `query` from a no-op into
     semantic recall: `embed` is the embedding function, `dims` must match
     that model's output dimension (1536 for text-embedding-3-small), and
-    `fields` selects which parts of each memory to embed. The vector column
+    `fields` selects which parts of each memory to embed. It names `value` and
+    not `$`, the whole item, because this store also holds Chapter 23's audit
+    log, and whatever is embedded is sent to the provider. The vector column
     is created `dims` wide, so a mismatched model fails loudly at the first
     write; the silent failure is a different model with the same width.
 
@@ -143,7 +197,7 @@ def build_prod_store(db_uri: str = DB_URI) -> Iterator[BaseStore]:
     embeddings = init_embeddings("openai:text-embedding-3-small")
     with PostgresStore.from_conn_string(
         db_uri,
-        index=IndexConfig(embed=embeddings, dims=1536, fields=["$"]),
+        index=IndexConfig(embed=embeddings, dims=1536, fields=["value"]),
     ) as store:
         yield store      # compile the graph with store=store
 

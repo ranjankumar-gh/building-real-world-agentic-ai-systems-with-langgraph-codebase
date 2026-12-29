@@ -119,15 +119,14 @@ the node-facing side of the cross-thread store (`atlas/memory.py` holds the
 store's own shape: `profile_ns`, `relevant_memories`, the dev/prod backend
 swap) - and wires both into Atlas. Both reach the store through
 `runtime.store`, the same `Runtime` handle every node already receives.
-`recall` runs first on every turn (START -> recall -> triage): it loads the
-customer's profile entries most relevant to the new question into
-`customer_profile` before anything reasons about the turn, and `answer`
-passes that profile to `compose_answer`, which names the last issue. `remember` runs
-after `answer` (answer -> remember -> END), the one path where Atlas
-resolved the question itself: it records the issue this ticket raised under
-the profile's `last_issue` key, so the customer's next thread starts with
-it. The escalate and refund paths end without it: `escalate` overwrites
-`ticket` (dropping `customer_id`), and a refund is already recorded by the
+`recall` runs first on every turn (START -> recall -> triage). It writes down
+what the message says about being called, texted, or emailed, and then loads
+`customer_profile`: those wishes by key, and the notes that fit the question.
+`answer` passes that profile to `compose_answer`, which names the last issue.
+`remember` runs after `answer` (answer -> remember -> END) and keeps the
+question that opened the ticket under `last_issue`, masked and cut to one
+line. It keeps nothing for a "thanks" (the route "answer"). The escalate and
+refund paths end without it: a person has the ticket, or it's recorded by the
 payment backend and the Chapter 11 approval record. The customer comes from
 `ticket["customer_id"]`, which the support system's input carries (see
 atlas/run.py's `inputs`); a run with no customer on its ticket (Chapter 9's
@@ -183,6 +182,7 @@ closed: at both nodes the approver is the run's authenticated identity, never
 the payload's `by`, and must hold an approver role."""
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
@@ -190,6 +190,7 @@ from typing import Literal
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import NodeError
 from langgraph.graph import END, START, StateGraph
 from langgraph.pregel import Pregel
 from langgraph.runtime import Runtime
@@ -203,7 +204,7 @@ from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency
 from atlas.graph_approved import approval_gate
 from atlas.graph_refund import escalate, hand_over
 from atlas.helpers import compose_answer, search_kb
-from atlas.memory import profile_ns, relevant_memories
+from atlas.memory import as_note, contact_wishes, profile_ns, what_we_know
 from atlas.naive import ChatModel
 from atlas.queries import next_search
 from atlas.research import research_graph
@@ -211,6 +212,8 @@ from atlas.security import APPROVER_ROLES
 from atlas.state import AtlasState
 from atlas.tools import KnowledgeBaseUnavailable, text_of
 from atlas.triage import classify
+
+log = logging.getLogger(__name__)
 
 ALLOWED_ROUTES = ("answer", "retrieve", "escalate", "refund")
 MAX_RETRIEVE_ATTEMPTS = 3
@@ -652,30 +655,40 @@ def refund_failed(state: AtlasState, refused: bool = False) -> Command:
 
 
 def recall(state: AtlasState, runtime: Runtime) -> dict:
-    """Load what the store knows about this customer before triage, so a
-    returning customer is not a stranger."""
+    """Before anything else: write down a wish about how to be reached, then load
+    what is known about this customer."""
     ticket = state.get("ticket") or {}
     if "customer_id" not in ticket:
-        return {}                     # no customer on the ticket: nothing to load
-    question = text_of(state["messages"][-1])       # the turn that just arrived
-    found = relevant_memories(runtime.store, ticket["customer_id"], question)
-    return {"customer_profile": {item.key: item.value["value"] for item in found}}
+        return {}  # nobody to look up
+    customer, question = ticket["customer_id"], text_of(state["messages"][-1])
+    for key, words in contact_wishes(question).items():
+        note = {"value": words, "ticket": ticket.get("id")}
+        runtime.store.put(profile_ns(customer), key, note)
+    return {"customer_profile": what_we_know(runtime.store, customer, question)}
 
 
 def remember(state: AtlasState, runtime: Runtime) -> dict:
-    """After the answer, record the issue this ticket raised - a durable
-    fact about the customer that outlives the thread."""
+    """After an answer: keep the question that opened the ticket."""
     ticket = state.get("ticket") or {}
-    if "customer_id" not in ticket:
-        return {}
-    human = [m for m in state["messages"] if m.type == "human"]
-    question = text_of(human[-1])                    # the issue this ticket raised
-    runtime.store.put(
-        profile_ns(ticket["customer_id"]),
-        "last_issue",
-        {"value": question, "ticket": ticket.get("id")},
-    )
+    if "customer_id" not in ticket or state.get("route") == "answer":
+        return {}  # nobody to remember, or only a "thanks"
+    ns, ticket_id = profile_ns(ticket["customer_id"]), ticket.get("id")
+    last = runtime.store.get(ns, "last_issue")
+    if last and ticket_id and last.value.get("ticket") == ticket_id:
+        return {}  # "What about the other one?" says less than the first question
+    question = [m for m in state["messages"] if m.type == "human"][-1]
+    note = {"value": as_note(text_of(question)), "ticket": ticket_id}
+    runtime.store.put(ns, "last_issue", note)
     return {}
+
+
+def without_memory(
+    state: AtlasState, error: NodeError
+) -> Command[Literal["triage", "__end__"]]:
+    """The store can't be reached. The customer still gets an answer, from an Atlas
+    that knows only what this conversation has already loaded."""
+    log.error("%s failed", error.node, exc_info=error.error)
+    return Command(goto="triage" if error.node == "recall" else END)
 
 
 def derive_sources(state: AtlasState) -> list[str]:
@@ -725,9 +738,9 @@ def _make_builder(
     in-process build) keeps the payload's `by`."""
     b = StateGraph(AtlasState)
     # Chapter 13: memory on both sides of the turn - recall before triage,
-    # remember after answer. Store calls only; no retry_policy needed.
-    b.add_node("recall", recall)
-    b.add_node("remember", remember)
+    # remember after answer. Neither is worth losing an answer over.
+    b.add_node("recall", recall, error_handler=without_memory)
+    b.add_node("remember", remember, error_handler=without_memory)
     b.add_node(
         "triage",
         triage_node,
