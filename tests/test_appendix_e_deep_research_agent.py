@@ -210,10 +210,9 @@ def test_form_2_declares_its_own_guarded_general_purpose_sub_agent():
 
 
 def _findings_script(seen: list[str]):
-    """The main agent writes a finding that carries a payload (as a
-    source_researcher talked into it would), then delegates to the
-    general-purpose sub-agent, which reads that file back. Records the
-    tool results the general-purpose model is shown."""
+    """source_researcher, the only one that can write a file, writes a finding
+    that carries a payload. Then the general-purpose sub-agent reads that file
+    back. Records the tool results the general-purpose model is shown."""
     from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
 
@@ -226,8 +225,9 @@ def _findings_script(seen: list[str]):
         if "Atlas's deep research agent" in system:
             if len(tool_messages) == 0:
                 msg = AIMessage("", tool_calls=[call(
-                    "write_file",
-                    {"file_path": "/findings/evil.md", "content": INJECTED},
+                    "task",
+                    {"description": "research evil",
+                     "subagent_type": "source_researcher"},
                     "m-write",
                 )])
             elif len(tool_messages) == 1:
@@ -239,6 +239,11 @@ def _findings_script(seen: list[str]):
                 )])
             else:
                 msg = AIMessage("main done")
+        elif "Investigate the assigned source" in system:
+            msg = AIMessage("written") if tool_messages else AIMessage("", tool_calls=[
+                call("write_file",
+                     {"file_path": "/findings/evil.md", "content": INJECTED}, "w")
+            ])
         elif tool_messages:
             seen.extend(m.text for m in tool_messages)
             msg = AIMessage("gp done")

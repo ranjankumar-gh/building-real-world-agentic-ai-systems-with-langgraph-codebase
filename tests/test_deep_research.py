@@ -1,6 +1,7 @@
-"""Chapter 18, "Deep Agents: The Production Harness" - atlas/deep_research.py.
+"""Chapter 18 - atlas/deep_research.py. The rules around the agent are in
+tests/test_deep_research_rules.py.
 
-See "Building the Deep Research Agent". Building `create_deep_agent` (and
+Building `create_deep_agent` (and
 `create_agent` under it) does not require a live API key - only invoking it
 does - matching the no-live-call convention from `tests/test_agent.py` and
 `tests/test_research.py`. `source_lookup` is a plain function wrapping the
@@ -202,7 +203,7 @@ def test_deep_research_agent_uses_the_shared_dev_checkpointer_and_store():
     assert store is not None
 
 
-# --- Chapter 18, "Production considerations": research_namespace refuses an
+# --- Chapter 18: research_namespace refuses an
 # --- id that could widen a text prefix match (Chapter 13's SAFE_ID).
 
 
@@ -262,7 +263,7 @@ def test_a_safe_id_cannot_prefix_match_a_longer_id():
     assert _text_prefix_matches(ns_12, ns_12)
 
 
-# --- "The task tool fans out through Send" and "StateBackend vs StoreBackend":
+# --- Several helpers at once, and where the files are kept:
 # --- a content-driven fake model (deterministic under concurrent sub-agents)
 # --- drives create_deep_agent with the chapter's shape. No network.
 

@@ -1,14 +1,8 @@
-"""Chapter 18, "Deep Agents: The Production Harness" - atlas/run_research.py.
+"""Chapter 18 - atlas/run_research.py.
 
-See "Running it". `run_deep_research` drives the compiled
-`deep_research_agent` end to end - the main agent planning with
-`write_todos`, delegating to `source_researcher` via `task`, and composing a
-report from `findings/` - which needs a live Anthropic model call the same
-way `atlas/run.py`'s live-agent paths do. Skip-guarded behind
-`ANTHROPIC_API_KEY`, matching the `requires_postgres`/`requires_openai`
-pattern already used in `tests/test_memory.py` and `tests/test_run.py` for
-the external-service exception - not mocked, since deepagents' own agent
-loop is not this repo's to fake."""
+`run_deep_research` runs the deep research agent for one question. With scripted
+models it's tested in tests/test_deep_research_rules.py. The one test here that calls
+a real model is skipped unless `ANTHROPIC_API_KEY` is set."""
 
 import os
 
