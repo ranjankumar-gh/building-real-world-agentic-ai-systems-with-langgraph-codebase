@@ -154,7 +154,8 @@ is dead weight. Research stays its own compiled graph - `atlas/run.py`'s
 
 Chapter 17 also factors the builder-assembly wiring into `_make_builder` and
 adds `build_graph(resolve_node=...)`, the seam `atlas/resolve.py` uses to
-mount a middleware-equipped agent in the "answer" position.
+mount a middleware-equipped agent in the "answer" position. If Resolve raises, in
+that position, `unfinished` says so and calls a person.
 
 Chapter 21, "Evaluation and Testing", gives `build_graph`'s `model=`
 parameter its use: `atlas/replay.py`'s checkpoint-replay fixture substitutes
@@ -664,6 +665,23 @@ def refund_failed(state: AtlasState, refused: bool = False) -> Command:
     )
 
 
+def unfinished(state: AtlasState, error: NodeError) -> Command[Literal["escalate"]]:
+    """Resolve stopped halfway. It may have changed something first, so this doesn't
+    say that it hasn't, and nobody runs it again before a person has looked. A mistake
+    of the caller's, such as a missing context, and Chapter 23's stop both still raise."""
+    if isinstance(error.error, (AttributeError, RuntimeError)):
+        raise error.error
+    log.error("%s failed", error.node, exc_info=error.error)
+    sorry = (
+        "Sorry, I couldn't finish this, so I'm passing you to a person, "
+        "who will check what's been done."
+    )
+    return Command(
+        update={"error": f"{error.node} failed", "messages": [AIMessage(sorry)]},
+        goto="escalate",
+    )
+
+
 def attempt(step: Callable, *args) -> dict | None:
     """None means that the step failed. Notes aren't worth losing an answer over."""
     try:
@@ -738,7 +756,7 @@ def summarize_findings(findings: list[dict]) -> AIMessage:
 def research(state: AtlasState) -> dict:
     """Adapt Atlas state to the research subgraph and back. `research_graph`
     is the Chapter 17 map-reduce pipeline - `plan` -> `Send`-fanned
-    `research_worker`s -> `END` - independently testable and internally
+    `research_worker`s -> `meet` - independently testable and internally
     parallel. Defined, not mounted: see the module docstring."""
     out = research_graph.invoke({"sources": derive_sources(state)})
     return {"messages": [summarize_findings(out["findings"])]}
@@ -790,7 +808,8 @@ def _make_builder(
         retry_policy=RetryPolicy(max_attempts=3),
         error_handler=hand_over,  # Chapter 10: a search that stays busy
     )
-    b.add_node("answer", resolve_node)  # the seam: defaults to the model-free stub
+    # Chapter 17: Resolve goes here, and `answer` stands in for it when there's no model
+    b.add_node("answer", resolve_node, error_handler=unfinished)
     b.add_node("escalate", escalate)
     # Chapter 11: the approval gate - no retry_policy, no side effect. It
     # only interrupts and routes; retrying a suspended interrupt is not the

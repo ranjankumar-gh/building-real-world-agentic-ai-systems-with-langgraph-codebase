@@ -30,6 +30,8 @@ about `resolve_agent`.
 
 Chapter 12, "Context Engineering", adds `ContextBudget`, and the two rules from
 Chapter 8 that this agent had been missing: `call_limit` and `failed_reads`.
+Chapter 17, which puts this agent in the graph, adds Chapter 10's two rules for a
+failed change, `StopWhenUnsure` and `failed_changes`.
 `ContextBudget` trims what each model call sees. It wraps the call, which always runs
 after every `before_model` rule, so the summary is written first wherever the two sit
 in the list. Reuse the one `summarizer`: `create_agent` tells rules apart by name, and
@@ -67,8 +69,10 @@ from atlas.cost import TenantBudgetGuard
 from atlas.memory import build_dev_store
 from atlas.middleware import (
     AuthorityGate,
+    StopWhenUnsure,
     approval,
     call_limit,
+    failed_changes,
     failed_reads,
     pii,
     summarizer,
@@ -116,6 +120,7 @@ store = build_dev_store()
 
 RESOLVE_MIDDLEWARE = [
     RevocationGate(store),
+    StopWhenUnsure(),
     call_limit,
     pii,
     context_budget,
@@ -125,6 +130,7 @@ RESOLVE_MIDDLEWARE = [
     RoleAuthorityGate(),
     AuthorityGate(),
     failed_reads,
+    failed_changes,
     InjectionGuard(),
     TenantBudgetGuard(store),
 ]  # <1>
@@ -141,7 +147,10 @@ resolve_agent = create_agent(
 
 # 1. Order is the whole point: the first entry is the outermost wrapper.
 #    `call_limit` comes before `summarizer`, so a run that has reached its limit
-#    doesn't pay for one more summary. `failed_reads` sits outside
+#    doesn't pay for one more summary. `StopWhenUnsure` comes before both, so a change
+#    that nobody can vouch for ends the run with a person, and not with the limit's
+#    message. It looks for `failed_changes`' exact words, so that rule has to stay
+#    outside `InjectionGuard`, which would wrap them in tags. `failed_reads` sits outside
 #    `InjectionGuard`, so the sentence it writes for a failed lookup isn't tagged
 #    as untrusted text, and inside `AuditGate`, which records the error.
 #    PII redaction runs before summarization and before the model ever sees

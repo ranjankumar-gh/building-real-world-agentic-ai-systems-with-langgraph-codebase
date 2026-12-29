@@ -36,15 +36,13 @@ the conversation on the list for atlas/reflect.py, both before the reply, and
 then passes the message to Chapter 11's `hear`. A wish sent while a refund
 waits for a person never reaches `recall`, so this is where it's kept.
 
-Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", adds `run_research` -
-"Bound the fan-out": ten concurrent workers is fine, a hundred is a
-rate-limit outage, so `max_concurrency` caps how many fanned-out branches
-run at once. Set on `invoke`'s `config`, not on the graph itself, so each
-call can take its own bound. `research_runner` compiles the research
-builder onto a checkpointer and `run_research` runs on a `thread_id`, so a
-failed superstep keeps the workers that finished and `resume_research`
-re-runs only the unfinished task. The module-level `research_graph` stays
-checkpointer-free for `langgraph.json` and its other importers.
+Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", adds `run_research`, which runs
+Chapter 17's lookups with saves. `max_concurrency` says how many work at once. It's set
+for each call, so two calls together can have twice as many at work. If the program dies
+halfway, `resume_research` runs only the lookups that hadn't finished, provided that the
+saves outlived the program. These are in memory, so they don't. A lookup that fails
+doesn't stop the run: its error is a finding. `research_graph` has no saver of its own,
+for `langgraph.json` and its other importers.
 
 Chapter 24, "Patterns from Production", gives `run_research` the memory
 horizon the research extension was missing. Given a `store`, a
@@ -191,16 +189,15 @@ def run_research(
     customer_id: str | None = None,
     query: str | None = None,
 ) -> dict:
-    """Run the research fan-out on a fresh thread, at most `max_concurrency`
-    workers at once; the rest queue and fill in as slots free. One
-    thread_id per run: `findings` is an add channel, so a second run on
-    the same thread appends to the first run's findings. Chapter 24: with
-    a store, a customer and a query, a fresh cached answer skips the run."""
+    """Run the research fan-out, at most `max_concurrency` workers at once; the
+    rest queue and fill in as slots free. Each run starts with no findings, also
+    on a thread that has had one. Chapter 24: with a store, a customer and a
+    query, a fresh cached answer skips the run."""
     cached = store is not None and customer_id is not None and query is not None
     if cached:
         findings = recall_finding(store, customer_id, query, sources)
         if findings is not None:
-            return {"sources": sources, "findings": findings}
+            return {"sources": sources, "findings": findings, "missing": []}
     config = _research_config(thread_id, max_concurrency)
     result = research_runner.invoke({"sources": sources}, config)
     if cached:
@@ -209,7 +206,7 @@ def run_research(
 
 
 def resume_research(thread_id: str, max_concurrency: int = 8) -> dict:
-    """Resume a failed run: only the tasks that did not finish run again."""
+    """Go on with a run that was cut off: only unfinished tasks run again."""
     return research_runner.invoke(None, _research_config(thread_id, max_concurrency))
 
 

@@ -213,9 +213,10 @@ def test_reference_context_has_an_async_twin_that_extends_the_same_prompt() -> N
     assert model.seen[0][0].text == "p\n\nR"
 
 
-def test_agent_turn_falls_back_to_the_last_ai_message_only() -> None:
-    """If no message Atlas sent survives, return the reply alone - never a
-    summary or a system message."""
+def test_after_a_very_long_turn_the_calls_and_results_that_are_left_come_out() -> None:
+    """If a summary replaced every message that Atlas sent, what's left is this turn's.
+    A change's result has to come out with the reply, or Atlas would forget it. The
+    summary stays inside."""
     msgs = [
         SystemMessage("s", id="s1"),
         HumanMessage("summary of the conversation", id="sum"),
@@ -223,7 +224,8 @@ def test_agent_turn_falls_back_to_the_last_ai_message_only() -> None:
         AIMessage("resolved", id="x2"),
     ]
 
-    assert [m.content for m in _agent_turn(msgs, {"h-gone"})] == ["resolved"]
+    out = [m.content for m in _agent_turn(msgs, {"h-gone"})]
+    assert out == ["draft", "resolved"]
     assert _agent_turn([HumanMessage("only", id="q")], {"h-gone"}) == []
 
 
@@ -346,12 +348,12 @@ def test_a_wish_from_one_conversation_reaches_resolve_in_the_next(monkeypatch) -
 
 def test_the_mounted_variant_adds_one_layer_and_leaves_the_base_stack_alone() -> None:
     """`mount_resolve_agent` is `resolve_agent` plus `ReferenceContext`, the
-    innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its twelve entries."""
+    innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its fourteen entries."""
     from atlas.agent import RESOLVE_MIDDLEWARE, resolve_agent
 
     mounted = resolve_module.mount_resolve_agent()
 
-    assert len(RESOLVE_MIDDLEWARE) == 12
+    assert len(RESOLVE_MIDDLEWARE) == 14
     assert not any(isinstance(m, ReferenceContext) for m in RESOLVE_MIDDLEWARE)
     assert "reference" in mounted.get_input_jsonschema()["properties"]
     assert "reference" not in resolve_agent.get_input_jsonschema()["properties"]

@@ -35,7 +35,6 @@ from atlas.graph import graph, run_durable
 from atlas.run import (
     inspect,
     resume_approval,
-    resume_research,
     run_research,
     run_to_approval,
     run_two_turns,
@@ -332,42 +331,6 @@ def test_run_research_defaults_max_concurrency_to_eight():
     assert result["findings"][0]["source"] == "docs.internal/refund-policy"
 
 
-def test_a_crashed_worker_resumes_alone_and_the_finished_ones_are_kept(monkeypatch):
-    """Chapter 17, the Deep Dive's claim made true: on a checkpointer, each
-    finished worker's writes are saved when the superstep fails, and the
-    resume re-runs only the worker that did not finish."""
-    from atlas import research as research_module
-
-    real = research_module.search_source
-    calls: dict[str, int] = {}
-    crash = {"docs.internal/sla": 1}
-
-    def flaky(source: str) -> str:
-        calls[source] = calls.get(source, 0) + 1
-        if crash.get(source):
-            crash[source] -= 1
-            raise KeyError(f"worker crashed on {source}")  # not retried
-        return real(source)
-
-    monkeypatch.setattr(research_module, "search_source", flaky)
-    sources = [
-        "docs.internal/refund-policy",
-        "docs.internal/sla",
-        "web/langgraph-overview",
-    ]
-
-    with pytest.raises(KeyError):
-        run_research(sources, thread_id="research-crash")
-    result = resume_research("research-crash")
-
-    assert calls == {
-        "docs.internal/refund-policy": 1,
-        "docs.internal/sla": 2,
-        "web/langgraph-overview": 1,
-    }
-    assert sorted(f["source"] for f in result["findings"]) == sorted(sources)
-
-
 # --- Chapter 24: the memory horizon, wired into run_research --------------
 
 
@@ -465,7 +428,8 @@ def test_the_same_query_against_other_sources_is_not_a_cache_hit(monkeypatch):
 
     assert calls == {"docs.internal/sla": 1, "docs.internal/refund-policy": 1}
     assert {f["source"] for f in other["findings"]} == set(refund)
-    assert again == {"sources": refund, "findings": other["findings"]}
+    found = {"sources": refund, "findings": other["findings"]}
+    assert again == {**found, "missing": []}
 
 
 def test_the_chapter_10_inputs_run_end_to_end_through_the_refund(monkeypatch):

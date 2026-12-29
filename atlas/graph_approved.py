@@ -15,7 +15,8 @@ What this module adds to atlas/graph_refund.py:
 - `hear`, the way in for a customer's message. While a person is deciding, the message
   goes onto the slip, and the person is asked again.
 
-`decide` works for Resolve's pauses too (atlas/resolve_guarded.py). `hear` doesn't.
+Both work for Resolve's pauses inside the finished graph (atlas/resolve.py). Pass them
+its `context`. With Resolve on its own (atlas/resolve_guarded.py), only `decide` does.
 
 Importing this module needs no API key. The tests put a scripted choice in Triage.
 """
@@ -224,13 +225,19 @@ def decide(
 
 
 def hear(
-    atlas: CompiledStateGraph, config: dict, text: str, ticket: dict | None = None
+    atlas: CompiledStateGraph,
+    config: dict,
+    text: str,
+    ticket: dict | None = None,
+    **options: Any,
 ) -> dict:
     """One message from the customer. While a person is deciding, it's added to what
     they're looking at, and they're asked again: the old question can't be answered
     any more. It doesn't look for a run whose program died. Chapter 10's `carry_on`
     does, and has to come first."""
     if standing(atlas.get_state(config)) != "paused":
-        return atlas.invoke(question(text, ticket), config, durability="sync")
+        return atlas.invoke(
+            question(text, ticket), config, durability="sync", **options
+        )
     atlas.update_state(config, {"messages": [HumanMessage(text)]}, as_node="triage")
-    return atlas.invoke(None, config, durability="sync")
+    return atlas.invoke(None, config, durability="sync", **options)

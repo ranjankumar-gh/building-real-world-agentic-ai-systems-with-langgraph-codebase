@@ -45,7 +45,7 @@ lost. The handoff therefore lets the first delegation in a turn through and
 answers every other call in that AIMessage with an error `ToolMessage` (the
 first call's `Command` carries those answers, since the step's own writes are
 discarded). The coordinator sees the refusal on its next turn and delegates
-again. Chapter 17's `Send` is how work runs side by side.
+again.
 
 The tool reads `runtime.state` from the coordinator's own graph, so the
 coordinator's state schema must carry `handoffs`: `SupervisorState` extends
@@ -89,24 +89,16 @@ Chapter 20, "Observability and Debugging with LangSmith", adds `name=` to
 `supervisor` and to each specialist's scoped `create_agent` call. See
 "Naming the fleet: attribution across the supervisor topology".
 
-Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", is the parallel
-alternative - not a refactor of the specialists into fanned-out workers. The
-chapter's code is a self-contained illustration of the `Send` + reducer
-shape against a generic `sources` list: `search_source`/`SourceUnavailable`
-(a seeded, mockable backend, same convention as `atlas/tools.py`'s
-`_KB`/`_WEB`), `fan_out`, `research_worker`, and a compiled `research_graph`
-(`plan` -> N parallel `research_worker`s -> `END`). `ResearchState` is
-*extended* rather than duplicated: `sources` is new, and `findings` widens
-from `list[str]` (a specialist's prose finding) to `list[dict]` (a worker's
-`{"source", "result"}` or `{"source", "error"}` finding); both still merge
-through the same `add` reducer. Research stays its own compiled graph: Atlas's
-support graph (`atlas/graph.py`) does not mount it, since no triage route
-leads to research. `atlas/run.py`'s `run_research` runs the same builder
-compiled onto a checkpointer (`research_runner`), so a resume re-runs only an
-unfinished worker; `research_worker` carries a `RetryPolicy` whose default
-`retry_on` retries the seeded backend's `SourceRateLimited`. Chapter 18's
-`atlas/deep_research.py` and Chapter 19's streaming example import
-`search_source`/`SourceUnavailable` from here.
+Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", adds `research_graph`, for the
+case where the list of sources is known before anything starts. It has no model.
+`plan` settles the list, `fan_out` starts one `research_worker` for each source, and
+`meet` counts what came back against the list. Each worker hears only its own source
+and always brings a finding, a `{"source", "result"}` or a `{"source", "error"}`, so
+one bad source can't cost the others theirs. `search_source` is a stand-in with three
+sources, in the style of `atlas/tools.py`. Atlas's support graph doesn't use
+`research_graph`, because Triage has no route that leads to research. `run_research`
+in `atlas/run.py` runs it with saves. Chapter 18's `atlas/deep_research.py` and
+Chapter 19's streaming example import `search_source` from here.
 
 Chapter 24, "Patterns from Production", retrofits this module with the
 memory horizon (Chapter 13's pattern) it had been missing:
@@ -124,9 +116,13 @@ fresh run.
 
 import json
 import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from operator import add
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langchain.agents import AgentState, create_agent
 from langchain.tools import ToolRuntime, tool
@@ -137,7 +133,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore
-from langgraph.types import Command, RetryPolicy, Send
+from langgraph.types import Command, Overwrite, RetryPolicy, Send
 
 from atlas.memory import SAFE_ID
 from atlas.middleware import call_limit
@@ -150,8 +146,9 @@ log = logging.getLogger("atlas")
 class ResearchState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     assignment: str  # the scoped handoff payload
-    sources: list[str]  # NEW (Chapter 17): the map-reduce fan-out list
+    sources: list[str]  # Chapter 17: settled before any worker starts
     findings: Annotated[list[dict], add]  # one dict per finding, any writer
+    missing: list[str]  # Chapter 17: the sources that brought no result
     handoffs: int  # explicit bound (Chapter 6)
 
 
@@ -327,13 +324,7 @@ def build_supervisor_graph(
 supervisor_graph = build_supervisor_graph()  # every question sends "handoffs": 0
 
 
-# --- Chapter 17: Send-based map-reduce -------------------------------------
-#
-# "The supervisor from Chapter 16 is correct and slow" - one specialist at a
-# time via make_handoff's Command routing. This section is the parallel
-# alternative: a routing function returns a list[Send] instead of a node
-# name, LangGraph fans the workers out into one superstep (the barrier), and
-# the findings reducer above does the fan-in. See "Building the map-reduce".
+# --- Chapter 17: one worker for each source, side by side ------------------
 
 # Seeded, mockable backend - same convention as atlas/tools.py's _KB/_WEB: an
 # in-repo dict standing in for whatever real source lookup research_worker
@@ -376,29 +367,63 @@ def search_source(source: str) -> str:
     return _SOURCES[source]
 
 
-def fan_out(state: ResearchState) -> list[Send]:
-    """Map: one worker per source, each with a scoped payload."""
-    return [Send("research_worker", {"source": src}) for src in state["sources"]]
+MAX_SOURCES = 50  # a guess: more than this is a mistake, or needs somebody's yes
+SECONDS = 10.0  # how long one lookup may take, also a guess
 
 
-def research_worker(state: dict) -> dict:
-    """Map: one worker, one source, returns one finding."""
-    src = state["source"]
-    try:
-        result = search_source(src)
-        return {"findings": [{"source": src, "result": result}]}
-    except SourceUnavailable as exc:
-        # Partial-failure handling lives here: a dead source returns a
-        # finding WITH an error, not an exception, so one bad source cannot
-        # fail the superstep - whatever reads `findings` next (the caller,
-        # or a reduce node you add) sees the error and decides what to do.
-        # SourceRateLimited is NOT caught: it propagates to the retry policy.
-        return {"findings": [{"source": src, "error": str(exc)}]}
+def in_time(seconds: float, look_up: Callable[..., Any], *args: Any) -> Any:
+    """Stop waiting after `seconds`. Python can't stop the call itself, so it may go on,
+    and nobody reads what it finds. Only for lookups: a change could still be made."""
+    answer: Future = Future()
+
+    def run() -> None:
+        try:
+            answer.set_result(look_up(*args))
+        except BaseException as exc:
+            answer.set_exception(exc)
+
+    threading.Thread(target=copy_context().run, args=(run,), daemon=True).start()
+    return answer.result(timeout=seconds)
 
 
 def plan(state: ResearchState) -> dict:
-    """Entry node: a real planner would decompose the request into sources."""
-    return {}
+    """Settle the list before anything starts: no source twice, and not too many."""
+    sources = list(dict.fromkeys(state["sources"]))
+    if len(sources) > MAX_SOURCES:
+        raise ValueError(f"{len(sources)} sources, and the limit is {MAX_SOURCES}")
+    return {"sources": sources, "findings": Overwrite([])}  # none from last time
+
+
+def fan_out(state: ResearchState) -> list[Send] | str:
+    """One worker for each source. With no source, go straight to the meeting."""
+    return [Send("research_worker", {"source": s}) for s in state["sources"]] or "meet"
+
+
+def research_worker(state: dict) -> dict:
+    """One source. It's told nothing about the others."""
+    source = state["source"]
+    try:
+        found = {"result": in_time(SECONDS, search_source, source)}
+    except SourceUnavailable as exc:
+        found = {"error": str(exc)}
+    except TimeoutError:
+        found = {"error": f"no answer in {SECONDS:g} seconds"}
+    return {"findings": [{"source": source, **found}]}
+
+
+def no_finding(state: dict, error: NodeError) -> Command[Literal["meet"]]:
+    """Whatever else went wrong, once the tries are used up, is a finding too. A handler
+    has to name the next step: when all ten failed, the edge to `meet` wasn't used."""
+    source = state["source"]
+    log.error("%s failed", source, exc_info=error.error)
+    found = {"source": source, "error": "the lookup failed"}
+    return Command(update={"findings": [found]}, goto="meet")
+
+
+def meet(state: ResearchState) -> dict:
+    """Count against the list, and not against what came."""
+    answered = {f["source"] for f in state["findings"] if "result" in f}
+    return {"missing": [s for s in state["sources"] if s not in answered]}
 
 
 research_builder = StateGraph(ResearchState)
@@ -406,13 +431,16 @@ research_builder.add_node("plan", plan)
 research_builder.add_node(
     "research_worker",
     research_worker,
-    retry_policy=RetryPolicy(max_attempts=3),  # default retry_on: rate limits
+    retry_policy=RetryPolicy(max_attempts=3),  # a rate limit, and not a dead source
+    error_handler=no_finding,
 )
+research_builder.add_node("meet", meet)
 research_builder.add_edge(START, "plan")
-research_builder.add_conditional_edges("plan", fan_out)  # plan -> N parallel workers
-research_builder.add_edge("research_worker", END)
+research_builder.add_conditional_edges("plan", fan_out, ["research_worker", "meet"])
+research_builder.add_edge("research_worker", "meet")  # waits for every worker
+research_builder.add_edge("meet", END)
 
-research_graph = research_builder.compile()  # the map-reduce pipeline
+research_graph = research_builder.compile()
 
 
 # --- Chapter 24: the memory horizon this extension was missing -------------
