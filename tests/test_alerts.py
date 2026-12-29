@@ -6,6 +6,7 @@ on the finished Atlas, with every way in which it can leave a customer to a pers
 import os
 import re
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -79,6 +80,14 @@ def test_a_number_that_did_not_come_in_is_not_a_good_number():
     lost = {k: v for k, v in FINE.items() if k != WAIT}
     assert report(lost) == f"No number came in for: {WAIT}."
     assert breaches({**FINE, WAIT: 0.0}) == [] and unmeasured({**FINE, WAIT: 0.0}) == []
+
+
+def test_a_decimal_from_a_database_is_a_number():
+    share = "share resolved without a person"
+    assert share not in unmeasured({share: Decimal("0.7")})
+    assert [str(b.signal.name) for b in breaches({share: Decimal("0.7")})] == [share]
+    assert "is 0.7, below" in report({share: Decimal("0.7")})
+    assert share in unmeasured({share: Decimal("NaN")})
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), "0.5", None, [1]])

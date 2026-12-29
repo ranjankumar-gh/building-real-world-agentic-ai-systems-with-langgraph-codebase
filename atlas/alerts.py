@@ -10,7 +10,8 @@ that a day without a report means that the alarm is broken.
 that's open (Chapter 11), a run that stopped and that nobody has carried on (Chapter 10),
 a message that never got an answer because its run failed (Chapter 19), and a
 conversation in which Atlas promised a person. A colleague who answers with `reply` takes
-a customer off the list. If she writes again before that, she stays on. Run `reply`
+a customer off the list. If she writes again before that, a question or a promise keeps
+her on, but after a run that stopped or failed, any answer takes her off. Run `reply`
 through Chapter 19's `start`: two colleagues who reply at once can lose one reply.
 
 What this doesn't do. Nothing here runs by itself or sends anything: something has to
@@ -24,6 +25,7 @@ minutes is listed. It reads only the conversations of the graph that it's handed
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from math import isfinite
 from numbers import Real
 from typing import Literal
@@ -120,9 +122,10 @@ SIGNALS: tuple[Signal, ...] = (
 
 def number(observed: dict[str, float], name: str) -> float | None:
     """The number, if it is one. An average over no runs is often NaN, and NaN is past no
-    limit, so it counts as missing. So does a text."""
+    limit, so it counts as missing. So does a text. A database's average is often a
+    `Decimal`, which is a number, though Python doesn't call it a `Real`."""
     value = observed.get(name)
-    return value if isinstance(value, Real) and isfinite(value) else None
+    return value if isinstance(value, Real | Decimal) and isfinite(value) else None
 
 
 def breaches(observed: dict[str, float]) -> list[Breach]:
