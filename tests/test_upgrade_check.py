@@ -246,9 +246,12 @@ def test_a_stale_lock_is_refused_not_re_resolved(offline_uv, monkeypatch, tmp_pa
 
 
 @real_uv
-def test_the_real_suite_fails_closed_without_langsmith(offline_uv, monkeypatch):
-    """`python -m atlas.evals` in the candidate's environment, with LangSmith
-    unreachable: gate() never gets a verdict, so the check says no."""
+def test_the_real_suite_fails_closed_without_a_model(offline_uv, monkeypatch):
+    """`python -m atlas.evals` in the candidate's environment, with no model to be
+    reached: every case raises, so the check says no. The key goes, and the address is
+    this machine, because the child isn't behind conftest.py's guard."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:9")
     monkeypatch.setenv("LANGSMITH_API_KEY", "")
 

@@ -1,23 +1,12 @@
-"""Chapter 21, "Evaluation and Testing" - checkpoint-replay fixtures.
+"""Chapter 21, "Evaluation and Testing" - run a saved conversation again from the middle.
 
-See "Testing non-determinism: replaying a checkpoint". CI (`atlas/evals.py`)
-and the online monitor (`atlas/monitor.py`) both call a real model. A third
-kind of test needs to run without one - asserting on Atlas's *deterministic*
-machinery (routing logic, state transitions, what a resumed or replayed run
-does) without paying for a model call or risking a flaky answer failing the
-build. Chapter 1's `ScriptedModel` (`atlas.breaks`) and Chapter 17's
-`build_graph(model=...)` seam, which this chapter gives its use, make the run
-deterministic; Chapter 9's checkpoint history makes it replayable.
+A test of what Atlas does by rule (the routing, what's saved, what a repeated step does)
+needs no model at all, so it can run on every change, for nothing. `replay_fixture` asks
+for a refund, with Triage's choice played from a script, and checks the route. The run
+stops at the approval step, before anything is paid. Then it finds the save from just
+before Triage (Chapter 9) and runs on from there, and the route has to be the same.
 
-`replay_fixture` runs a refund request once, against a scripted triage, and
-asserts the route. The scripted triage routes to `approval_gate` (Chapter
-11), which reads `state["ticket"]` and pauses at its interrupt; `get_state`
-reads that paused state, where `route` is already set. It then replays the
-run from the checkpoint saved just before `triage` - `get_state_history`
-finds it, and `invoke(None, <that checkpoint's config>)` re-executes from it
-(Chapter 9) - and asserts the replayed run takes the same route. The ticket
-is the book-wide refund input: Chapter 10's seeded `T-1001`, with the
-`customer_id` Chapter 13's `recall` reads."""
+`tests/test_replay.py` scripts a different second choice, and the check fails."""
 
 from langchain_core.messages import AIMessage
 

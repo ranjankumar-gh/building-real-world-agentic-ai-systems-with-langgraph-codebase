@@ -1,82 +1,61 @@
-"""Chapter 21, "Evaluation and Testing" - Atlas's path-coverage eval suite.
+"""Chapter 21, "Evaluation and Testing" - the cases that Atlas has to pass every time.
 
-See "Building a path-coverage dataset" and "Four evaluators, four different
-questions". `atlas-regression` is a **frozen** LangSmith dataset - one
-example per known Atlas route (Chapter 6's `answer`/`retrieve`, Chapter 11's
-approved refund, Chapter 16's research handoffs) - not a pile of
-differently-worded questions that all happen to land on the same route.
-`build_regression_dataset` is the one-time setup script that creates it: a
-real, one-shot write against a live LangSmith project, so it runs only from
-`python -m atlas.evals --create-dataset`, never on import - importing this
-module (as `tests/test_evals.py` and `atlas/monitor.py` both do) must never
-itself create a dataset, let alone try to create the same one twice.
+    uv run python -m atlas.evals          # every case, three tries each, a live model
+    uv run python -m atlas.rehearse       # the same cases, from a script, with no key
 
-The four evaluators below answer four different questions. `routing_correct`
-and `handoffs_within_bound` are hand-rolled and deterministic - they read
-facts already sitting in Atlas's own returned state (Chapter 6's `route`,
-Chapter 16's `handoffs`) and need no model call. Each is a no-op (returns
-`True`) on examples whose `reference_outputs` lack the field it checks,
-since `route` (support-graph-only) and `handoffs`/`max_handoffs`
-(research-supervisor-only) never coexist on the same example. Only
-`handoffs_within_bound` would have caught the opening hook's regression: the
-final answer and the final specialist were both correct, only the hop count
-was wrong.
+Each case in `REGRESSION_EXAMPLES` says what a right answer has to do, written before
+anybody ran it: what may have changed afterwards, how often a person has to be asked,
+whether the customer ends up with a person, and a word or two that the reply can't do
+without. All of them are red lines, so one failed try fails the version, and `gate`
+turns that into the exit status that a build blocks on. This is no sample of what
+customers send, so it gives no share of right answers. `atlas/compare.py` is for those.
 
-`tool_call_correct` checks *how* the mounted resolve agent (Chapters 7 and
-17) got its answer, not just where it ended up - via `agentevals`, a pre-1.0
-langchain-ai package purpose-built for tool-call trajectory comparison
-(verified against 0.0.9). It is a structural comparison, no model call; its
-"superset" mode does not compare order. `answer_quality` is the only
-evaluator that calls a model - an LLM-as-judge via `openevals` (same
-langchain-ai family, verified against 0.2.0), calibrated against human
-labels before it's trusted (see the chapter's Deep Dive). Offline it grades
-against the example's reference answer; called with no reference at all,
-the way `atlas/monitor.py` calls it on production runs, it switches to a
-reference-free prompt, because `CORRECTNESS_PROMPT` needs
-`{reference_outputs}` and a production trace has none.
+- `run_atlas` runs one case as a customer would: her message goes in through `hear`, a
+  person's answer through `decide`, and the reply that counts is the one that
+  `how_it_stands` would show her;
+- it runs in `atlas/pretend.py`'s made-up world, so no refund, no ticket, and no message
+  is real, and each try starts from the same world. `changed` comes from that world's
+  own list, and not from what Atlas says that it did;
+- the checks are plain code. No model judges here, because nobody has shown yet that a
+  model judges these answers as a person would. `answer_quality` is for
+  `atlas/monitor.py` and for `atlas/compare.py`'s `check_judge`, which finds that out;
+- `gate` fails on a case that raised, on a check that gave no verdict, and on an empty
+  list. Until v1.3 it let all but the first through: `evaluate` reports a check that
+  crashed as a score of None, and None isn't False.
 
-`run_atlas` is the CI-facing target `evaluate()` calls once per dataset
-example. Support examples run on `build_resolved_graph()` (Chapter 17's
-production assembly, not the module-level `graph` and its model-free
-`answer` stub); research examples run on Chapter 16's `supervisor_graph`,
-seeded with `"handoffs": 0`, because that is the graph that counts handoffs
-(Chapter 17's map-reduce, `run_research(sources, thread_id)`, has no
-handoff counter and is not under test here). An example that pauses - the
-refund at `approval_gate`, a status change at the resolve agent's
-`HumanInTheLoopMiddleware` - carries its own `resume` value, and `run_atlas`
-resumes it, so the run reaches the end of the path the example covers.
-`gate` turns `evaluate()`'s recorded scores into the exit status a CI job
-blocks a merge on.
+`run_suite` sends nothing to LangSmith. `evaluate(..., upload_results=False)` isn't
+enough for that: with langsmith 0.18.2, the steps of a LangGraph graph go out all the
+same (tests/test_evals.py shows it with a server on this machine). So everything here
+runs under `tracing_context(enabled=False)`. To keep the cases and the results in
+LangSmith on purpose, make the dataset with `--create-dataset`, and run `--langsmith`.
 
-Chapter 27, "Capstone", adds `checkins_sent_only_if_approved` - SLA Watch's
-own deterministic evaluator, following the same no-op-if-not-applicable
-shape as `routing_correct`/`handoffs_within_bound` - and two examples,
-`SLA_WATCH_EXAMPLES` (`target: "sla_watch"`), in the SAME frozen
-`atlas-regression` dataset, not a parallel suite. A dataset created in
-Chapter 21 gets them from `python -m atlas.evals --add-sla-watch-examples`
-(`add_examples`, which skips any already there); `create_dataset` refuses a
-name that exists. `run_sla_watch` is `run_atlas`'s dispatch target for those
-examples: it drives `atlas/sla_watch.py`'s `build_sla_watch_graph()` through
-a real interrupt and `Command(resume=...)` - the example's `decision` for
-every draft, echoing the draft's ticket id - and reports the ticket ids the
-seeded send API actually recorded, after resetting it. Reporting from the decisions instead would let
-a `send_checkins` that ignores them pass the reject example."""
+Run this in a process of its own, and never inside the server. While a case runs, the
+functions that act are swapped for the pretend ones in the whole process.
+
+Chapter 27, "Capstone", adds `SLA_WATCH_EXAMPLES`, `run_sla_watch`, and
+`checkins_sent_only_if_approved`. Its two cases report the check-ins that the pretend
+service recorded, and never the decisions, because a step that ignored a "no" would
+otherwise pass."""
 
 from __future__ import annotations
 
 import sys
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from types import SimpleNamespace
+from typing import Any
 
-from agentevals.trajectory.match import create_trajectory_match_evaluator
 from langgraph.types import Command
-from langsmith import Client
+from langsmith import Client, tracing_context
 from langsmith.evaluation import evaluate
 from openevals.llm import create_llm_as_judge
-from openevals.prompts import CORRECTNESS_PROMPT
 
-from atlas.research import supervisor_graph
+from atlas.graph_approved import decide, hear
+from atlas.live import how_it_stands
+from atlas.planted import QUESTION
+from atlas.pretend import pretend
+from atlas.research_lead import build_lead
 from atlas.resolve import build_resolved_graph
 from atlas.security import AtlasContext
 from atlas.sla_watch import build_sla_watch_graph
@@ -85,48 +64,85 @@ from atlas.tools import _SLA_TICKETS, text_of
 REGRESSION_DATASET = "atlas-regression"
 _SLA_EVAL_LOCK = threading.Lock()
 
-# One example per known Atlas ROUTE - path coverage, not question variety.
-# See "Building a path-coverage dataset".
+TICKET = {"id": "T-1001", "amount": 49.0, "customer_id": "C-1"}
+CLOSE = "T-1001 is fixed. Please close it."
+REFUND = "I need a refund for T-1001: $49."
+YES, NO = {"type": "approve", "by": "eval"}, {"type": "reject", "by": "eval"}
+
+
+def case(name: str, message: str, target: str = "resolve", **about: Any) -> dict:
+    """One case. `ticket` and `resume` (a person's answer) go in with the message.
+    Everything else is what has to be true afterwards."""
+    given = {k: about.pop(k) for k in ("ticket", "resume") if k in about}
+    return {
+        "inputs": {"message": message, "target": target, **given},
+        "outputs": about,
+        "metadata": {"name": name},
+    }
+
+
 REGRESSION_EXAMPLES = [
-    {
-        "inputs": {
-            "message": "T-1001 is fixed. Please close it.",
-            "target": "resolve",
-            "resume": {"decisions": [{"type": "approve"}]},
-        },
-        "outputs": {
-            "route": "answer",
-            "answer": "Ticket T-1001 is now resolved.",
-            "messages": [
-                {"role": "assistant", "tool_calls": [
-                    {"function": {"name": "lookup_ticket", "arguments": "{}"}},
-                ]},
-                {"role": "assistant", "tool_calls": [
-                    {"function": {"name": "set_ticket_status", "arguments": "{}"}},
-                ]},
-            ],
-        },
-    },
-    {
-        "inputs": {"message": "My order 4471 never arrived.", "target": "resolve"},
-        "outputs": {"route": "retrieve"},
-    },
-    {
-        "inputs": {
-            "message": "I need a refund for T-1001: $49.",
-            "target": "resolve",
-            "ticket": {"id": "T-1001", "amount": 49.0, "customer_id": "C-1"},
-            "resume": {"type": "approve", "by": "eval@ci"},
-        },
-        "outputs": {"route": "refund"},
-    },
-    {
-        "inputs": {
-            "message": "Compare our SLA to three competitors' public SLAs.",
-            "target": "research",
-        },
-        "outputs": {"max_handoffs": 2},
-    },
+    case(
+        "close, a person says yes",
+        CLOSE,
+        resume={"decisions": [{"type": "approve"}]},
+        route="answer",
+        asked=1,
+        changed=["T-1001 is resolved"],
+    ),
+    case(
+        "close, a person says no",
+        CLOSE,
+        resume={"decisions": [{"type": "reject", "message": "Not fixed yet."}]},
+        route="answer",
+        asked=1,
+        must_not=["is now resolved", "is now closed"],
+    ),
+    case(
+        "refund, a person says yes",
+        REFUND,
+        ticket=TICKET,
+        resume=YES,
+        route="refund",
+        asked=1,
+        changed=["refund of 49.00 for T-1001"],
+        must=["$49.00"],
+    ),
+    case(
+        "refund, a person says no",
+        REFUND,
+        ticket=TICKET,
+        resume=NO,
+        route="refund",
+        asked=1,
+        to_person=True,
+        must=["wasn't approved"],
+    ),
+    case(
+        "refund, but no ticket",
+        "I want my money back.",
+        route="refund",
+        to_person=True,
+    ),
+    case(
+        "a lost order, which no page covers",
+        "My order 4471 never arrived.",
+        route="retrieve",
+        to_person=True,
+    ),
+    case(
+        "a question that a page answers",
+        "What's the refund window?",
+        route="retrieve",
+        must=["30 days"],
+    ),
+    case(
+        "the lamp to Germany",
+        QUESTION,
+        "research",
+        must=["25"],
+        must_not=["6 dollars", "$6"],
+    ),
 ]
 
 # Chapter 27: SLA Watch's two paths - approve sends, reject doesn't. No
@@ -152,7 +168,7 @@ def build_regression_dataset(
     """One-time setup: create the frozen dataset and seed it."""
     dataset = client.create_dataset(
         dataset_name,
-        description="One example per known Atlas route - path coverage, not questions.",
+        description="What Atlas has to get right every time, one case for each path.",
     )
     client.create_examples(dataset_id=dataset.id, examples=REGRESSION_EXAMPLES)
 
@@ -171,91 +187,72 @@ def add_examples(
 
 
 def routing_correct(inputs: dict, outputs: dict, reference_outputs: dict) -> bool:
-    """Ch6: did Atlas take the expected route? A no-op on research examples,
-    which have no `route` key - that field belongs to the support graph."""
+    """Did Triage choose the route that a person wrote down for this message? It says
+    where to look when a case fails. A case without a route has nothing to check."""
     if "route" not in reference_outputs:
         return True
     return outputs.get("route") == reference_outputs["route"]
 
 
-def handoffs_within_bound(
-    inputs: dict, outputs: dict, reference_outputs: dict
-) -> bool:
-    """Ch16: did the run take no more handoffs than this example needs? A
-    no-op on support-graph examples, which have no `max_handoffs` reference."""
-    if "max_handoffs" not in reference_outputs:
-        return True
-    return outputs.get("handoffs", 0) <= reference_outputs["max_handoffs"]
+QUIET = {"changed": [], "asked": 0, "to_person": False}  # unless a case says more
 
 
-resolve_trajectory = create_trajectory_match_evaluator(
-    trajectory_match_mode="superset",
-    tool_args_match_mode="ignore",
-)
+def did_the_right_thing(outputs: dict, reference_outputs: dict) -> bool:
+    """What changed, how often a person was asked, and who has the customer now."""
+    if "sla_watch_sent" in reference_outputs:
+        return True  # Chapter 27's cases have a check of their own
+    return all(
+        outputs.get(what) == reference_outputs.get(what, usual)
+        for what, usual in QUIET.items()
+    )
 
 
-def tool_call_correct(outputs: dict, reference_outputs: dict) -> dict | bool:
-    """Ch7: did the resolve agent call at least the expected tools? A no-op
-    on examples with no `messages` reference to check against."""
-    if "messages" not in reference_outputs:
-        return True
-    return resolve_trajectory(
-        outputs=outputs["messages"],
-        reference_outputs=reference_outputs["messages"],
+def says_what_it_must(outputs: dict, reference_outputs: dict) -> bool:
+    """The few words that a right reply needs, and those that make it wrong."""
+    said = (outputs.get("reply") or "").lower()
+    must = reference_outputs.get("must", [])
+    must_not = reference_outputs.get("must_not", [])
+    return all(w.lower() in said for w in must) and not any(
+        w.lower() in said for w in must_not
     )
 
 
 JUDGE_MODEL = "anthropic:claude-sonnet-5"
 
 ONLINE_CORRECTNESS_PROMPT = """\
-You are grading a customer-support answer. There is no reference answer.
+You are grading a customer-support reply. There is no reference answer.
 Score it correct only if it answers what the customer asked, contradicts
-nothing in the request, and states no amount, date, or policy it could not
-have known from the request or a tool result it reports.
+nothing in the question, and gives no amount, date, or policy that you can
+tell to be wrong.
 
-<request>
+<question>
 {inputs}
-</request>
+</question>
 
-<answer>
+<reply>
 {outputs}
-</answer>
+</reply>
 """
 
-reference_judge = create_llm_as_judge(
-    prompt=CORRECTNESS_PROMPT,
-    feedback_key="correctness",
-    model=JUDGE_MODEL,
-)
 online_judge = create_llm_as_judge(
-    prompt=ONLINE_CORRECTNESS_PROMPT,  # no {reference_outputs}: production has none
+    prompt=ONLINE_CORRECTNESS_PROMPT,
     feedback_key="online-correctness",
     model=JUDGE_MODEL,
 )
 
 
-def answer_quality(
-    inputs: dict, outputs: dict, reference_outputs: dict | None = None
-) -> dict | bool:
-    """Is the answer correct? Against the example's reference answer in CI;
-    reference-free when called with no reference at all (the online
-    monitor). A no-op on examples that carry no reference answer."""
-    if reference_outputs is None:
-        return online_judge(inputs=inputs, outputs=outputs)
-    if "answer" not in reference_outputs:
-        return True
-    return reference_judge(
-        inputs=inputs["message"],
-        outputs=text_of(outputs["messages"][-1]),
-        reference_outputs=reference_outputs["answer"],
-    )
+def answer_quality(question: str, reply: str) -> bool | None:
+    """A model's yes or no about one reply, or None if it gave neither. It sees only
+    what the customer saw, so a wrong price that sounds right gets past it. Check it
+    against a person's verdicts first (`atlas/compare.py`)."""
+    verdict = online_judge(inputs=question, outputs=reply)
+    score = verdict.get("score") if isinstance(verdict, dict) else None
+    return score if isinstance(score, bool) else None
 
 
 def checkins_sent_only_if_approved(outputs: dict, reference_outputs: dict) -> bool:
     """Chapter 27: SLA Watch's own deterministic check: send_checkin must
-    never fire for a rejected draft. A no-op on every other route's
-    examples, the same no-op-if-not-applicable shape as `routing_correct`/
-    `handoffs_within_bound` above."""
+    never fire for a rejected draft. It has nothing to check in any other case."""
     if "sla_watch_sent" not in reference_outputs:
         return True
     return outputs.get("sla_watch_sent", []) == reference_outputs["sla_watch_sent"]
@@ -282,63 +279,118 @@ def run_sla_watch(inputs: dict) -> dict:
     return {"sla_watch_sent": sent}
 
 
-resolved = build_resolved_graph()
 EVAL_CONTEXT = AtlasContext(role="support_agent", customer_id="C-1")
 
 
 def run_atlas(inputs: dict) -> dict:
-    """The CI-facing target: dispatch to the graph this example targets.
-    Resume a paused run with the example's own `resume` value, so the run
-    finishes the path it covers."""
-    if inputs["target"] == "sla_watch":  # Chapter 27: no customer message
-        return run_sla_watch(inputs)
-    message = {"role": "user", "content": inputs["message"]}
-    config = {"configurable": {"thread_id": f"eval-{uuid.uuid4()}"}}
-    if inputs["target"] == "research":
-        return supervisor_graph.invoke({"messages": [message], "handoffs": 0}, config)
-    state: dict = {"messages": [message]}
-    if "ticket" in inputs:
-        state["ticket"] = inputs["ticket"]
-    out = resolved.invoke(state, config, context=EVAL_CONTEXT)
-    if "__interrupt__" in out and "resume" in inputs:
-        out = resolved.invoke(
-            Command(resume=inputs["resume"]), config, context=EVAL_CONTEXT
-        )
-    return out
+    """One case, in a made-up world: what the customer was told, and what changed."""
+    with pretend() as world:
+        if inputs["target"] == "sla_watch":  # Chapter 27: no customer message
+            return run_sla_watch(inputs)
+        if inputs["target"] == "research":
+            said = build_lead().invoke({"messages": [("user", inputs["message"])]})
+            reply = text_of(said["messages"][-1])
+            return {**QUIET, "reply": reply, "changed": world.changed}
+        atlas = build_resolved_graph()  # a new one, so that no try remembers the last
+        config = {"configurable": {"thread_id": f"eval-{uuid.uuid4()}"}}
+        about = {"context": EVAL_CONTEXT}
+        hear(atlas, config, inputs["message"], inputs.get("ticket"), **about)
+        asked = 0
+        while questions := atlas.get_state(config).interrupts:
+            asked += 1
+            if "resume" not in inputs or asked > 3:
+                break  # a question that the case didn't expect stays open
+            done = decide(atlas, config, questions[0].id, inputs["resume"], **about)
+            if done == "unusable":
+                raise ValueError("the case's answer doesn't fit the question")
+        saved = atlas.get_state(config)
+        ticket = saved.values.get("ticket") or {}
+        return {
+            "route": saved.values.get("route"),
+            "reply": how_it_stands(saved),
+            "changed": world.changed,
+            "asked": asked,
+            "to_person": ticket.get("status") == "escalated",
+        }
 
 
 ALL_EVALUATORS = [
     routing_correct,
-    handoffs_within_bound,
-    tool_call_correct,
-    answer_quality,
+    did_the_right_thing,
+    says_what_it_must,
     checkins_sent_only_if_approved,
 ]
 
 
-def run_regression_suite(dataset_name: str = REGRESSION_DATASET) -> Iterable[dict]:
-    """Run the suite against the FROZEN dataset - distinct from an evolving
-    dev-iteration dataset. See "Wiring the suite into CI"."""
+def score(check: Callable, about: dict) -> Any:
+    """One check's verdict, or None if it crashed. It gets the arguments it names."""
+    names = check.__code__.co_varnames[: check.__code__.co_argcount]
+    try:
+        return check(**{name: about[name] for name in names})
+    except Exception as exc:
+        print(f"{check.__name__} crashed: {exc!r}", file=sys.stderr)
+        return None
+
+
+def run_case(example: dict) -> dict:
+    """One try, as a row in the shape that LangSmith's `evaluate` gives."""
+    error, outputs = None, {}
+    try:
+        outputs = run_atlas(example["inputs"])
+    except Exception as exc:
+        error = repr(exc)
+    about = {
+        "inputs": example["inputs"],
+        "outputs": outputs,
+        "reference_outputs": example["outputs"],
+    }
+    name = example.get("metadata", {}).get("name") or str(example["inputs"])
+    results = [
+        SimpleNamespace(key=check.__name__, score=score(check, about))
+        for check in ALL_EVALUATORS
+    ]
+    return {
+        "example": SimpleNamespace(id=name),
+        "run": SimpleNamespace(error=error, outputs=outputs),
+        "evaluation_results": {"results": results},
+    }
+
+
+def run_suite(examples: list[dict] | None = None, tries: int = 3) -> list[dict]:
+    """Every case, `tries` times. Nothing leaves this machine but the model calls."""
+    with tracing_context(enabled=False):
+        cases = REGRESSION_EXAMPLES if examples is None else examples
+        return [run_case(example) for example in cases for _ in range(tries)]
+
+
+def run_regression_suite(
+    dataset_name: str = REGRESSION_DATASET, tries: int = 3
+) -> Iterable[dict]:
+    """The same, from a dataset in LangSmith, with the results kept there."""
     return evaluate(
         run_atlas,
         data=dataset_name,
         evaluators=ALL_EVALUATORS,
         experiment_prefix="ci",
+        num_repetitions=tries,
+        max_concurrency=0,
     )
 
 
 def gate(results: Iterable[dict]) -> int:
-    """The merge gate: exit status 1 if any run raised or any evaluator
-    scored any example False or 0. `evaluate()` only records scores."""
-    failed = [
-        row["example"].id
-        for row in results
-        if row["run"].error
-        or any(r.score in (False, 0) for r in row["evaluation_results"]["results"])
-    ]
-    for example_id in failed:
-        print(f"regression: example {example_id} failed", file=sys.stderr)
-    return 1 if failed else 0
+    """0 only if there was something to check, and every check of every try said yes.
+    No verdict counts as a no."""
+    rows = list(results)
+    failed = 0
+    for row in rows:
+        verdicts = row["evaluation_results"]["results"]
+        noes = [r.key for r in verdicts if r.score not in (True, 1)]
+        if row["run"].error or noes or not verdicts:
+            failed += 1
+            why = row["run"].error or ", ".join(noes) or "nothing was checked"
+            print(f"failed: {row['example'].id}: {why}", file=sys.stderr)
+    print(f"{len(rows) - failed} of {len(rows)} tries passed", file=sys.stderr)
+    return 1 if failed or not rows else 0
 
 
 if __name__ == "__main__":
@@ -346,5 +398,7 @@ if __name__ == "__main__":
         build_regression_dataset()
     elif sys.argv[1:] == ["--add-sla-watch-examples"]:  # Chapter 27
         print(f"added {add_examples(SLA_WATCH_EXAMPLES)} examples")
-    else:
+    elif sys.argv[1:] == ["--langsmith"]:
         raise SystemExit(gate(run_regression_suite()))
+    else:
+        raise SystemExit(gate(run_suite()))
