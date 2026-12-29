@@ -19,7 +19,7 @@ Importing this module needs no API key. The tests put a scripted choice in Triag
 
 import logging
 from collections.abc import MutableMapping
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -219,10 +219,15 @@ def give_up(atlas: CompiledStateGraph, config: dict, step: str) -> None:
 
 
 def carry_on(
-    atlas: CompiledStateGraph, config: dict, tries: MutableMapping, limit: int = 3
+    atlas: CompiledStateGraph,
+    config: dict,
+    tries: MutableMapping,
+    limit: int = 3,
+    **options: Any,
 ) -> str:
     """Carry on a run whose program died, at most `limit` times from one save.
-    `tries` has to outlive the program too: a table, say, and not a dict."""
+    `tries` has to outlive the program too: a table, say, and not a dict.
+    `options` go to the run. The finished Atlas needs its `context`."""
     stopped = atlas.get_state(config)
     if standing(stopped) != "unfinished":
         return standing(stopped)
@@ -231,5 +236,5 @@ def carry_on(
     if tries[save] > limit:
         give_up(atlas, config, stopped.tasks[0].name)
         return "stuck"
-    atlas.invoke(None, config, durability="sync")
+    atlas.invoke(None, config, durability="sync", **options)
     return standing(atlas.get_state(config))
