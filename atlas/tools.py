@@ -61,6 +61,11 @@ def _find_article(query: str) -> str | None:
     return None
 
 
+# The lookups that Resolve has. They change nothing, so one can be made again. `READS`
+# is what Chapter 8's `failed_reads` answers for and what Chapter 12's trim may clear.
+READS = ["search_kb", "lookup_ticket", "service_status"]
+
+
 @tool
 def search_kb(query: str) -> str:
     """Search the support knowledge base for an article answering the query.

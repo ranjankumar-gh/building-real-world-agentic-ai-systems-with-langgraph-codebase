@@ -240,7 +240,8 @@ def test_context_budget_trims_the_view_under_ainvoke_too():
 def _lookup(call_id: str, size: int) -> list:
     """One call and its result, of about `size` tokens."""
     asked = call("search_kb", call_id, query="refund")
-    return [asked, ToolMessage("r" * size * 4, tool_call_id=call_id)]
+    found = ToolMessage("r" * size * 4, tool_call_id=call_id, name="search_kb")
+    return [asked, found]
 
 
 QUESTION = HumanMessage("Can I still return it?")
@@ -259,13 +260,53 @@ def test_old_results_are_cleared_and_the_question_and_every_call_stay():
     turn = [QUESTION, *_lookup("c1", 200), *_lookup("c2", 200), *_lookup("c3", 100)]
     history = [*_long_conversation(5), *turn]
 
-    view = trim_history(history, max_tokens=420)
+    view = trim_history(history, max_tokens=430)
 
     assert view[0] is QUESTION
     assert [m.type for m in view] == ["human", *["ai", "tool"] * 3]
     assert view[2].content == CLEARED and view[2].tool_call_id == "c1"
     assert view[4:] == turn[4:]  # one result was enough
     assert history[-5].content == "r" * 800  # the saved conversation keeps it
+
+
+def test_only_the_results_of_lookups_are_cleared():
+    """A change, a refusal, a failure, and a result shorter than the note all stay."""
+    kept = [
+        ("set_ticket_status", "Ticket T-1001 is now pending. " * 10, "success"),
+        ("set_ticket_status", "Refused: a person has to approve it. " * 10, "error"),
+        ("search_kb", "The lookup failed, so nothing was read. " * 10, "error"),
+        ("search_kb", "No article found.", "success"),
+        ("somebody_elses_tool", "Sent to the customer. " * 10, "success"),
+    ]
+    turn = [QUESTION]
+    for i, (name, text, status) in enumerate(kept):
+        done = {"tool_call_id": f"k{i}", "name": name, "status": status}
+        turn += [call(name, f"k{i}"), ToolMessage(text, **done)]
+    turn += [*_lookup("c1", 2000), *_lookup("c2", 2500)]
+
+    view = trim_history(turn, 4000)
+
+    texts = [m.content for m in view if m.type == "tool"]
+    assert texts[:5] == [text for _, text, _ in kept]
+    assert texts[5] == CLEARED and view[-1] is turn[-1]
+
+
+def test_a_long_run_still_knows_that_it_made_a_change():
+    @tool
+    def set_ticket_status(ticket_id: str, status: str) -> str:
+        """Change a ticket's status."""
+        return f"Ticket {ticket_id} is now {status}."
+
+    change = call("set_ticket_status", "s", ticket_id="T-1001", status="pending")
+    looks = [call("search_kb", f"c{i}", query=str(i)) for i in range(3)]
+    model = scripted(change, *looks, "done")
+    rules = [ContextBudget(BUDGET)]
+    agent = create_agent(model, [search_kb, set_ticket_status], middleware=rules)
+    agent.invoke({"messages": [QUESTION]})
+
+    last = [m.content for m in model.seen[-1] if m.type == "tool"]
+    assert last[0] == "Ticket T-1001 is now pending."
+    assert last[1:3] == [CLEARED, CLEARED] and len(last[3]) == 8000
 
 
 def test_a_result_that_the_model_has_not_read_is_never_cleared():

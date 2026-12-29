@@ -11,9 +11,10 @@ that covers every call of the finished Resolve in atlas/agent.py.
 
 Older turns leave whole, so a tool result never loses its call. A summary at the front
 stays, because the turns that it replaced are gone from the saved conversation: until
-v1.3 the trim cut it first. The newest question is always kept too. Until v1.3 a newest turn larger than its slice left nothing at all, and the
-model was called with no messages. Now `clear_results` empties that turn's older tool
-results, and `DoesNotFit` stops the call if that isn't enough. In Triage the graph's
+v1.3 the trim cut it first. The newest question is always kept too. Until v1.3 a newest
+turn larger than its slice left nothing at all, and the model was called with no
+messages. Now `clear_results` empties that turn's older
+lookups, and `DoesNotFit` stops the call if that isn't enough. In Triage the graph's
 `hand_over` turns the error into a sentence for the customer. In Resolve it ends the run.
 
 `ContextBudget` works in `wrap_model_call`, which changes the request. `before_model`
@@ -37,6 +38,7 @@ from langchain_core.messages.utils import (
 )
 
 from atlas.state import Doc
+from atlas.tools import READS
 
 log = logging.getLogger("atlas")
 
@@ -59,15 +61,26 @@ class DoesNotFit(ValueError):
     """The newest turn is larger than its slice, even with old results cleared."""
 
 
+def can_be_repeated(message: AnyMessage) -> bool:
+    """A lookup's result that's longer than the note. A change's result is the only
+    word that the change was made, and a refusal says not to try again."""
+    return (
+        message.type == "tool"
+        and message.name in READS
+        and message.status == "success"
+        and len(str(message.content)) > len(CLEARED)
+    )
+
+
 def clear_results(turn: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
-    """Clear the oldest results of one turn until it fits. The question, every
-    call, and the results that the model hasn't read yet stay whole."""
+    """Clear the oldest lookups of one turn until it fits. The question, every call,
+    every change's result, and what the model hasn't read yet stay whole."""
     turn = list(turn)
     newest_call = max((i for i, m in enumerate(turn) if m.type == "ai"), default=0)
     for i, message in enumerate(turn[:newest_call]):
         if count_tokens_approximately(turn) <= max_tokens:
             break
-        if message.type == "tool":
+        if can_be_repeated(message):
             cleared = {"content": CLEARED, "artifact": None}
             turn[i] = message.model_copy(update=cleared)
     if (size := count_tokens_approximately(turn)) > max_tokens:

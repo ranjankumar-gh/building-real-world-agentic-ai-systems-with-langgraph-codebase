@@ -70,6 +70,8 @@ from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from atlas.tools import READS
+
 log = logging.getLogger("atlas")
 
 # --- PII redaction: redact email addresses in, and again out. ----------------
@@ -156,7 +158,7 @@ class AuthorityGate(AgentMiddleware):
 # only the tools that read: nothing was changed, so "nothing was read" is true.
 # A tool that changes something may have changed it before it failed, so its error
 # still stops the run, and what to do next is not the model's to choose.
-READS = ["search_kb", "lookup_ticket", "service_status"]
+# `READS` names them, in atlas/tools.py.
 
 
 def say_it_failed(exc: Exception, request: ToolCallRequest) -> str:
