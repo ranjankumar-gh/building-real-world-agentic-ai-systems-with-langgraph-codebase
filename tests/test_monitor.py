@@ -6,6 +6,8 @@ live LangSmith project and no model: nothing here says how good a judge is."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import langsmith
+
 from atlas import monitor as monitor_module
 from atlas.monitor import run_quality_monitor, what_she_saw
 
@@ -40,13 +42,13 @@ def test_run_quality_monitor_scores_only_the_sampled_slice(monkeypatch):
     boundary deterministic to test: at sample_rate=0.05, only ids whose
     value mod 100 is under 5 pass the filter."""
     runs = [_run(run_id=n) for n in range(10)]
-    monkeypatch.setattr(monitor_module.Client, "list_runs", lambda self, **kw: runs)
+    monkeypatch.setattr(langsmith.Client, "list_runs", lambda self, **kw: runs)
     monkeypatch.setattr(
         monitor_module, "answer_quality", lambda question, reply: True
     )
     scored_ids = []
     monkeypatch.setattr(
-        monitor_module.Client, "create_feedback",
+        langsmith.Client, "create_feedback",
         lambda self, run_id, key, score: scored_ids.append(run_id),
     )
 
@@ -58,10 +60,10 @@ def test_run_quality_monitor_scores_only_the_sampled_slice(monkeypatch):
 def _judged(monkeypatch, runs, judge) -> list:
     """What was written back after one round over these runs."""
     written = []
-    monkeypatch.setattr(monitor_module.Client, "list_runs", lambda self, **kw: runs)
+    monkeypatch.setattr(langsmith.Client, "list_runs", lambda self, **kw: runs)
     monkeypatch.setattr(monitor_module, "answer_quality", judge)
     monkeypatch.setattr(
-        monitor_module.Client, "create_feedback",
+        langsmith.Client, "create_feedback",
         lambda self, run_id, key, score, **kw: written.append((run_id, score, kw)),
     )
     run_quality_monitor(sample_rate=1.0)
@@ -103,14 +105,14 @@ def test_run_quality_monitor_writes_the_judges_score_back_as_online_feedback(
 ):
     target_run = _run(run_id=0)
     monkeypatch.setattr(
-        monitor_module.Client, "list_runs", lambda self, **kw: [target_run]
+        langsmith.Client, "list_runs", lambda self, **kw: [target_run]
     )
     monkeypatch.setattr(
         monitor_module, "answer_quality", lambda question, reply: False
     )
     feedback_calls = []
     monkeypatch.setattr(
-        monitor_module.Client, "create_feedback",
+        langsmith.Client, "create_feedback",
         lambda self, run_id, key, score: feedback_calls.append((run_id, key, score)),
     )
 
@@ -122,7 +124,7 @@ def test_run_quality_monitor_writes_the_judges_score_back_as_online_feedback(
 def test_run_quality_monitor_queries_the_tagged_atlas_prod_traces(monkeypatch):
     seen_kwargs = {}
     monkeypatch.setattr(
-        monitor_module.Client, "list_runs",
+        langsmith.Client, "list_runs",
         lambda self, **kw: seen_kwargs.update(kw) or [],
     )
 
@@ -138,7 +140,7 @@ def test_run_quality_monitor_reads_only_root_runs_inside_its_window(monkeypatch)
     window keeps each scheduled run from re-scoring runs it already scored."""
     seen_kwargs = {}
     monkeypatch.setattr(
-        monitor_module.Client, "list_runs",
+        langsmith.Client, "list_runs",
         lambda self, **kw: seen_kwargs.update(kw) or [],
     )
     before = datetime.now(timezone.utc)
@@ -162,12 +164,12 @@ def test_run_quality_monitor_skips_open_window_and_in_flight_runs(monkeypatch):
         _run(run_id=1, age=timedelta(minutes=5)),  # open window: next tick's
         _run(run_id=2),  # closed window, settled
     ]
-    monkeypatch.setattr(monitor_module.Client, "list_runs", lambda self, **kw: runs)
+    monkeypatch.setattr(langsmith.Client, "list_runs", lambda self, **kw: runs)
 
     monkeypatch.setattr(monitor_module, "answer_quality", lambda question, reply: True)
     scored_ids = []
     monkeypatch.setattr(
-        monitor_module.Client, "create_feedback",
+        langsmith.Client, "create_feedback",
         lambda self, run_id, key, score: scored_ids.append(run_id),
     )
 

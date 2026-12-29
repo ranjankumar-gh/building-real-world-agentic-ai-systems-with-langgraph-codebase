@@ -18,6 +18,8 @@ and don't put its number in the daily report before that.
   and a tool call is no answer. `error=False` leaves out runs that raised.
 - each time, it reads the window that has just closed: from `now - 2 * window` to `now -
   window`. So a run has had time to finish, and none is judged twice.
+- the judge's own call isn't traced. The runs it reads are masked by `atlas/tracing.py`,
+  and a trace of the judge would keep the same words a second time.
 - a judge that gives no verdict, or that can't be reached, leaves nothing behind but a
   line in the log.
 
@@ -31,14 +33,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from langchain_core.messages import convert_to_messages
-from langsmith import Client
 
-from atlas.evals import answer_quality
+from atlas.evals import answer_quality, langsmith_client
 from atlas.tools import text_of
 
 log = logging.getLogger(__name__)
-
-client = Client()  # no API key needed to build; its background thread fetches /info
 
 
 def what_she_saw(outputs: dict | None) -> tuple[str, str] | None:
@@ -57,7 +56,7 @@ def run_quality_monitor(
     sample_rate: float = 0.05, window: timedelta = timedelta(minutes=15)
 ) -> None:
     """Judge some of the runs that finished in the last closed window."""
-    now = datetime.now(timezone.utc)
+    now, client = datetime.now(timezone.utc), langsmith_client()
     runs = client.list_runs(
         project_name="atlas-prod",
         filter='has(tags, "atlas")',

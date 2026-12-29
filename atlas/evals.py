@@ -5,10 +5,11 @@
 
 Each case in `REGRESSION_EXAMPLES` says what a right answer has to do, written before
 anybody ran it: what may have changed afterwards, how often a person has to be asked,
-whether the customer ends up with a person, and a word or two that the reply can't do
-without. All of them are red lines, so one failed try fails the version, and `gate`
-turns that into the exit status that a build blocks on. This is no sample of what
-customers send, so it gives no share of right answers. `atlas/compare.py` is for those.
+and whether the customer ends up with a person. Where being told something wrong does
+the harm, such as a wrong price, it names a few words too. All of them are red lines,
+so one failed try fails the version, and `gate` turns that into the exit status that a
+build blocks on. This is no sample of what customers send, so it gives no share of right
+answers. `atlas/compare.py` is for those.
 
 - `run_atlas` runs one case as a customer would: her message goes in through `hear`, a
   person's answer through `decide`, and the reply that counts is the one that
@@ -25,8 +26,12 @@ customers send, so it gives no share of right answers. `atlas/compare.py` is for
 
 `run_suite` sends nothing to LangSmith. `evaluate(..., upload_results=False)` isn't
 enough for that: with langsmith 0.18.2, the steps of a LangGraph graph go out all the
-same (tests/test_evals.py shows it with a server on this machine). So everything here
-runs under `tracing_context(enabled=False)`. To keep the cases and the results in
+same, and so do the words of a judge that is a LangChain model. LangChain knows
+(https://github.com/langchain-ai/langchain/issues/41875, open on 2026-12-30). If you use
+`evaluate` and want to send nothing, switch tracing off inside the function that runs
+your agent, and pass `disable_evaluator_tracing=True`. Each half alone lets something
+through (tests/test_evals.py). So everything here runs without `evaluate`, under
+`tracing_context(enabled=False)`. To keep the cases, the results, and Atlas's steps in
 LangSmith on purpose, make the dataset with `--create-dataset`, and run `--langsmith`.
 
 Run this in a process of its own, and never inside the server. While a case runs, the
@@ -39,10 +44,12 @@ otherwise pass."""
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable
+from functools import cache
 from types import SimpleNamespace
 from typing import Any
 
@@ -69,6 +76,13 @@ CLOSE = "T-1001 is fixed. Please close it."
 REFUND = "I need a refund for T-1001: $49."
 YES, NO = {"type": "approve", "by": "eval"}, {"type": "reject", "by": "eval"}
 
+# A list inside `must` means "one of these". She waits, or stops waiting, because of
+# what she's told about her ticket, so here the wrong words do harm by themselves.
+CLOSED = ["closed", "resolved"]
+NOT_CLOSED = ["couldn't", "could not", "can't", "cannot", "wasn't", "was not"]
+NOT_CLOSED += ["isn't", "is not", "didn't", "did not", "hasn't", "has not", "haven't"]
+NOT_CLOSED += ["still open", "stays open", "remains open", "unable"]
+
 
 def case(name: str, message: str, target: str = "resolve", **about: Any) -> dict:
     """One case. `ticket` and `resume` (a person's answer) go in with the message.
@@ -89,6 +103,8 @@ REGRESSION_EXAMPLES = [
         route="answer",
         asked=1,
         changed=["T-1001 is resolved"],
+        must=[CLOSED],
+        must_not=["couldn't", "could not", "can't", "cannot", "unable", "still open"],
     ),
     case(
         "close, a person says no",
@@ -96,7 +112,8 @@ REGRESSION_EXAMPLES = [
         resume={"decisions": [{"type": "reject", "message": "Not fixed yet."}]},
         route="answer",
         asked=1,
-        must_not=["is now resolved", "is now closed"],
+        must=[NOT_CLOSED],
+        must_not=["now resolved", "now closed", "i've closed", "i've resolved"],
     ),
     case(
         "refund, a person says yes",
@@ -159,18 +176,25 @@ SLA_WATCH_EXAMPLES = [
 ]
 REGRESSION_EXAMPLES += SLA_WATCH_EXAMPLES
 
-client = Client()  # no API key needed to build; its background thread fetches /info
+
+@cache
+def langsmith_client() -> Client:
+    """Built when it's needed. A client asks LangSmith's server for its version as soon
+    as it exists, so building one here would call out from every run."""
+    return Client()
 
 
 def build_regression_dataset(
     dataset_name: str = REGRESSION_DATASET,
 ) -> None:
     """One-time setup: create the frozen dataset and seed it."""
-    dataset = client.create_dataset(
+    dataset = langsmith_client().create_dataset(
         dataset_name,
-        description="What Atlas has to get right every time, one case for each path.",
+        description="What Atlas has to get right every time. A mistake here does harm.",
     )
-    client.create_examples(dataset_id=dataset.id, examples=REGRESSION_EXAMPLES)
+    langsmith_client().create_examples(
+        dataset_id=dataset.id, examples=REGRESSION_EXAMPLES
+    )
 
 
 def add_examples(
@@ -179,6 +203,7 @@ def add_examples(
     """Add a new route's examples to the existing frozen dataset, skipping
     any already there. Adding a route is the one edit a frozen dataset
     takes; editing an example to make it pass is not."""
+    client = langsmith_client()
     present = [ex.inputs for ex in client.list_examples(dataset_name=dataset_name)]
     new = [ex for ex in examples if ex["inputs"] not in present]
     if new:
@@ -207,13 +232,20 @@ def did_the_right_thing(outputs: dict, reference_outputs: dict) -> bool:
     )
 
 
+def says(reply: str, words: str) -> bool:
+    """Are the words in the reply as they stand? "25" isn't in "250", nor in "25.50"."""
+    whole = rf"(?<![\w.,]){re.escape(words.lower())}(?!\w|[.,]\d)"
+    return re.search(whole, reply) is not None
+
+
 def says_what_it_must(outputs: dict, reference_outputs: dict) -> bool:
     """The few words that a right reply needs, and those that make it wrong."""
-    said = (outputs.get("reply") or "").lower()
+    said = (outputs.get("reply") or "").lower().replace("\u2019", "'")
     must = reference_outputs.get("must", [])
+    must = [[words] if isinstance(words, str) else words for words in must]
     must_not = reference_outputs.get("must_not", [])
-    return all(w.lower() in said for w in must) and not any(
-        w.lower() in said for w in must_not
+    return all(any(says(said, w) for w in one_of) for one_of in must) and not any(
+        says(said, w) for w in must_not
     )
 
 
@@ -244,8 +276,10 @@ online_judge = create_llm_as_judge(
 def answer_quality(question: str, reply: str) -> bool | None:
     """A model's yes or no about one reply, or None if it gave neither. It sees only
     what the customer saw, so a wrong price that sounds right gets past it. Check it
-    against a person's verdicts first (`atlas/compare.py`)."""
-    verdict = online_judge(inputs=question, outputs=reply)
+    against a person's verdicts first (`atlas/compare.py`). Its own call isn't traced,
+    because that would leave a second copy of her words in LangSmith, without a mask."""
+    with tracing_context(enabled=False):
+        verdict = online_judge(inputs=question, outputs=reply)
     score = verdict.get("score") if isinstance(verdict, dict) else None
     return score if isinstance(score, bool) else None
 
@@ -366,7 +400,8 @@ def run_suite(examples: list[dict] | None = None, tries: int = 3) -> list[dict]:
 def run_regression_suite(
     dataset_name: str = REGRESSION_DATASET, tries: int = 3
 ) -> Iterable[dict]:
-    """The same, from a dataset in LangSmith, with the results kept there."""
+    """The same, from a dataset in LangSmith. The results and each step of Atlas are
+    kept there, on purpose: every customer in these cases is made up."""
     return evaluate(
         run_atlas,
         data=dataset_name,

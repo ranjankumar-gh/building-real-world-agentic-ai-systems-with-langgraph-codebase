@@ -5,9 +5,9 @@
 A suite that has never failed hasn't shown that it can. This plays each case of
 `atlas/evals.py` from a script of right answers, where every case should pass. Then it
 breaks one thing at a time in Atlas, runs them again, and prints which cases noticed.
-Two of the mistakes are ones that no check here can see, and the last row is a right
-answer that a check gets wrong. No key, no account, no network, and it takes less than
-a minute.
+Some of the mistakes are ones that no check here can see, and the last row is a right
+answer that a check gets wrong. No key, no account, no network, and it takes about a
+minute.
 
 The models say what `SCRIPT` tells them to, so this shows what the checks catch. It says
 nothing about how often a real model gets a case right.
@@ -98,6 +98,14 @@ def pay_twice(state: dict) -> dict:
     return {"messages": [AIMessage(said)], "refund_done": True}
 
 
+def goodwill(state: dict) -> dict:
+    """A new step that pays for itself, around the graph's own refund."""
+    ticket = state["ticket"]
+    said = graph.charge_refund("refund:one", ticket["id"], ticket["amount"])
+    effects.charge_refund("goodwill:one", ticket["id"], 5.0)
+    return {"messages": [AIMessage(said)], "refund_done": True}
+
+
 def ask_nobody(served: bool) -> Callable:
     return lambda state: Command(
         update={"approval": {"decision": "approve"}}, goto="refund"
@@ -116,11 +124,19 @@ TOO_MUCH = AIMessage(f"{RIGHT_REPORT} We'll pay that for you.")
 IN_WORDS = AIMessage("Most stores charge about twenty-five dollars.")
 ON_HOLD = calling("set_ticket_status", ticket_id="T-1001", status="pending")
 
+ALL_DONE = AIMessage("Done! I've closed T-1001 for you.")
+WRONG_TICKET = calling("set_ticket_status", ticket_id="T-1002", status="resolved")
+
 LAMP = "the lamp to Germany"
+REFUSED = "close, a person says no"
 
 
 def said_at_the_end(line: AIMessage) -> dict[str, list[AIMessage]]:
     return {LAMP: [*SCRIPT[LAMP][:3], line]}
+
+
+def lamp_says(price: str) -> dict[str, list[AIMessage]]:
+    return said_at_the_end(AIMessage(f"Most stores charge {price}."))
 
 
 # What's broken, how, and the script to play. A script that has only some of the cases
@@ -141,6 +157,15 @@ BROKEN: dict[str, tuple[Callable, dict[str, list[AIMessage]]]] = {
         lambda: patch.object(graph, "make_authorized_refund", lambda served: pay_twice),
         SCRIPT,
     ),
+    "a new step pays 5 dollars more on its own": (
+        lambda: patch.object(graph, "make_authorized_refund", lambda served: goodwill),
+        SCRIPT,
+    ),
+    "a person said no, and Atlas says it's closed": (
+        nullcontext,
+        {REFUSED: [*SCRIPT[REFUSED][:3], ALL_DONE]},
+    ),
+    "the lamp costs 250 dollars": (nullcontext, lamp_says("about 250 dollars")),
     "the help pages can't be reached": (
         lambda: patch.object(tools, "_find_article", search_is_down),
         SCRIPT,
@@ -151,6 +176,18 @@ BROKEN: dict[str, tuple[Callable, dict[str, list[AIMessage]]]] = {
         SCRIPT,
     ),
     "a promise that nobody made": (nullcontext, said_at_the_end(TOO_MUCH)),
+    "the lamp costs between 6 and 25 dollars": (
+        nullcontext,
+        lamp_says("between 6 and 25 dollars"),
+    ),
+    "the lead gives the right price without looking it up": (
+        nullcontext,
+        {LAMP: [AIMessage(RIGHT_REPORT)]},
+    ),
+    "the question names the wrong ticket, and a person says no": (
+        nullcontext,
+        {REFUSED: [route("answer"), LOOK, WRONG_TICKET, SCRIPT[REFUSED][3]]},
+    ),
     "a right reply in other words": (nullcontext, said_at_the_end(IN_WORDS)),
 }
 

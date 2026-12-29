@@ -10,30 +10,49 @@ refund that's paid under two names is in the list twice.
 
 What's swapped, and what isn't:
 
-- everything that acts, and the tickets it acts on, because a lookup has to agree with
-  the change before it;
+- everything that acts, wherever the program holds it. `everywhere` looks through every
+  module that's loaded, so a new step that imports `charge_refund` for itself gets the
+  stand-in too, and its payment is in the list;
+- the tickets it acts on, because a lookup has to agree with the change before it;
+- the real services' books are locked. Whoever gets at one some other way, such as
+  through a function kept in a closure, is stopped, and that goes into the list too;
 - the searches run as they are, on the companion's made-up pages, so a search that's
   broken still shows. The lamp's page is added here. With your own search behind them,
   they read the real thing, which costs a call and changes nothing;
 - so a mistake in a service itself can't show here. If `charge_refund` paid ten times
   the amount, every case would still pass. tests/test_effects.py is for that.
 
-If Resolve gets a tool that acts and has no stand-in, `pretend` refuses to start.
+If a tool acts and has no stand-in, `pretend` refuses to start.
+
+What it can't know about: a service of your own that isn't behind one of these names,
+such as a payment client that a new step builds for itself. Add it to `SERVICES`, and
+give your test program no key that can move money, so that a gap here costs nothing.
 
 The swap holds for the whole process, so never use this inside a server that has real
 customers: their refunds would be written down and not paid.
 """
 
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from threading import RLock
+from typing import Any
 from unittest.mock import patch
 
-from atlas import agent, graph, tools
+from langchain_core.tools import BaseTool
+
+from atlas import agent, effects, naive, tools
 from atlas.effects import receipt_text
 from atlas.planted import RIGHT_PAGE
 
 ONE_WORLD = RLock()  # the swap is for the whole process, so one world at a time
+SERVICES = {  # what acts, under the name that its module gives it
+    "charge_refund": effects.charge_refund,
+    "find_refund": effects.find_refund,
+    "_SLA_TICKETS": tools._SLA_TICKETS,
+}
+BOOKS = [(effects, "_REFUNDS"), (effects, "_LEDGER"), (naive, "_REFUNDS")]
+BOOKS += [(tools, "_TICKETS")]
 
 
 class World:
@@ -43,13 +62,19 @@ class World:
         self.changed: list[str] = []
         self.paid: dict[str, str] = {}
         self.tickets = {"T-1001": {"status": "open", "priority": "normal", "notes": []}}
+        self.check_ins = CheckIns(self.changed)
+        self.services = {
+            "charge_refund": self.charge_refund,
+            "find_refund": self.paid.get,
+            "_SLA_TICKETS": self.check_ins,
+        }
         self.acts: dict[str, Callable] = {
             "set_ticket_status": self.set_ticket_status,
-            "send_checkin": tools._SLA_TICKETS.send_message,
+            "send_checkin": self.check_ins.send_message,
         }
         self.looks: dict[str, Callable] = {
             "lookup_ticket": self.lookup_ticket,
-            "list_at_risk_tickets": tools._SLA_TICKETS.at_risk,
+            "list_at_risk_tickets": self.check_ins.at_risk,
         }
 
     def charge_refund(self, key: str, ticket_id: str, amount: float) -> str:
@@ -70,15 +95,56 @@ class World:
         return f"Ticket {ticket_id} set to {status}."
 
 
+class CheckIns(tools._SLATicketBackend):
+    """Chapter 27's service, on a pile of its own. What it sends is a change too."""
+
+    def __init__(self, changed: list[str]) -> None:
+        super().__init__([dict(t) for t in tools._SLA_TICKETS._tickets])
+        self.changed = changed
+
+    def send_message(self, key: str, ticket_id: str, message: str) -> str:
+        if key not in self._receipts:
+            self.changed.append(f"check-in for {ticket_id}")
+        return super().send_message(key, ticket_id, message)
+
+
+class Locked(dict):
+    """A real service's books, while the made-up world lasts."""
+
+    def __init__(self, name: str, changed: list[str]) -> None:
+        super().__init__()
+        self.name, self.changed = name, changed
+
+    def refuse(self, *args: Any, **kwargs: Any) -> Any:
+        self.changed.append(f"reached for the real {self.name}")
+        raise RuntimeError(f"the made-up world reached for the real {self.name}")
+
+    __getitem__ = __setitem__ = __delitem__ = __contains__ = __iter__ = refuse
+    __len__ = get = items = keys = values = pop = update = setdefault = refuse
+
+
+def everywhere(world: World) -> Iterator[tuple[Any, str, Any]]:
+    """Each place that holds one of `SERVICES`, and the stand-in that belongs there."""
+    for module in list(sys.modules.values()):
+        for name, held in list(getattr(module, "__dict__", {}).items()):
+            for service, real in SERVICES.items():
+                if held is real or (name == service and callable(held)):
+                    yield module, name, world.services[service]
+    for module, name in BOOKS:
+        yield module, name, Locked(f"{module.__name__}.{name}", world.changed)
+
+
 @contextmanager
 def pretend() -> Iterator[World]:
-    """Inside this block, nothing that Atlas does is real."""
+    """Inside this block, whatever Atlas has for acting only writes it down."""
     world = World()
-    unknown = {t.name for t in agent.RESOLVE_TOOLS} - set(tools.READS) - set(world.acts)
-    if unknown:
+    has = [*agent.RESOLVE_TOOLS, *vars(tools).values()]
+    known = {*tools.READS, "web_search_tool", *world.acts, *world.looks}
+    if unknown := {t.name for t in has if isinstance(t, BaseTool)} - known:
         raise RuntimeError(f"no stand-in for {sorted(unknown)}: it would act for real")
     with ONE_WORLD, ExitStack() as swaps:
-        swaps.enter_context(patch.object(graph, "charge_refund", world.charge_refund))
+        for module, name, stand_in in list(everywhere(world)):
+            swaps.enter_context(patch.object(module, name, stand_in))
         for name, stand_in in {**world.acts, **world.looks}.items():
             swaps.enter_context(patch.object(getattr(tools, name), "func", stand_in))
         swaps.enter_context(patch.dict(tools._WEB, {"lamp to germany": RIGHT_PAGE}))

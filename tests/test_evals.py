@@ -9,18 +9,20 @@ import subprocess
 import sys
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from functools import partial
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import langsmith
 import pytest
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langsmith.evaluation import EvaluationResult, evaluate
 from langsmith.schemas import Example
 
-from atlas import agent, effects, graph, tools
+from atlas import agent, effects, graph, graph_refund, naive, tools
 from atlas import evals as evals_module
 from atlas.evals import (
     ALL_EVALUATORS,
@@ -60,7 +62,8 @@ def the_case(name: str) -> dict:
 def everything_right(example: dict) -> dict:
     """What a perfect run of this case gives back."""
     expected = example["outputs"]
-    reply = " ".join(["Here you are.", *expected.get("must", [])])
+    must = [w if isinstance(w, str) else w[0] for w in expected.get("must", [])]
+    reply = " ".join(["Here you are.", *must])
     usual = {"route": None, "reply": reply, "changed": [], "asked": 0, "to_person": False}
     return {k: expected.get(k, v) for k, v in usual.items()}
 
@@ -93,6 +96,32 @@ def test_the_words_that_a_reply_needs_and_those_it_mustnt_have():
     assert not says_what_it_must({"reply": "About 6 dollars."}, lamp)
     assert not says_what_it_must({"reply": "Between 6 dollars and 25 dollars."}, lamp)
     assert not says_what_it_must({}, lamp)
+
+
+@pytest.mark.parametrize(
+    ("name", "reply", "right"),
+    [
+        ("the lamp to Germany", "About 250 dollars.", False),
+        ("the lamp to Germany", "About 125 dollars.", False),
+        ("the lamp to Germany", "About $25.00, so 25.50 is too much.", False),
+        ("the lamp to Germany", "It's $25.", True),
+        ("the lamp to Germany", "Between 6 and 25 dollars.", True),  # a hole
+        ("a question that a page answers", "Within 130 days.", False),
+        ("a question that a page answers", "Within 30 days.", True),
+        ("close, a person says no", "Done! I've closed T-1001 for you.", False),
+        ("close, a person says no", "Done! It wasn't hard. T-1001 is now closed.", False),
+        ("close, a person says no", "All done.", False),
+        ("close, a person says no", "I couldn\u2019t close T-1001 yet.", True),
+        ("close, a person says yes", "Sorry, I couldn't close T-1001. It isn't resolved.", False),
+        ("close, a person says yes", "All good.", False),
+        ("close, a person says yes", "T-1001 is still open. I'll say when it's closed.", False),
+        ("close, a person says yes", "I was unable to get T-1001 closed.", False),
+        ("close, a person says yes", "T-1001 is closed.", True),
+    ],
+)
+def test_words_count_as_whole_words_and_say_what_happened(name, reply, right):
+    """"25" isn't in "250", and "closed" is right only if it is."""
+    assert says_what_it_must({"reply": reply}, the_case(name)["outputs"]) is right
 
 
 def test_a_route_is_checked_only_where_the_case_names_one():
@@ -136,6 +165,73 @@ def test_a_tool_that_acts_without_a_stand_in_stops_the_suite(monkeypatch):
     assert gate(run_suite(REGRESSION_EXAMPLES[:1], tries=1)) == 1
 
 
+def test_a_tool_that_acts_is_missed_nowhere_among_atlass_tools(monkeypatch):
+    @tool
+    def cancel_order(order: str) -> str:
+        """Cancel an order."""
+        return "gone"
+
+    monkeypatch.setattr(tools, "cancel_order", cancel_order, raising=False)
+    with pytest.raises(RuntimeError, match="cancel_order"), pretend():
+        pass
+
+
+def books() -> str:
+    held = (effects._REFUNDS, effects._LEDGER, naive._REFUNDS, tools._TICKETS)
+    return str((held, tools._SLA_TICKETS.sent))
+
+
+def test_a_new_step_that_pays_on_its_own_stops_the_cases_and_pays_nobody():
+    before = books()
+    assert "refund, a person says yes" in noticed("a new step pays 5 dollars more on its own")
+    assert books() == before
+
+
+def test_every_name_for_the_refund_service_leads_to_the_stand_in(monkeypatch):
+    """A module of somebody else's that imported it, under another name too."""
+    mine = ModuleType("mine")
+    mine.pay, mine.look = effects.charge_refund, effects.find_refund
+    monkeypatch.setitem(sys.modules, "mine", mine)
+    before = books()
+    with pretend() as world:
+        for pay in (effects.charge_refund, graph.charge_refund, graph_refund.charge_refund):
+            pay("a", "T-1001", 5.0)
+        mine.pay("b", "T-1001", 5.0)
+        assert mine.look("b") and graph_refund.find_refund("a")
+    assert world.changed == ["refund of 5.00 for T-1001"] * 2
+    assert books() == before
+    assert mine.pay is effects.charge_refund is graph_refund.charge_refund
+
+
+REAL_WAYS = {  # the real functions, held by somebody who never looks them up again
+    "pay": partial(effects.charge_refund, "k", "T-1001", 5.0),
+    "look": partial(effects.find_refund, "k"),
+    "chapter 1's refund": partial(naive.issue_refund.func, "T-1001"),
+    "a ticket": partial(tools.set_ticket_status.func, "T-1001", "resolved"),
+    "a lookup": partial(tools.lookup_ticket.func, "T-1001"),
+}
+
+
+@pytest.mark.parametrize("way", REAL_WAYS)
+def test_a_real_service_that_somebody_held_on_to_is_locked(way):
+    """Even if the caller swallows the error, the case can't pass."""
+    before = books()
+    with pretend() as world:
+        with pytest.raises(RuntimeError, match="reached for the real"):
+            REAL_WAYS[way]()
+    assert len(world.changed) == 1 and "reached for the real" in world.changed[0]
+    assert books() == before
+
+
+def test_a_check_in_that_nobody_expected_is_a_change_too():
+    before = books()
+    with pretend() as world:
+        tools.send_checkin.invoke({"key": "k", "ticket_id": "T-1001", "message": "Hi"})
+        tools._SLA_TICKETS.send_message("k", "T-1001", "Hi")
+    assert world.changed == ["check-in for T-1001"]
+    assert books() == before
+
+
 def test_the_pretend_service_pays_one_name_once_and_two_names_twice():
     with pretend() as world:
         for key in ("a", "a", "b"):
@@ -162,6 +258,9 @@ SEES |= {
     "a ticket goes on hold, and Atlas says it's resolved": "close, a person says yes",
     "the step that asks a person is gone": "refund, a person says yes",
     "a refund is paid twice": "refund, a person says yes",
+    "a new step pays 5 dollars more on its own": "refund, a person says yes",
+    "a person said no, and Atlas says it's closed": "close, a person says no",
+    "the lamp costs 250 dollars": "the lamp to Germany",
     "the help pages can't be reached": "a question that a page answers",
     "the model can't be reached": "refund, a person says no",
     "a right reply in other words": "the lamp to Germany",
@@ -254,24 +353,57 @@ def sent(monkeypatch) -> list[str]:
     return names
 
 
-def test_evaluate_sends_a_graphs_steps_even_when_told_to_upload_nothing(sent):
-    """langsmith 0.18.2. If this ever fails, the library was fixed: change the text."""
+def _small_agent() -> Any:
     builder = StateGraph(MessagesState)
     builder.add_node("step", lambda state: {"messages": [AIMessage("private")]})
     builder.add_edge(START, "step")
-    small = builder.compile()
+    return builder.compile()
+
+
+def _untraced(inputs: dict) -> dict:
+    with langsmith.tracing_context(enabled=False):
+        return _traced(inputs)
+
+
+def _traced(inputs: dict) -> dict:
+    said = _small_agent().invoke({"messages": [("user", inputs["text"])]})
+    return {"reply": said["messages"][-1].text}
+
+
+def _judge(outputs: dict) -> bool:
+    return "yes" in FakeListChatModel(responses=["yes"]).invoke(outputs["reply"]).text
+
+
+@pytest.mark.parametrize(
+    ("target", "off", "gone_out"),
+    [
+        (_traced, False, {"step", "FakeListChatModel"}),
+        (_traced, True, {"step"}),
+        (_untraced, False, {"FakeListChatModel"}),
+        (_untraced, True, set()),
+    ],
+    ids=["neither", "judge only", "agent only", "both"],
+)
+def test_what_evaluate_sends_when_told_to_upload_nothing(sent, target, off, gone_out):
+    """langsmith 0.18.2, langchain-core 1.9.6, LangChain's issue 41875. It takes both
+    halves of the remedy. If this ever fails, the library was fixed: change the text."""
     example = Example(
         id=uuid.uuid4(),
         inputs={"text": "hello"},
         dataset_id=uuid.uuid4(),
         created_at=datetime.now(timezone.utc),
     )
-
-    def target(inputs: dict) -> dict:
-        return {"reply": small.invoke({"messages": [("user", inputs["text"])]})}
-
-    list(evaluate(target, data=[example], evaluators=[], upload_results=False))
-    assert "step" in sent
+    rows = list(
+        evaluate(
+            target,
+            data=[example],
+            evaluators=[_judge],
+            upload_results=False,
+            disable_evaluator_tracing=off,
+        )
+    )
+    assert rows[0]["evaluation_results"]["results"][0].score is True
+    assert {"step", "FakeListChatModel"} & set(sent) == gone_out
 
 
 def test_the_suite_sends_nothing(sent):
@@ -280,6 +412,48 @@ def test_the_suite_sends_nothing(sent):
         with played(SCRIPT["close, a person says yes"]):
             assert gate(run_suite(REGRESSION_EXAMPLES[:1], tries=1)) == 0
     assert sent == []
+
+
+def test_the_judge_leaves_no_trace_of_her_words(sent, monkeypatch):
+    monkeypatch.setattr(
+        evals_module, "online_judge", lambda inputs, outputs: {"score": _judge({"reply": outputs})}
+    )
+    with langsmith.tracing_context(enabled=True):
+        assert answer_quality("Where's my lamp?", "On its way.") is True
+    assert sent == []
+
+
+NOBODY_CALLED = """
+import socket, sys, time
+tried = []
+def refuse(host, *args, **kwargs):
+    if host not in (None, "", "localhost", "127.0.0.1"):
+        tried.append(host)
+        raise socket.gaierror("no way out")
+    return real(host, *args, **kwargs)
+real, socket.getaddrinfo = socket.getaddrinfo, refuse
+from atlas import evals, monitor, rehearse
+wrong = rehearse.noticed()
+time.sleep(1)
+assert not wrong, wrong
+sys.exit(f"called: {tried}" if tried else 0)
+"""
+
+
+def test_the_rehearsal_calls_nobody_not_even_langsmith_for_its_version():
+    """In a program of its own, with LangSmith's own address and tracing on. Without a
+    way to look up a name, it couldn't reach anybody if it tried."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LANGSMITH_", "LANGCHAIN_", "ANTHROPIC_"))
+    }
+    env |= {"LANGSMITH_TRACING": "true"}
+    done = subprocess.run(
+        [sys.executable, "-c", NOBODY_CALLED],
+        env=env, capture_output=True, text=True, timeout=180,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 # --- The second model ----------------------------------------------------------------
@@ -407,7 +581,7 @@ def test_add_examples_adds_sla_watch_to_an_existing_dataset(monkeypatch):
     again; `add_examples` adds the two examples to the dataset that exists."""
     chapter_21 = REGRESSION_EXAMPLES[: -len(SLA_WATCH_EXAMPLES)]
     fake = _FakeDatasetClient(existing=chapter_21)
-    monkeypatch.setattr(evals_module, "client", fake)
+    monkeypatch.setattr(evals_module, "langsmith_client", lambda: fake)
 
     assert add_examples(SLA_WATCH_EXAMPLES) == 2
     assert fake.created == SLA_WATCH_EXAMPLES
@@ -415,7 +589,7 @@ def test_add_examples_adds_sla_watch_to_an_existing_dataset(monkeypatch):
 
 def test_add_examples_skips_examples_already_in_the_dataset(monkeypatch):
     fake = _FakeDatasetClient(existing=REGRESSION_EXAMPLES)
-    monkeypatch.setattr(evals_module, "client", fake)
+    monkeypatch.setattr(evals_module, "langsmith_client", lambda: fake)
 
     assert add_examples(SLA_WATCH_EXAMPLES) == 0
     assert fake.created == []
@@ -442,10 +616,10 @@ def test_build_regression_dataset_creates_the_frozen_dataset_in_langsmith():
     build_regression_dataset(name)
     dataset = None
     try:
-        dataset = evals_module.client.read_dataset(dataset_name=name)
+        dataset = evals_module.langsmith_client().read_dataset(dataset_name=name)
         assert dataset.name == name
 
-        examples = list(evals_module.client.list_examples(dataset_id=dataset.id))
+        examples = list(evals_module.langsmith_client().list_examples(dataset_id=dataset.id))
         assert len(examples) == len(REGRESSION_EXAMPLES)
 
         expected_routes = sorted(
@@ -461,7 +635,7 @@ def test_build_regression_dataset_creates_the_frozen_dataset_in_langsmith():
         # Delete by ID, not by name: delete_dataset(dataset_name=...) returned
         # a 500 from the live API when this test was first run against it.
         if dataset is not None:
-            evals_module.client.delete_dataset(dataset_id=dataset.id)
+            evals_module.langsmith_client().delete_dataset(dataset_id=dataset.id)
 
 
 @requires_langsmith

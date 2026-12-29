@@ -1,8 +1,7 @@
 """Keep the suite offline.
 
-Several modules build a LangSmith `Client` at import (`atlas/monitor.py`'s
-`client = Client()`), and a `Client` starts a
-background thread that fetches `/info` from its endpoint. Without this file
+A LangSmith `Client` starts a background thread that fetches `/info` from its endpoint
+as soon as it's built, and `atlas/tracing.py` and LangSmith's own `evaluate` build one. Without this file
 that request goes to the hosted LangSmith API on every test run.
 
 This file runs before any test module is imported, which matters: the
