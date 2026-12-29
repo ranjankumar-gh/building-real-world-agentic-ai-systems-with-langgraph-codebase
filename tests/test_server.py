@@ -115,3 +115,20 @@ def test_the_served_resolve_node_is_async():
     so its middleware run their async hooks on the server's loop."""
     node = server.resolve.builder.nodes["answer"].runnable
     assert inspect.iscoroutinefunction(node.afunc)
+
+
+def test_a_server_that_traces_masks_what_it_sends(monkeypatch):
+    """LangSmith is switched on by a variable, and that brings no mask along."""
+    import importlib
+
+    import langsmith as ls
+
+    from atlas import tracing
+
+    installed: list[int] = []
+    monkeypatch.setattr(tracing, "install_trace_client", lambda: installed.append(1))
+    importlib.reload(server)
+    assert installed == []
+    monkeypatch.setattr(ls.utils, "tracing_is_enabled", lambda: True)
+    importlib.reload(server)
+    assert installed == [1]

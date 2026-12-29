@@ -26,6 +26,13 @@ gate refuses every tool call (Chapter 23).
 `atlas/deploy/schedule.py`'s cron has a graph to run: input
 `{"sample_rate": float}`.
 
+The server traces when a variable says so, and Chapter 20's mask isn't part of that, so
+this module installs it. Checked on langgraph-api 0.17.10, against a stand-in for
+LangSmith on this machine: without it, an email address left the server 11 times for one
+message, and with it, not once. What the server doesn't do, in `atlas/serve.py` and not
+here: it knows no owner of a conversation (`start`), and a message that comes while a
+person is deciding drops the question, where `hear` adds it to the slip.
+
 Chapter 27 adds a fourth served graph, `sla_watch` (`"sla-watch"` in
 `langgraph.json`): `atlas/sla_watch.py`'s SLA Watch, compiled the same way,
 with neither a checkpointer nor a store, and with the served gate, whose
@@ -34,6 +41,7 @@ approver is the run's authenticated identity. Its cron sends `{}`."""
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
 
+import langsmith as ls
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.pregel import Pregel
@@ -45,6 +53,10 @@ from atlas.resolve import _agent_turn, mount_resolve_agent, reference_text
 from atlas.security import AtlasContext
 from atlas.sla_watch import build_served_sla_watch
 from atlas.state import AtlasState
+from atlas.tracing import install_trace_client
+
+if ls.utils.tracing_is_enabled():  # a variable turns it on, and brings no mask along
+    install_trace_client()
 
 
 def _served_input(state: AtlasState, runtime: Runtime) -> tuple[dict, AtlasContext]:
