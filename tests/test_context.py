@@ -135,18 +135,27 @@ def test_select_docs_keeps_the_highest_scored_docs_first():
     assert [d["id"] for d in kept] == ["2", "3", "1"]
 
 
-def test_select_docs_skips_a_doc_that_does_not_fit_and_keeps_a_smaller_one():
-    """`select_docs` walks the sorted-by-score list and `continue`s past a
-    doc that would blow the slice, so a smaller, lower-ranked doc that still
-    fits is kept rather than lost behind it."""
+def test_a_worse_article_never_stands_in_for_a_best_one_that_cannot_fit():
     docs = [
-        {"id": "big", "text": "word " * 200, "score": 0.9},  # far over budget
         {"id": "small", "text": "brief", "score": 0.1},  # fits on its own
+        {"id": "big", "text": "word " * 200, "score": 0.9},  # far over budget
+    ]
+
+    assert select_docs(docs, max_tokens=20) == []
+
+
+def test_select_docs_skips_a_lower_ranked_doc_that_does_not_fit():
+    """Only the best article decides. Behind it, one that would blow the slice
+    is skipped, and a smaller one further down is still kept."""
+    docs = [
+        {"id": "best", "text": "brief", "score": 0.9},
+        {"id": "big", "text": "word " * 200, "score": 0.5},
+        {"id": "small", "text": "short", "score": 0.1},
     ]
 
     kept = select_docs(docs, max_tokens=20)
 
-    assert [d["id"] for d in kept] == ["small"]
+    assert [d["id"] for d in kept] == ["best", "small"]
 
 
 def test_select_docs_on_empty_input_returns_empty():

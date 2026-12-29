@@ -337,13 +337,15 @@ def test_an_article_larger_than_the_slice_retries_then_escalates(monkeypatch):
     is dropped by `select_docs` in `retrieve`, so the list
     `route_after_retrieve` reads is empty. That is Chapter 6's "nothing
     usable" path: retry up to the cap, then escalate. The run never reaches
-    `answer`, so the customer never gets a reply that found nothing."""
+    `answer`, so the customer never gets a reply that found nothing, nor one
+    from the worse article that would have fit."""
     huge = {"id": "kb:huge", "text": "x" * 12000, "score": 1.0}  # ~3,000 tokens
+    worse = {"id": "kb:worse", "text": "Close, but no.", "score": 0.2}
     calls: list[str] = []
 
     def _huge_kb(messages):
         calls.append("search")
-        return [huge]
+        return [worse, huge]
 
     def _no_answer(*args, **kwargs):
         raise AssertionError("answer must not compose a reply")

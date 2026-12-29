@@ -22,8 +22,9 @@ would change the saved conversation. The system prompt and the tool definitions 
 outside `request.messages`, so they are neither trimmed nor counted.
 
 `select_docs` picks the articles. `retrieve` calls it before `route_after_retrieve`
-reads the list, so an article larger than the whole slice can leave the list empty, and
-then a person gets the question. The log is the only place that says why.
+reads the list. If the best article is larger than the whole slice, the list is empty,
+even when a worse article would fit, and then a person gets the question unless another
+search finds a best article that fits. The log is the only place that says why.
 """
 
 import logging
@@ -139,12 +140,15 @@ class ContextBudget(AgentMiddleware):
 
 
 def select_docs(docs: list[Doc], max_tokens: int) -> list[Doc]:
-    """The best-scored articles that fit. One that can never fit is logged."""
+    """The best-scored articles that fit. One that can never fit is logged, and if
+    that's the best one, nothing is kept: a worse article must not answer for it."""
     kept, used = [], 0
-    for doc in sorted(docs, key=lambda d: d["score"], reverse=True):
+    for rank, doc in enumerate(sorted(docs, key=lambda d: d["score"], reverse=True)):
         cost = count_tokens_approximately([HumanMessage(doc["text"])])
         if cost > max_tokens:
             log.warning("article %s: %d tokens, slice %d", doc["id"], cost, max_tokens)
+            if rank == 0:
+                return []
         if used + cost <= max_tokens:
             kept.append(doc)
             used += cost

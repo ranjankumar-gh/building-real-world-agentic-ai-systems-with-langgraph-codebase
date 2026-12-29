@@ -104,8 +104,8 @@ customer to a person.
 (`triage_with_command` takes the same view.) `retrieve` passes the search
 results through `select_docs` with `BUDGET.retrieved` before it writes
 `retrieved`, so the best-scored documents that fit the slice are all that
-`route_after_retrieve` and `answer` ever see. An article larger than the
-whole slice leaves the list empty, which is Chapter 6's "nothing usable"
+`route_after_retrieve` and `answer` ever see. A best article larger than the
+whole slice leaves the list empty, even if a worse one would fit, which is Chapter 6's "nothing usable"
 path: retry, then escalate - never a reply that found nothing. The log names
 the article. Because the
 cap lives in `retrieve`, `retrieved` is capped whatever node is mounted at
@@ -306,7 +306,7 @@ def retrieve(state: AtlasState) -> dict:
     `retrieve_attempts` so `route_after_retrieve` can cap the retry loop.
 
     Chapter 12 caps the results to the retrieved slice here, before routing:
-    an article too large for the slice leaves nothing usable, and the bounded
+    a best article too large for the slice leaves nothing usable, and the bounded
     retry and escalation handle it like any other empty search.
 
     v1.3: each pass sends a different search (`atlas/queries.py`), because the
