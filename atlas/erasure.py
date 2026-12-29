@@ -41,6 +41,7 @@ from langgraph.store.base import BaseStore, Item
 from atlas.audit import audit_ns
 from atlas.containment import revocation_ns
 from atlas.memory import SAFE_ID
+from atlas.reflect import cancel_jobs
 
 T = TypeVar("T")
 
@@ -118,6 +119,7 @@ def erase_customer(
     if not SAFE_ID.fullmatch(customer_id):  # a "%" or "_" would widen the match
         raise ValueError(f"unsafe customer id: {customer_id!r}")
     report = ErasureReport(customer_id=customer_id)
+    cancel_jobs(store, customer_id)  # first: a late job must not write notes again
 
     namespaces = _every(
         lambda offset: store.list_namespaces(

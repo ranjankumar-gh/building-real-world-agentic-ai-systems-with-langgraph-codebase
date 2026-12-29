@@ -11,19 +11,10 @@ external-service exception, same shape as tests/test_run.py's
 `ATLAS_POSTGRES_TEST_DSN` guard. It is skip-guarded below and not required
 for the rest of the suite to pass.
 
-Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", adds
-the extraction/compaction/reflection pipeline: `CustomerFact`/`Extraction`
-(the extraction schema), `extractor` (the structured-output agent),
-`compact` (reconcile candidates against the store - one current value per
-key), `reflect` (extract then compact), and `build_langmem_pipeline` (the
-LangMem drop-in). The `compact`/`reflect` tests below monkeypatch
-`extractor.invoke` - same no-live-API-key convention as
-tests/test_triage.py's `classify` tests - so no live model call happens.
-`build_langmem_pipeline` IS constructed for real (no live model call is
-needed to build a `MemoryStoreManager`/`ReflectionExecutor`, only to run
-one), but `ReflectionExecutor.__init__` starts a live, non-daemon worker
-thread immediately - the test calls `.shutdown()` in a `finally` so the
-pytest process doesn't hang waiting on that thread.
+Chapter 14's own pipeline is tested in tests/test_reflect.py. Here is only
+`build_langmem_pipeline`, LangMem's way to do the same job. It's constructed for
+real, with no model call, but `ReflectionExecutor.__init__` starts a live,
+non-daemon worker thread, so each test calls `.shutdown()` in a `finally`.
 
 The 12-vs-123 tests cover the namespace-prefix leak PostgresStore had through
 langgraph-checkpoint-postgres 3.1.0. No Postgres is needed for the default
@@ -58,18 +49,13 @@ from pydantic import ValidationError
 
 from atlas import memory as memory_module
 from atlas.memory import (
-    CustomerFact,
-    Extraction,
     build_dev_store,
     build_langmem_pipeline,
     build_prod_store,
-    compact,
     contact_wishes,
-    extractor,
     load_notes,
     load_wishes,
     profile_ns,
-    reflect,
     relevant_memories,
     save_wishes,
     submit_langmem_reflection,
@@ -169,6 +155,9 @@ class LikePrefixStore:
 
     def put(self, namespace: tuple[str, ...], key: str, value: dict) -> None:
         self.inner.put(namespace, key, value)
+
+    def get(self, namespace: tuple[str, ...], key: str):
+        return self.inner.get(namespace, key)
 
     def search(self, namespace_prefix: tuple[str, ...], *, query=None, limit=10):
         pattern = f"{_namespace_to_text(namespace_prefix)}%"
@@ -494,212 +483,6 @@ def test_a_node_reaches_the_store_through_runtime_store():
     item = runtime.store.get(profile_ns("cust-1"), "plan")
 
     assert item.value == {"tier": "enterprise"}
-
-
-def test_customer_fact_rejects_a_kind_outside_the_literal():
-    with pytest.raises(ValidationError):
-        CustomerFact(key="contact_preference", value="email", kind="mood", source_turn=0)
-
-
-def test_extraction_defaults_to_no_facts():
-    """"If nothing durable was said, return no facts" - the container's
-    default, not an error, for an empty extraction."""
-    assert Extraction().facts == []
-
-
-def test_extractor_is_built_tool_free():
-    """Extraction decides what to remember; it does not act - same
-    tool-free shape as atlas/triage.py's triage_agent, and for the same
-    reason (sidesteps the response_format-plus-tools sharp edge)."""
-    assert hasattr(extractor, "invoke")
-
-
-def test_compact_inserts_a_new_candidate_fact():
-    store = build_dev_store()
-    fact = CustomerFact(
-        key="contact_preference", value="email", kind="preference", source_turn=1
-    )
-
-    compact(store, "cust-1", [fact])
-
-    item = store.get(profile_ns("cust-1"), "contact_preference")
-    assert item.value == fact.model_dump()
-
-
-def test_compact_skips_an_exact_duplicate():
-    """A candidate with the same key AND the same value is a no-op, not a
-    rewrite - `store.put` must not be called again for it. `InMemoryStore`
-    doesn't allow patching `.put` on the instance (it's read-only), so this
-    wraps a real dev store in a thin counting proxy that only tracks calls
-    - `compact` never sees the difference, since it only calls `.get`/
-    `.put`."""
-
-    class CountingStoreProxy:
-        def __init__(self, inner):
-            self._inner = inner
-            self.put_calls = 0
-
-        def get(self, *args, **kwargs):
-            return self._inner.get(*args, **kwargs)
-
-        def put(self, *args, **kwargs):
-            self.put_calls += 1
-            return self._inner.put(*args, **kwargs)
-
-    store = CountingStoreProxy(build_dev_store())
-    fact = CustomerFact(
-        key="contact_preference", value="email", kind="preference", source_turn=1
-    )
-    compact(store, "cust-1", [fact])
-    assert store.put_calls == 1
-
-    compact(store, "cust-1", [fact])  # identical candidate again
-    assert store.put_calls == 1  # unchanged - the duplicate was skipped
-
-
-def test_compact_reconciles_a_contradiction_to_one_current_value():
-    """Exercise 1: three conflicting `contact_preference` facts, written on
-    three different "days" - compact must collapse them to exactly one
-    current value, keyed by `fact.key`, not an append-only log."""
-    store = build_dev_store()
-    ns = profile_ns("cust-1")  # the same profile recall reads
-
-    for value in ("prefers email", "prefers phone", "no strong preference"):
-        fact = CustomerFact(
-            key="contact_preference", value=value, kind="preference", source_turn=1
-        )
-        compact(store, "cust-1", [fact])
-
-    results = store.search(ns)
-    assert len(results) == 1
-    assert results[0].value["value"] == "no strong preference"
-
-
-def _fake_extraction(monkeypatch, *facts: CustomerFact) -> None:
-    monkeypatch.setattr(
-        memory_module.extractor,
-        "invoke",
-        lambda payload: {"structured_response": Extraction(facts=list(facts))},
-    )
-
-
-def test_reflect_extracts_then_compacts(monkeypatch):
-    """`reflect` is the full pass - extract, check, compact - and this is the
-    seam a background task/queue calls off the hot path. Monkeypatching
-    `extractor.invoke` keeps the assertion on reflect's own wiring, not on
-    a live model call."""
-    _fake_extraction(
-        monkeypatch,
-        CustomerFact(
-            key="contact_preference", value="prefers email",
-            kind="preference", source_turn=0,
-        ),
-    )
-
-    store = build_dev_store()
-    reflect(store, "cust-1", [HumanMessage("I prefer email.")])
-
-    item = store.get(profile_ns("cust-1"), "contact_preference")
-    assert item.value["value"] == "prefers email"
-
-
-def test_reflect_numbers_the_messages_and_the_check_uses_those_numbers(
-    monkeypatch,
-):
-    """The extractor sees each message prefixed with its [n] number, so
-    source_turn names a visible index rather than a position the model has
-    to count. Each line also names who wrote it ("customer" or "Atlas"),
-    matching the chapter's extraction figure. This stand-in extractor cites
-    whatever number it sees in front of each line: the customer's preference survives, and the fact lifted
-    from Atlas's reply is dropped."""
-    seen = {}
-
-    def extract_by_visible_number(payload: dict) -> dict:
-        seen["contents"] = [m.content for m in payload["messages"]]
-        facts = []
-        for m in payload["messages"]:
-            n = int(m.content[1 : m.content.index("]")])
-            if "email" in m.content:
-                facts.append(CustomerFact(
-                    key="contact_preference", value="prefers email",
-                    kind="preference", source_turn=n,
-                ))
-            if "legacy plan" in m.content:
-                facts.append(CustomerFact(
-                    key="plan", value="legacy plan", kind="account", source_turn=n,
-                ))
-        return {"structured_response": Extraction(facts=facts)}
-
-    monkeypatch.setattr(memory_module.extractor, "invoke", extract_by_visible_number)
-    messages = [
-        HumanMessage("Hi, quick question."),
-        AIMessage("Sure. You're on the legacy plan."),
-        HumanMessage("Please email me rather than calling."),
-    ]
-
-    store = build_dev_store()
-    reflect(store, "cust-1", messages)
-
-    assert seen["contents"] == [
-        "[0] customer: Hi, quick question.",
-        "[1] Atlas: Sure. You're on the legacy plan.",
-        "[2] customer: Please email me rather than calling.",
-    ]
-    assert messages[0].content == "Hi, quick question."  # originals untouched
-    kept = {item.key for item in store.search(profile_ns("cust-1"))}
-    assert kept == {"contact_preference"}
-
-
-def test_reflect_drops_a_fact_whose_source_turn_is_not_a_real_customer_turn(
-    monkeypatch,
-):
-    """Gate decision 4: the hallucinated "legacy plan". A fact citing the
-    assistant's message, or an index past the end of the conversation, is
-    dropped before compaction; the fact citing the customer's turn is kept."""
-    _fake_extraction(
-        monkeypatch,
-        CustomerFact(
-            key="contact_preference", value="prefers email",
-            kind="preference", source_turn=0,
-        ),
-        CustomerFact(key="plan", value="legacy plan", kind="account", source_turn=1),
-        CustomerFact(key="region", value="EU", kind="account", source_turn=7),
-        CustomerFact(key="tier", value="gold", kind="account", source_turn=-1),
-    )
-    messages = [
-        HumanMessage("Please email me rather than calling."),
-        AIMessage("Noted. You're on the legacy plan, so email works."),
-    ]
-
-    store = build_dev_store()
-    reflect(store, "cust-1", messages)
-
-    kept = {item.key for item in store.search(profile_ns("cust-1"))}
-    assert kept == {"contact_preference"}
-
-
-def test_reflected_facts_reach_the_next_thread_through_recall(monkeypatch):
-    """compact writes into the profile namespace, so Chapter 13's `recall`
-    loads an extracted fact on the customer's next thread unchanged."""
-    from atlas.graph import recall
-
-    _fake_extraction(
-        monkeypatch,
-        CustomerFact(
-            key="contact_preference", value="prefers email",
-            kind="preference", source_turn=0,
-        ),
-    )
-    store = build_dev_store()
-    reflect(store, "cust-1", [HumanMessage("Email me, please.")])
-
-    state = {
-        "messages": [HumanMessage("New question")],
-        "ticket": {"id": "T-2", "customer_id": "cust-1"},
-    }
-    delta = recall(state, Runtime(store=store))
-
-    assert delta == {"customer_profile": {"contact_preference": "prefers email"}}
 
 
 def test_build_langmem_pipeline_constructs_a_manager_and_a_reflection_executor():

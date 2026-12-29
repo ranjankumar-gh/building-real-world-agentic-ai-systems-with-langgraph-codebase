@@ -9,14 +9,13 @@ it, and Atlas's main workflow (`atlas/graph.py`) stays a `StateGraph`
 throughout the book, for the reasons the appendix's "When imperative reads
 cleaner" section argues: the moment routing itself needs to be reviewable,
 not just the work being done, `StateGraph` wins. (Chapter 14's `reflect`, in
-`atlas/memory.py`, is neither: a plain function that `atlas/run.py` runs on
-a thread pool after the turn.)
+`atlas/reflect.py`, is neither: a plain function that a scheduler runs once
+a conversation has gone quiet.)
 
 `collect_facts` mirrors the appendix's first listing - an `@entrypoint` that
 folds per-turn extraction (`@task`) into a running list of facts. It is an
 illustration, not Chapter 14's `reflect`: that makes one extractor call over
-the whole numbered transcript and then compacts, so it keeps one current
-value per key; this one grows its list on every call. `previous` is the last
+the whole conversation and keeps one note of each kind; this one grows its list on every call. `previous` is the last
 invocation's return value on the same `thread_id`, available only with a
 checkpointer: the functional API's form of the state a thread carries
 between turns (Chapter 9). The resumption boundary is the task: each
@@ -35,8 +34,8 @@ styles.
 
 `extractor`/`judge_model` are local, deterministic stand-ins for model
 calls, so this module's tests need no live model access, per the book's
-local-only promise. They are not Chapter 14's extractor, which takes a full
-message list and returns structured output.
+local-only promise. They are not Chapter 14's extractor, which takes a whole
+conversation and returns structured output.
 """
 
 from __future__ import annotations

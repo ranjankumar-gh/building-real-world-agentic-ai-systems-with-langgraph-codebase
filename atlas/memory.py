@@ -40,27 +40,16 @@ allows, or from the ticket at hand, is left out. The question that `remember`
 stores is masked and cut to one line (`as_note`), because notes outlive the
 conversation and come back in later ones.
 
-Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", turns
-the store into a memory that learns. `CustomerFact`/`Extraction` and
-`extractor` are the structured-output extraction step (Chapter 7's
-`response_format` pattern, same shape as `atlas/triage.py`'s
-`triage_agent`) - candidate facts, never trusted until checked and
-reconciled. `reflect` hands the extractor numbered copies of the messages
-that also name who wrote each one (`[0] customer: ...`, `[1] Atlas: ...`),
-so the model cites a number it can see and knows whose words it is
-reading. It then drops any candidate whose `source_turn` does not
-point at a real customer turn of the conversation, then hands the rest to
-`compact`, which reconciles them by `fact.key`: an identical value is
-skipped, anything else overwrites, so the profile holds one current value
-per key. `compact` writes into the same `profile_ns` namespace `remember`
-writes, so `recall` surfaces extracted facts on the customer's next thread
-with no change. `reflect` runs AFTER the response returns, never on the
-hot path: atlas/run.py's `run_and_reflect` submits it to a one-worker pool.
+Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", lets a model
+suggest notes after a conversation. That's in atlas/reflect.py. Its notes go into the
+same `profile_ns`, so `recall` loads them. `relevant_memories` gets one of them by
+name, `contact_preference`, because a wish has to count even when the search ranks it
+out, or fails.
 
-`build_langmem_pipeline` is the "build vs. adopt" section's drop-in:
-`create_memory_store_manager` plus `ReflectionExecutor`. LangMem stores
+`build_langmem_pipeline` is LangMem's way to do the same job, for comparison. Atlas
+doesn't use it. `create_memory_store_manager` plus `ReflectionExecutor`: LangMem stores
 memories in its own format (`{"kind", "content"}` under random ids) and
-cannot read the facts `compact` writes, so it gets its own namespace,
+cannot read Atlas's notes, so it gets its own namespace,
 `("customer", "{customer_id}", "langmem")`, filled from the `configurable`
 dict passed to `submit` (`submit_langmem_reflection`). LangMem is a `0.0.x`
 package (pinned exactly in `pyproject.toml`), isolated behind these two
@@ -71,27 +60,24 @@ test that builds one) must call `.shutdown()` when done, or the process
 never exits.
 """
 
+import logging
 import re
 import typing
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
-from langchain.agents import create_agent
-from langchain.agents.structured_output import ProviderStrategy
-from langchain_core.messages import AnyMessage
 from langgraph.store.base import BaseStore, IndexConfig, Item
 from langgraph.store.memory import InMemoryStore
-from pydantic import BaseModel, Field
 
 from atlas.middleware import redact_email
-from atlas.tools import text_of
 
 if typing.TYPE_CHECKING:  # annotations only: langmem stays a lazy import
     from langmem.knowledge.extraction import MemoryStoreManager
     from langmem.reflection import LocalReflectionExecutor
+
+log = logging.getLogger(__name__)
 
 DB_URI = "postgresql://atlas:atlas@localhost:5432/atlas"  # same DSN as Chapter 9
 
@@ -112,19 +98,28 @@ def relevant_memories(
     store: BaseStore, customer_id: str, question: str, limit: int = 5
 ) -> list[Item]:
     """The profile entries most relevant to the question, from this
-    customer's namespace and no other."""
+    customer's namespace and no other. What a model picked up about being contacted
+    comes first and by name, even if the search fails."""
     ns = profile_ns(customer_id)
-    hits = store.search(
-        ns,                      # the full namespace, never ("customer", id)
-        query=question,          # ranked by similarity when an index is configured
-        limit=limit * 4,         # over-fetch: the filter below may drop some
-    )
-    own = [item for item in hits if item.namespace == ns]   # exact match only
-    return own[:limit]           # the profile's own cap on what enters the prompt
+    named = [item for item in [store.get(ns, "contact_preference")] if item]
+    try:
+        hits = store.search(
+            ns,                  # the full namespace, never ("customer", id)
+            query=question,      # ranked by similarity when an index is configured
+            limit=limit * 4,     # over-fetch: the filter below may drop some
+        )
+    except Exception:
+        if not named:
+            raise
+        log.exception("the search for notes failed")
+        hits = []
+    own = [i for i in hits if i.namespace == ns and i.key != "contact_preference"]
+    return [*named, *own][:limit]  # the profile's own cap on what enters the prompt
 
 
 LONGEST_NOTE = 200  # characters
-KEEP_FOR = {"last_issue": timedelta(days=30)}  # a key not listed has no end date
+# A key that isn't listed has no end date
+KEEP_FOR = {"last_issue": timedelta(days=30), "system": timedelta(days=365)}
 
 CHANNELS = {
     "contact_call": r"(?:call|phone?|ring)(?:ing)?",
@@ -180,8 +175,11 @@ def contact_wishes(text: str) -> dict[str, str]:
 
 
 def still_good(item: Item) -> bool:
-    limit = KEEP_FOR.get(item.key)
-    return limit is None or datetime.now(UTC) - item.updated_at <= limit
+    """A note from atlas/reflect.py counts from the day it was said. It may have been
+    written later, and a write moves `updated_at`."""
+    limit, said_on = KEEP_FOR.get(item.key), item.value.get("said_on")
+    since = datetime.fromisoformat(said_on) if said_on else item.updated_at
+    return limit is None or datetime.now(UTC) - since <= limit
 
 
 def save_wishes(
@@ -250,80 +248,12 @@ def build_prod_store(db_uri: str = DB_URI) -> Iterator[BaseStore]:
         yield store      # compile the graph with store=store
 
 
-class CustomerFact(BaseModel):
-    """One durable, atomic fact about a customer, tied to its source.
-    Chapter 14: the extraction step's output shape - a candidate, never
-    trusted until `compact` reconciles it against the store."""
-
-    key: str = Field(description="Stable slug, e.g. 'contact_preference'.")
-    value: str = Field(description="The fact, stated plainly.")
-    kind: Literal["preference", "account", "issue"]
-    source_turn: int = Field(description="The [n] number of its message.")
-
-
-class Extraction(BaseModel):
-    """Container so the schema is a single model, not a bare list.
-    A bare-list response_format is provider-dependent."""
-
-    facts: list[CustomerFact] = Field(default_factory=list)
-
-
-# Extraction decides what to remember; it does not act, so it has no tools.
-extractor = create_agent(
-    model="claude-sonnet-5",
-    tools=[],
-    response_format=ProviderStrategy(Extraction),
-    system_prompt=(
-        "Extract only facts the customer explicitly stated. Do not infer or "
-        "guess. If nothing durable was said, return no facts. Each message "
-        "starts with its number in brackets, then who wrote it; set "
-        "source_turn to that number."
-    ),
-)
-
-
-def compact(
-    store: BaseStore, customer_id: str, candidates: list[CustomerFact]
-) -> None:
-    """Reconcile candidates against stored facts: one current value per key,
-    not an append-only log."""
-    ns = profile_ns(customer_id)        # the profile recall already reads
-    for fact in candidates:
-        existing = store.get(ns, fact.key)
-        if existing and existing.value["value"] == fact.value:
-            continue                                   # duplicate - skip
-        store.put(ns, fact.key, fact.model_dump())     # insert or overwrite
-
-
-def _speaker(message: AnyMessage) -> str:
-    """Who wrote a message, as the extractor reads it."""
-    return "customer" if message.type == "human" else "Atlas"
-
-
-def reflect(store: BaseStore, customer_id: str, messages: list[AnyMessage]) -> None:
-    """The full reflection pass - extract, check, compact. Runs AFTER the
-    response, scheduled off the hot path."""
-    numbered = [  # "[0] customer: ...": the model cites the [n] it sees
-        m.model_copy(update={"content": f"[{i}] {_speaker(m)}: {text_of(m)}"})
-        for i, m in enumerate(messages)
-    ]
-    result = extractor.invoke({"messages": numbered})
-    sourced = [
-        fact
-        for fact in result["structured_response"].facts
-        if 0 <= fact.source_turn < len(messages)
-        and messages[fact.source_turn].type == "human"   # a real customer turn
-    ]
-    compact(store, customer_id, sourced)
-
-
 def build_langmem_pipeline(
     store: BaseStore,
 ) -> tuple["MemoryStoreManager", "LocalReflectionExecutor"]:
     """LangMem's manager and executor, behind one seam.
 
-    The "build vs. adopt" section's drop-in for the hand-rolled
-    extractor/compact/reflect pipeline above (Exercise 3). Returns
+    For comparison with atlas/reflect.py (Chapter 14, Exercise 3). Returns
     `(manager, reflection)`; call `reflection.shutdown()` when done -
     constructing `ReflectionExecutor` starts a live worker thread
     immediately, and that thread keeps the process alive until shut down.

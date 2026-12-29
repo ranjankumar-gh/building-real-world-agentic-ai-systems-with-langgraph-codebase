@@ -31,14 +31,10 @@ a `Command(resume=decision)` carrying the human's decision - no new input,
 just the answer to the question the gate asked.
 
 Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", adds
-`run_and_reflect` - background reflection, off the hot path: the graph
-answers, the function returns the result at once, and `atlas/memory.py`'s
-`reflect` runs afterwards on `reflection_pool`, writing into the store the
-graph was compiled with (`graph.store`). One worker on purpose: reflections
-run one at a time, so `compact`'s read-then-write never races itself (the
-lost update Chapter 13 warns about). A real deployment keys a durable queue
-by customer instead; this pool dies with the process, and a failure shows
-up only on the Future, which `_log_failure` logs.
+`take_message`, the way in for a customer's message. It saves a wish and puts
+the conversation on the list for atlas/reflect.py, both before the reply, and
+then passes the message to Chapter 11's `hear`. A wish sent while a refund
+waits for a person never reaches `recall`, so this is where it's kept.
 
 Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", adds `run_research` -
 "Bound the fan-out": ten concurrent workers is fine, a hundred is a
@@ -60,9 +56,6 @@ run; after a fresh run it calls
 Without all three, it runs exactly as Chapter 17 built it.
 """
 
-import logging
-from concurrent.futures import Future, ThreadPoolExecutor
-
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphDrained
@@ -70,11 +63,11 @@ from langgraph.runtime import RunControl
 from langgraph.store.base import BaseStore
 from langgraph.types import Command, StateSnapshot
 
-from atlas.graph import graph
-from atlas.memory import reflect
+from atlas.graph import attempt, graph
+from atlas.graph_approved import hear
+from atlas.memory import contact_wishes, save_wishes
+from atlas.reflect import add_job
 from atlas.research import recall_finding, remember_finding, research_builder
-
-logger = logging.getLogger(__name__)
 
 
 def run_two_turns(thread_id: str) -> dict:
@@ -220,23 +213,15 @@ def resume_research(thread_id: str, max_concurrency: int = 8) -> dict:
     return research_runner.invoke(None, _research_config(thread_id, max_concurrency))
 
 
-reflection_pool = ThreadPoolExecutor(max_workers=1)  # one reflection at a time
-
-
-def _log_failure(future: Future) -> None:
-    if future.exception() is not None:
-        logger.error("reflection failed", exc_info=future.exception())
-
-
-def run_and_reflect(thread_id: str, inputs: dict) -> dict:
-    """Answer now, learn afterwards: the reply never waits on extraction."""
+def take_message(thread_id: str, text: str, ticket: dict | None = None) -> dict:
+    """Keep the wish, note that there's something to read, and answer. If the store
+    is down, the customer still gets the answer."""
     config = {"configurable": {"thread_id": thread_id}}
-    result = graph.invoke(inputs, config)
-    customer_id = (inputs.get("ticket") or {}).get("customer_id")
-    if customer_id is None:
-        return result  # no customer on the ticket: nothing to learn, reply intact
-    future = reflection_pool.submit(
-        reflect, graph.store, customer_id, result["messages"]
-    )
-    future.add_done_callback(_log_failure)
-    return result
+    before = graph.get_state(config).values
+    ticket = ticket or before.get("ticket") or {}
+    if customer := ticket.get("customer_id"):
+        store, ticket_id = graph.store, ticket.get("id")
+        seen = len(before.get("messages", []))
+        attempt(save_wishes, store, customer, contact_wishes(text), ticket_id)
+        attempt(add_job, store, customer, thread_id, ticket_id, seen)
+    return hear(graph, config, text, ticket)

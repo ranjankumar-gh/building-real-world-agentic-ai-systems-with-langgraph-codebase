@@ -135,9 +135,9 @@ atlas/run.py's `inputs`); a run with no customer on its ticket (Chapter 9's
 two-turn example sends none) skips both nodes' store calls.
 
 Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", adds no
-node: reflection runs after the graph returns, off the hot path
-(atlas/run.py's `run_and_reflect`), and writes extracted facts into the
-same profile namespace, so `recall` above loads them on the next thread.
+node: a model reads the conversation once it has gone quiet (atlas/reflect.py),
+and its suggestions go into the same profile namespace, so `recall` above loads
+them on the next thread.
 
 Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", shows how a compiled
 subgraph is mounted, using `atlas/research.py`'s `research_graph`.
@@ -883,7 +883,7 @@ builder = _make_builder(triage)
 # Chapter 13 configures the store BESIDE the checkpointer, not instead of it:
 # they do different jobs (in-thread state vs cross-thread facts). Passing it
 # here is what makes `runtime.store` non-None inside `recall`/`remember`;
-# `graph.store` is the same instance (atlas/run.py's reflection writes to it).
+# `graph.store` is the same instance (atlas/run.py and atlas/reflect.py use it).
 graph = builder.compile(checkpointer=InMemorySaver(), store=InMemoryStore())
 
 DB_URI = "postgresql://atlas:atlas@localhost:5432/atlas"
