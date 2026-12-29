@@ -192,9 +192,9 @@ def start(
     """Do the work whether or not anybody watches. `work` is handed the conversation's
     name. For a new conversation, pass None, and the name is made up here."""
     name, live = thread_id or uuid4().hex, Live(customer_id)
+    if thread_id and not theirs(atlas, thread_id, customer_id):  # may be slow
+        raise NotTheirs(thread_id)
     with DOOR:  # one at a time, so that two messages at once can't both get in
-        if thread_id and not theirs(atlas, thread_id, customer_id):
-            raise NotTheirs(thread_id)
         last = LIVE.get(name)
         if last and not last.over:
             raise Busy(name)

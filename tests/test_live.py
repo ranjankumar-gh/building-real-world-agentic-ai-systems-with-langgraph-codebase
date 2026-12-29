@@ -353,6 +353,29 @@ def test_a_database_that_is_down_from_the_start():
     assert seen(atlas, chat) == [FAILED]
 
 
+def test_a_slow_look_at_one_conversation_holds_up_no_other(monkeypatch):
+    slow, looking, go = "C-slow", threading.Event(), threading.Event()
+
+    def theirs(atlas: Any, thread_id: str, customer_id: str) -> bool:
+        if thread_id == slow:
+            looking.set()
+            assert go.wait(10)
+        return True
+
+    monkeypatch.setattr(live_module, "theirs", theirs)
+    waits = threading.Thread(target=start, args=(None, slow, ME, lambda chat: None))
+    waits.start()
+    assert looking.wait(10)
+    quick = threading.Thread(target=start, args=(None, "C-2", ME, lambda chat: None))
+    quick.start()
+    quick.join(5)
+    held_up = quick.is_alive()
+    go.set()
+    waits.join(10)
+    quick.join(10)
+    assert not held_up
+
+
 def test_a_thread_that_cannot_start_leaves_nothing_behind(monkeypatch):
     triage_says(monkeypatch, "answer", "answer")
     chat = message("Hi", TICKET)
