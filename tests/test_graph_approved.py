@@ -40,6 +40,8 @@ from tests.test_shared_point import call, results, scripted
 TICKET = {"id": "T-1001", "amount": 20.0, "customer_id": "C-1"}  # of the $49 paid
 YES = {"type": "approve", "by": "lead"}
 NO = {"type": "reject", "reason": "used for a year", "by": "lead"}
+# Below zero: with a limit of zero, two clock reads can give the same time.
+ALREADY_OVER = timedelta(seconds=-1)
 
 
 def on(thread_id: str) -> dict:
@@ -487,7 +489,7 @@ def test_a_yes_and_a_no_at_the_same_moment_pay_and_one_record_is_lost(
 def test_an_answer_after_two_days_counts_as_a_no(atlas) -> None:
     hear(atlas, T, "Refund me", TICKET)
     asked = open_question(atlas)
-    assert decide(atlas, T, asked.id, YES, limit=timedelta(0)) == "expired"
+    assert decide(atlas, T, asked.id, YES, limit=ALREADY_OVER) == "expired"
     assert paid() == 0
     assert atlas.get_state(T).values["approval"]["by"] == TOO_LATE["by"]
     assert said(atlas) == NOT_APPROVED
@@ -496,7 +498,7 @@ def test_an_answer_after_two_days_counts_as_a_no(atlas) -> None:
 def test_a_late_answer_is_a_no_even_if_it_is_unusable(atlas) -> None:
     hear(atlas, T, "Refund me", TICKET)
     asked = open_question(atlas)
-    assert decide(atlas, T, asked.id, {"type": "ok"}, limit=timedelta(0)) == "expired"
+    assert decide(atlas, T, asked.id, {"type": "ok"}, limit=ALREADY_OVER) == "expired"
 
 
 def test_a_message_while_a_person_decides_reaches_them_and_asks_again(atlas) -> None:
@@ -648,7 +650,7 @@ def test_an_expired_question_is_a_no_for_resolve_too() -> None:
     agent = resolve(status("resolved"))
     late = {"decisions": [APPROVE]}
     asked = open_question(agent)
-    assert decide(agent, T, asked.id, late, limit=timedelta(0)) == "expired"
+    assert decide(agent, T, asked.id, late, limit=ALREADY_OVER) == "expired"
     assert _TICKETS["T-1001"]["status"] == "open"
 
 
