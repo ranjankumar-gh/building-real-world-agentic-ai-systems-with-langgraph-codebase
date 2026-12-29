@@ -33,6 +33,7 @@ don't survive.
 import logging
 import re
 from collections import Counter
+from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import uuid4
@@ -59,7 +60,7 @@ log = logging.getLogger(__name__)
 
 QUIET = timedelta(minutes=10)
 TRIES = 3
-failed: Counter[str] = Counter()  # by conversation, until this process ends
+failed: Counter[str] = Counter()  # by job, until this process ends
 
 
 # --- What a suggestion may be ----------------------------------------------------
@@ -249,19 +250,31 @@ def every_job(store: BaseStore) -> list[Item]:
     return [job for ns in found for job in store.search(ns, limit=100)]
 
 
-def read_quiet(atlas: Pregel, quiet: timedelta = QUIET) -> int:
+def read_quiet(
+    atlas: Pregel, quiet: timedelta = QUIET, tries: MutableMapping[str, int] = failed
+) -> int:
     """For a scheduler, every few minutes, one at a time. Returns how many jobs are
-    left, because a list that grows is the sign that something is wrong."""
+    left, because a list that grows is the sign that something is wrong. With several
+    programs, give it `tries` that all of them can count in (Chapter 22's `Tries`)."""
     for job in every_job(atlas.store):
         waited = datetime.now(UTC) - datetime.fromisoformat(job.value["said_on"])
-        if waited < quiet or failed[job.key] >= TRIES:
+        if waited < quiet or tries.get(job.value["id"], 0) >= TRIES:
             continue
+        name = job.value["id"]
+        tries[name] = tries.get(name, 0) + 1  # before, so that a kill counts, too
         try:
             reflect(atlas, job.namespace[1], job.key)
         except Exception:
-            failed[job.key] += 1
-            log.exception("couldn't read %s, try %d", job.key, failed[job.key])
+            log.exception("couldn't read %s, try %d", job.key, tries[name])
+        else:
+            tries[name] = 0
     return len(every_job(atlas.store))
+
+
+def given_up(store: BaseStore, tries: MutableMapping[str, int]) -> list[str]:
+    """Conversations that `read_quiet` has stopped trying, for a person to look at."""
+    jobs = every_job(store)
+    return [job.key for job in jobs if tries.get(job.value["id"], 0) >= TRIES]
 
 
 def cancel_jobs(store: BaseStore, customer_id: str) -> None:

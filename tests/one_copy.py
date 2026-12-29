@@ -112,6 +112,7 @@ def become(dsn: str, given: dict, saves: ConnectionPool, open_pools: list) -> di
         "on_time": lambda job, every, slow: copy.on_time(
             job, every, lambda: (say("struck"), time.sleep(slow))
         ),
+        "deadly": lambda job, every: copy.on_time(job, every, lambda: os._exit(9)),
     }
 
 

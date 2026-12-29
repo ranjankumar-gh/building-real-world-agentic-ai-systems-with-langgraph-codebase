@@ -14,12 +14,17 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
   unfinished run that somebody holds is running, and one that nobody holds is dead.
 - a message to a conversation with a dead run is refused with `Busy`, and the dead run is
   carried on first (Chapter 10). `hear` on its own would drop it.
-- `on_time` does a job once for each stretch of time, however many copies ask. The mark
-  is made after the job, so a copy that dies in between leaves a job that's done twice.
-  Each job of `tick` stands that. Before you add one that doesn't, mark it first.
+- a run that's nearly as old as the payment service's memory isn't carried on. It goes to
+  a person, because the name of its payment may protect nobody any more (Chapter 10).
+- `on_time` does a job once for each stretch of time, however many copies ask, by the
+  clock of the database. It's marked as done after the job, so a copy that dies in
+  between leaves a job that's done twice. Each job of `tick` stands that. Before you add
+  one that doesn't, mark it first. A job that fails three times in a row, or kills three
+  copies, is told to a person and rests for a day.
 - traces are always masked (Chapter 20), also when somebody turned them on by setting a
   variable. The judge of Chapter 21 runs only when there are traces, and its number stays
   out of the report until a person has checked it.
+- `stay` closes the door as soon as it's told to stop, also while the clock is at work.
 - `leave` takes nothing new, asks each run to stop at its next save, and waits. What it
   returns wasn't finished in time. The next `pick_up`, on any copy, finds all of them.
 - `lost` is for before a release: which conversations can the new version not read?
@@ -29,8 +34,8 @@ take it from your login (Chapter 23). A run is on record from its first save, so
 program that's killed in the moment before that loses the message. A claim is lost if
 its connection breaks while the program lives on, and then two copies can work on one
 conversation. The names of Chapter 10 are what stops a second payment. Each claim holds a
-connection of its own, and doesn't work through a pooler that shares them between
-transactions. The rows of `Tries` are never deleted.
+connection of its own, and fails silently through a pooler that lends one connection to
+several programs, such as PgBouncer in transaction mode. The rows of `Tries` are never deleted.
 """
 
 import logging
@@ -38,8 +43,9 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from threading import Event, Lock
-from time import time
+from datetime import datetime
+from threading import Event, Lock, Thread
+from time import monotonic
 from typing import Any
 
 import langsmith as ls
@@ -54,12 +60,12 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from atlas.alerts import longest_wait, report, waiting
 from atlas.graph import attempt
 from atlas.graph_approved import decide, hear
-from atlas.graph_refund import carry_on
+from atlas.graph_refund import carry_on, give_up
 from atlas.graph_saved import standing
 from atlas.live import Busy, NotTheirs, finish, owner, start, theirs
 from atlas.memory import build_prod_store, contact_wishes, save_wishes
 from atlas.monitor import run_quality_monitor
-from atlas.reflect import add_job, read_quiet
+from atlas.reflect import add_job, given_up, read_quiet
 from atlas.resolve import build_resolved_graph
 from atlas.security import AtlasContext
 from atlas.tracing import configure_tracing, install_trace_client
@@ -67,6 +73,8 @@ from atlas.tracing import configure_tracing, install_trace_client
 log = logging.getLogger(__name__)
 
 MINUTE, DAY = 60, 24 * 60 * 60
+REMEMBERED = DAY  # how long the payment service knows a name: ask yours
+TOO_OLD = REMEMBERED - 60 * MINUTE  # time enough for the last try to end
 WAIT = "longest wait for a person, in hours"  # the one number that's collected here
 
 
@@ -111,7 +119,7 @@ class Copy:
     @contextmanager
     def claim(self) -> Iterator[Callable[[str], bool]]:
         """Hands you `take`. What it takes, nobody else can, until this block is over
-        or this program dies: then the database gives the names back."""
+        or its connection ends, as it does when the program dies."""
         with self.claims.connection() as held:  # none left means that we're full
 
             def take(name: str) -> bool:
@@ -126,12 +134,18 @@ class Copy:
                 if not held.closed:
                     attempt(held.execute, "SELECT pg_advisory_unlock_all()")
 
+    def now(self) -> float:
+        """By the database's clock, because a machine's own can be wrong."""
+        with self.claims.connection() as db:
+            return float(db.execute("SELECT extract(epoch FROM now())").fetchone()[0])
+
     def begin(self, chat: str | None, customer_id: str, work: Callable | None) -> str:
         """Start `work`, or first carry on what a dead copy left in this conversation."""
         if chat and not theirs(self.atlas, chat, customer_id):
             raise NotTheirs(chat)  # before the claim, so that nobody learns a name
         held, control = ExitStack(), RunControl()
         try:
+            now = self.now()
             take = held.enter_context(self.claim())
             if chat and not take(chat):
                 raise Busy(chat)
@@ -148,7 +162,10 @@ class Copy:
                     who = AtlasContext(role="support_agent", customer_id=customer_id)
                     options = {"context": who, "control": control}
                     try:
-                        if dead:
+                        if dead and self.age(name, now) > TOO_OLD:
+                            left = self.atlas.get_state(on(name)).tasks[0].name
+                            give_up(self.atlas, on(name), left)
+                        elif dead:
                             tries = Tries(self.atlas.store)
                             carry_on(self.atlas, on(name), tries, **options)
                         else:
@@ -172,6 +189,11 @@ class Copy:
         if dead and work:
             raise Busy(chat)  # this one wasn't taken, and she can send it again
         return name
+
+    def age(self, chat: str, now: float) -> float:
+        """Of the last save, in seconds: what it left undone began right after it."""
+        saved_at = self.atlas.get_state(on(chat)).created_at
+        return now - datetime.fromisoformat(saved_at).timestamp()
 
     def stands(self, chat: str) -> str:
         return standing(self.atlas.get_state(on(chat)))
@@ -226,30 +248,51 @@ class Copy:
                     self.begin(chat, whose or "", None)
                 except (Busy, NotTheirs):
                     continue  # somebody has it, or it wasn't started through `start`
+                except NotHere:
+                    return  # leaving, or full: it's still there in a minute
 
     def on_time(self, job: str, every: int, do: Callable[[], Any]) -> bool:
         """Do this job once in each stretch of `every` seconds, whoever asks."""
-        stretch, store = int(time() // every), self.atlas.store
+        store, now = self.atlas.store, self.now()
         with self.claim() as take:
             if not take(f"clock:{job}"):
                 return False
-            last = store.get(("clock",), job)
-            if last and last.value["stretch"] >= stretch:
+            row = store.get(("clock",), job)
+            old = row.value if row else {"done": -1, "tries": 0, "rest": 0}
+            if old["done"] >= now // every or now < old["rest"]:
                 return False
+            if old["tries"] == 3:  # three in a row: tell a person, and try tomorrow
+                rests = {**old, "tries": 2, "rest": now + DAY}
+                store.put(("clock",), job, rests, index=False)
+                self.send(f"The clock's job {job!r} failed three times. It rests a day.")
+                return False
+            tried = {**old, "tries": old["tries"] + 1}  # before, so that a kill counts
+            store.put(("clock",), job, tried, index=False)
             do()
-            store.put(("clock",), job, {"stretch": stretch}, index=False)
+            done = {"done": now // every, "tries": 0, "rest": 0}
+            store.put(("clock",), job, done, index=False)
             return True
+
+    def daily(self) -> None:
+        """The report of Chapter 20, and what the clock has given up on."""
+        lines = [report({WAIT: longest_wait(self.atlas)})]
+        if stuck := given_up(self.atlas.store, Tries(self.atlas.store)):
+            lines.append(f"Couldn't be read for notes: {', '.join(stuck)}.")
+        self.send("\n".join(lines))
 
     def tick(self) -> None:
         """Call this every minute, on every copy. One failure doesn't stop the rest."""
+        tries = Tries(self.atlas.store)
         jobs = [
             ("pick up", MINUTE, self.pick_up),
-            ("read", 5 * MINUTE, lambda: read_quiet(self.atlas)),
-            ("report", DAY, lambda: self.send(report({WAIT: longest_wait(self.atlas)}))),
+            ("read", 5 * MINUTE, lambda: read_quiet(self.atlas, tries=tries)),
+            ("report", DAY, self.daily),
         ]
         if ls.utils.tracing_is_enabled():  # it reads traces, and it's paid by the call
             jobs.append(("judge", 15 * MINUTE, run_quality_monitor))
         for job in jobs:
+            if self.leaving:
+                return
             try:
                 self.on_time(*job)
             except Exception:
@@ -265,10 +308,21 @@ class Copy:
         return finish(limit)
 
     def stay(self, stop: Event, limit: float = 150.0) -> list[str]:
-        """The life of one copy: the clock, until somebody sets `stop`."""
-        while not stop.wait(MINUTE):
-            self.tick()
-        return self.leave(limit)
+        """The life of one copy: the clock, until somebody sets `stop`. The door closes
+        then, whatever the clock is doing. Its job gets the rest of the limit, too."""
+
+        def clock() -> None:
+            while not stop.wait(MINUTE):
+                self.tick()
+
+        ticking = Thread(target=clock, daemon=True, name="the clock")
+        ticking.start()
+        while not stop.wait(1):  # in short waits, so that a signal gets through
+            pass
+        end = monotonic() + limit
+        late = self.leave(limit)
+        ticking.join(max(0.0, end - monotonic()))
+        return late
 
 
 @contextmanager
@@ -291,20 +345,20 @@ def open_copy(dsn: str, runs: int = 20) -> Iterator[Copy]:
 
 
 def lost(atlas: CompiledStateGraph) -> list[tuple[str, str]]:
-    """Conversations that wait for a step this version doesn't have, and the step. Run
-    it with the new version, on a copy of the real saves, before you ship. LangGraph
-    raises nothing here: to a version without the step, the run looks finished. It
-    knows Atlas's own steps, and not the ones inside Resolve."""
+    """Conversations that wait for a step this version doesn't have, and the step. To
+    this version, such a run looks finished. Not seen: the steps inside Resolve."""
+    known = {*atlas.nodes, *(c for c in atlas.channels if c.startswith("join:"))}
     found, seen = [], set()
     for save in atlas.checkpointer.list(None):  # the newest save comes first
-        about = save.config["configurable"]
+        about, saved = save.config["configurable"], save.checkpoint["channel_values"]
         if about["checkpoint_ns"] or about["thread_id"] in seen:
             continue
         seen.add(about["thread_id"])
-        for name in save.checkpoint["channel_values"]:
-            step = name.removeprefix("branch:to:")
-            if step != name and step not in atlas.nodes:
-                found.append((about["thread_id"], step))
+        steps = [send.node for send in saved.get("__pregel_tasks") or []]
+        for name, value in saved.items():
+            if name.startswith("branch:to:") or (name.startswith("join:") and value):
+                steps.append(name.removeprefix("branch:to:"))
+        found += [(about["thread_id"], step) for step in steps if step not in known]
     return found
 
 

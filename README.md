@@ -72,14 +72,21 @@ without one - they are not required for the rest of the suite to pass.
   each helper is an ordinary tool and code adds the customer's own words to its briefing. The
   supervisor in `atlas/research.py` is the version built by hand, and later chapters run it. Every
   question to it has to send `"handoffs": 0`.
-- **Chapter 22, Deployment and Scaling.** `langgraph up` comes from the separate `langgraph-cli`
-  package, which is NOT a dependency of this repo and which `uv sync` does not install. Install it
-  as a tool: `uv tool install langgraph-cli`. Note that the `pip install langgraph-cli` form in the
-  LangGraph docs fails here, because `uv` creates virtual environments without `pip` in them and
-  the command answers `No module named pip`. `langgraph up` also needs Docker running and a
-  LangSmith key for the server's license check. On Windows, set `PYTHONIOENCODING=utf-8` first:
-  the CLI prints an emoji and the default console code page cannot encode it, so every `langgraph`
-  command dies with a `UnicodeEncodeError` before doing any work, `--help` included.
+- **Chapter 22, Deployment and Scaling.** The chapter's own code is `atlas/serve.py`. `open_copy(dsn)`
+  gives you a `Copy`: the finished Atlas on one Postgres database, next to as many other copies as
+  you like. It lets one copy at a time into a conversation, picks up abandoned runs, does the jobs of
+  the clock, and leaves within a limit. A run goes to a person after three tries, or when it's nearly
+  as old as the payment service's memory: set `REMEMBERED`. `lost` lists the conversations that a new
+  version can't go on with. It isn't a web server, and it checks no login (Chapter 23). Its claims
+  need a direct connection, and not a pooler that lends connections out between transactions. Create
+  the tables first, with `scripts/setup_checkpointer.py` and `scripts/setup_store.py`.
+  `tests/test_serve.py` starts and kills real programs on `ATLAS_POSTGRES_TEST_DSN`, empties the
+  tables there, and is skipped without it.
+  LangGraph's Agent Server is the other way to run Atlas. `langgraph.json` and `atlas/deploy/` are for
+  it, and it goes around `Copy`. `langgraph dev` and `langgraph up` come from the `langgraph-cli`
+  package, which isn't a dependency here: `uv tool install langgraph-cli`. `langgraph up` also needs
+  Docker, and a license or a LangSmith key. On Windows, set `PYTHONIOENCODING=utf-8` first, because
+  the command prints an emoji.
 - **Chapter 23, Security, Privacy, Cost, and Governance.** `atlas/auth.py` (new) is server-side
   identity for the Agent Server: `@auth.authenticate` turns a bearer token into an identity plus
   the role that identity holds, `@auth.on` denies any unhandled resource, and `@auth.on.threads`

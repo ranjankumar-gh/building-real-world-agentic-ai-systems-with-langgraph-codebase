@@ -11,22 +11,26 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import langsmith as ls
 import psycopg
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres import PostgresStore
+from langgraph.types import Send
 from psycopg_pool import ConnectionPool
 from typing_extensions import TypedDict
 
-from atlas import serve
+from atlas import reflect, serve
 from atlas.live import NOT_DONE, WAITING, NotTheirs
 from atlas.memory import load_wishes
+from atlas.reflect import read_quiet
 from atlas.serve import Copy, NotHere, Tries, lost, open_copy
 from tests.one_copy import TABLES
 from tests.test_resolve_mounted import finished_atlas, on
@@ -92,7 +96,7 @@ warm: list[Program] = []
 
 
 @pytest.fixture
-def copy() -> Iterator[Callable[..., Program]]:
+def copy(request: pytest.FixtureRequest) -> Iterator[Callable[..., Program]]:
     with PostgresSaver.from_conn_string(DSN) as saver:
         saver.setup()
     with PostgresStore.from_conn_string(DSN) as store:
@@ -104,6 +108,7 @@ def copy() -> Iterator[Callable[..., Program]]:
             "TRUNCATE checkpoints, checkpoint_writes, checkpoint_blobs, store, paid, asked"
         )
     used: list[Program] = []
+    failed = request.session.testsfailed
 
     def begin(**given: Any) -> Program:
         used.append(warm.pop(0) if warm else Program())
@@ -113,8 +118,10 @@ def copy() -> Iterator[Callable[..., Program]]:
         return used[-1]
 
     yield begin
+    after_a_failure = request.session.testsfailed > failed  # it may have an answer left
     for one in used:
-        one.kill() if one.p.poll() is not None or one.killed else warm.append(one)
+        gone = one.killed or one.p.poll() is not None
+        one.kill() if gone or after_a_failure else warm.append(one)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -247,6 +254,40 @@ def test_the_tries_are_counted_across_programs(copy):
     assert "passing you to a person" in last.end(chat)
 
 
+def grow_old(hours: float) -> None:
+    """As if every save had been made that long ago."""
+    rows(
+        "UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', to_jsonb("
+        f"((checkpoint->>'ts')::timestamptz - interval '{hours} hours')::text))"
+        " RETURNING 1"
+    )
+
+
+@pytest.mark.parametrize(("hours", "asked"), [(22, 2), (23.5, 1)])
+def test_an_old_run_goes_to_a_person_and_isnt_paid_again(copy, hours, asked):
+    a, b = copy(dies_after_paying=True), copy()
+    chat, question = a.paused()
+    assert a.do("answer", chat, question, YES) == "dead"
+    time.sleep(0.5)
+    grow_old(hours)
+    b.do("pick_up")
+    said = b.end(chat)
+    assert rows("SELECT count(*) FROM asked") == [(asked,)]
+    assert PAID in said  # it looked the payment up, or asked for it by name
+    assert b.do("stands", chat) == "finished"
+
+
+def test_an_old_run_without_a_receipt_waits_for_a_person(copy):
+    a, b = copy(says=["DIE"]), copy(says=["Again."])
+    chat = a.do("message", None, ME, "Hello", TICKET)
+    a.p.wait(30)
+    time.sleep(0.5)
+    grow_old(100)
+    assert b.do("message", chat, ME, "Hello?", None) == "Busy"  # the same on this way
+    assert "passing you to a person" in b.end(chat)
+    assert b.do("waiting") == [[chat, "promised a person"]]
+
+
 # --- The clock -----------------------------------------------------------------------
 
 
@@ -267,6 +308,17 @@ def test_a_job_cut_off_by_a_kill_is_done_by_the_next_copy(copy):
     time.sleep(0.5)
     assert b.do("on_time", "job", 10**9, 0) == "struck"
     assert b.read() is True
+
+
+def test_a_job_that_kills_three_copies_is_told_to_a_person(copy):
+    for _ in range(3):
+        assert copy().do("deadly", "job", 10**9) == "dead"
+        time.sleep(0.5)
+    last = copy()
+    said = last.do("deadly", "job", 10**9)
+    assert said == ["sent", "The clock's job 'job' failed three times. It rests a day."]
+    assert last.read() is False
+    assert last.do("deadly", "job", 10**9) is False  # and it's still alive
 
 
 # --- Two versions at once -------------------------------------------------------------
@@ -311,6 +363,32 @@ def test_going_back_loses_a_run_that_stopped_in_a_new_step(copy):
     assert again.end(chat) == PAID
 
 
+def test_two_faults_at_once_a_kill_after_paying_and_a_deadly_clock(copy):
+    a, b, c = copy(dies_after_paying=True), copy(), copy()
+    chat, question = a.paused()
+    assert a.do("answer", chat, question, YES) == "dead"
+    time.sleep(0.5)
+    assert b.do("deadly", "job", 10**9) == "dead"
+    time.sleep(0.5)
+    c.do("pick_up")
+    assert c.end(chat) == PAID
+    assert len(rows("SELECT * FROM paid")) == 1
+
+
+def test_two_faults_at_once_going_back_and_coming_back_too_late(copy):
+    old, new = copy(), copy(change="one more step, dies there")
+    chat, question = new.paused()
+    assert new.do("answer", chat, question, YES) == "dead"
+    time.sleep(0.5)
+    old.do("pick_up")
+    assert old.do("stands", chat) == "finished"
+    grow_old(30)
+    again = copy(change="one more step")
+    again.do("pick_up")
+    assert "passing you to a person" in again.end(chat)
+    assert rows("SELECT * FROM asked") == []
+
+
 def test_a_pause_from_before_a_new_step_goes_through_it(copy):
     old, new = copy(), copy(change="one more step")
     chat, question = old.paused()
@@ -318,16 +396,21 @@ def test_a_pause_from_before_a_new_step_goes_through_it(copy):
     assert new.end(chat) == PAID
 
 
-def test_an_old_copy_drops_a_field_it_doesnt_know(copy):
-    """Two small graphs, because Atlas has no new field to show it with."""
+@pytest.mark.parametrize(
+    ("value", "dropped"), [("museum", True), (3, True), (True, True), (["a"], False)]
+)
+@pytest.mark.parametrize("real", [True, False])
+def test_an_old_copy_drops_a_field_it_doesnt_know(copy, value, dropped, real):
+    """Two small graphs, because Atlas has no new field to show it with. A list is in a
+    table of its own, and in memory nothing is dropped, so try it on the real thing."""
 
     class Old(TypedDict, total=False):
         text: str
 
     class New(Old, total=False):
-        glass: str
+        glass: Any
 
-    def version(shape: type, saver: PostgresSaver, does: dict) -> Any:
+    def version(shape: type, saver: Any, does: dict) -> Any:
         b = StateGraph(shape)
         b.add_node("step", lambda state: does)
         b.add_edge(START, "step")
@@ -335,12 +418,44 @@ def test_an_old_copy_drops_a_field_it_doesnt_know(copy):
         return b.compile(checkpointer=saver)
 
     with PostgresSaver.from_conn_string(DSN) as saver:
-        new = version(New, saver, {"glass": "museum"})
+        saver = saver if real else InMemorySaver()
+        new = version(New, saver, {"glass": value})
         old = version(Old, saver, {"text": "from the old one"})
         new.invoke({"text": "hello"}, on("chat"))
-        assert new.get_state(on("chat")).values["glass"] == "museum"
+        assert new.get_state(on("chat")).values["glass"] == value
         old.invoke({"text": "hello again"}, on("chat"))
-        assert "glass" not in new.get_state(on("chat")).values
+        still = "glass" in new.get_state(on("chat")).values
+        assert still is not (dropped and real)
+
+
+def start_over(state: dict) -> dict:
+    return {}
+
+
+@pytest.mark.parametrize("kind", ["join", "send"])
+def test_lost_sees_a_step_that_waits_for_several_and_one_that_was_sent(copy, kind):
+    def version(name: str, saver: PostgresSaver) -> Any:
+        b = StateGraph(MessagesState)
+        b.add_node("a", start_over)
+        b.add_node("b", start_over)
+        b.add_node(name, start_over)
+        b.add_edge(START, "a")
+        b.add_edge(START, "b")
+        if kind == "join":
+            b.add_edge(["a", "b"], name)
+        else:
+            b.add_conditional_edges("a", lambda state: [Send(name, state)], [name])
+        return b.compile(checkpointer=saver, interrupt_before=[name])
+
+    with PostgresSaver.from_conn_string(DSN) as saver:
+        old, new = version("x", saver), version("y", saver)
+        old.invoke({"messages": ["hi"]}, on("chat"))
+        assert old.get_state(on("chat")).next == ("x",)
+        assert new.get_state(on("chat")).next == ()
+        assert lost(old) == []
+        assert lost(new) == [("chat", "join:a+b:x" if kind == "join" else "x")]
+        old.invoke(None, on("chat"))
+        assert lost(new) == []  # it's done, so nobody waits
 
 
 # --- In this process -------------------------------------------------------------------
@@ -385,13 +500,58 @@ def test_a_connection_that_breaks_doesnt_fail_a_finished_run(pool):
 
 def test_an_error_in_one_job_of_the_clock_doesnt_stop_the_rest(pool, monkeypatch):
     sent: list[str] = []
-    monkeypatch.setattr(serve, "read_quiet", lambda atlas: 1 / 0)
+    monkeypatch.setattr(serve, "read_quiet", lambda atlas, tries: 1 / 0)
     here = Copy(finished_atlas(scripted()), pool, sent.append)
     here.tick()
     here.tick()
     assert len(sent) == 1
     assert "longest wait" not in sent[0]  # that number came in
     assert sent[0].count("No number came in") == 6
+
+
+def test_three_failures_in_a_row_and_a_job_rests_for_a_day(pool, monkeypatch):
+    sent: list[str] = []
+    here, clock = Copy(finished_atlas(scripted()), pool, sent.append), [10.0**9]
+    monkeypatch.setattr(here, "now", lambda: clock[0])
+    tried: list[int] = []
+
+    def ask(does: Callable = lambda: tried.append(1) or 1 / 0) -> bool | None:
+        clock[0] += 60
+        try:
+            return here.on_time("job", 60, does)
+        except ZeroDivisionError:
+            return None
+
+    assert [ask() for _ in range(6)] == [None, None, None, False, False, False]
+    assert len(sent) == 1
+    clock[0] += serve.DAY
+    assert [ask() for _ in range(3)] == [None, False, False]  # once more, and told again
+    assert (len(sent), len(tried)) == (2, 4)
+    clock[0] += serve.DAY
+    assert ask(lambda: None) is True  # repaired, so it's back to every minute
+    assert ask(lambda: None) is True
+
+
+def test_the_time_comes_from_the_database(pool, monkeypatch):
+    here, right = Copy(finished_atlas(scripted()), pool), time.time()
+    monkeypatch.setattr(time, "time", lambda: right + 3 * serve.DAY)
+    assert abs(here.now() - right) < 60
+
+
+def test_a_conversation_that_cant_be_read_is_told_to_a_person(pool, monkeypatch):
+    sent: list[str] = []
+    atlas = finished_atlas(scripted("Hello."))
+    here = Copy(atlas, pool, sent.append)
+    chat = here.message(None, ME, "Hello", TICKET)
+    assert serve.finish(10) == []
+    monkeypatch.setattr(reflect, "reflect", lambda *who: 1 / 0)
+    for _ in range(5):
+        # a dict of its own each time, as in another program
+        read_quiet(atlas, timedelta(0), Tries(atlas.store))
+    job = atlas.store.search(("customer", ME, "to_read"))[0]
+    assert Tries(atlas.store)[job.value["id"]] == 3
+    here.daily()
+    assert sent[0].endswith(f"Couldn't be read for notes: {chat}.")
 
 
 def test_the_judge_runs_only_when_there_are_traces(pool, monkeypatch):
@@ -413,6 +573,27 @@ def test_stay_ticks_until_its_told_to_stop(pool, monkeypatch):
     assert here.stay(stop, 1) == []
     assert ticks == [1]
     assert here.leaving
+
+
+def test_the_door_closes_while_the_clock_is_at_work(pool, monkeypatch):
+    here, stop = Copy(finished_atlas(scripted("Hello.")), pool, str), threading.Event()
+    busy, over = threading.Event(), threading.Event()
+    monkeypatch.setattr(serve, "MINUTE", 0.01)
+    monkeypatch.setattr(here, "pick_up", lambda: (busy.set(), over.wait(20)))
+    read: list[int] = []
+    monkeypatch.setattr(serve, "read_quiet", lambda atlas, tries: read.append(1))
+    life = threading.Thread(target=here.stay, args=(stop, 10))
+    life.start()
+    assert busy.wait(10)
+    stop.set()
+    time.sleep(1.5)
+    assert here.leaving
+    with pytest.raises(NotHere):
+        here.message(None, ME, "Hello", TICKET)
+    over.set()
+    life.join(10)
+    assert not life.is_alive()
+    assert read == []  # no new job begins once the door is closed
 
 
 def test_open_copy_puts_the_finished_atlas_on_the_database(copy, monkeypatch):
