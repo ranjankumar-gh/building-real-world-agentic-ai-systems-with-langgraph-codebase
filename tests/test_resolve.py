@@ -319,12 +319,12 @@ def test_build_resolved_graph_runs_the_mounted_agent_not_the_stub(
 
 def test_the_mounted_variant_adds_one_layer_and_leaves_the_base_stack_alone() -> None:
     """`mount_resolve_agent` is `resolve_agent` plus `ReferenceContext`, the
-    innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its ten entries."""
+    innermost layer; `RESOLVE_MIDDLEWARE` itself keeps its twelve entries."""
     from atlas.agent import RESOLVE_MIDDLEWARE, resolve_agent
 
     mounted = resolve_module.mount_resolve_agent()
 
-    assert len(RESOLVE_MIDDLEWARE) == 10
+    assert len(RESOLVE_MIDDLEWARE) == 12
     assert not any(isinstance(m, ReferenceContext) for m in RESOLVE_MIDDLEWARE)
     assert "reference" in mounted.get_input_jsonschema()["properties"]
     assert "reference" not in resolve_agent.get_input_jsonschema()["properties"]

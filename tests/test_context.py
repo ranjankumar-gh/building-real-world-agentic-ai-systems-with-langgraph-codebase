@@ -1,17 +1,43 @@
 """Chapter 12, "Context Engineering" - atlas/context.py.
 
-See "Enforcing the budget". `ContextBudget.wrap_model_call` needs no live
+`ContextBudget.wrap_model_call` needs no live
 model call to test - it only rewrites the `ModelRequest` before handing it
 to `handler`, so a dummy model object standing in for `BaseChatModel` (the
 same no-live-call convention `tests/test_middleware.py` and
 `tests/test_agent.py` use) is enough to exercise it directly, without
 `create_agent` or a real chat model."""
 
-from langchain.agents.middleware import ModelRequest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.messages.utils import count_tokens_approximately
+import logging
 
-from atlas.context import Budget, ContextBudget, select_docs, trim_history
+import pytest
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    ContextEditingMiddleware,
+    ModelRequest,
+    SummarizationMiddleware,
+)
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    trim_messages,
+)
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+
+from atlas.context import (
+    BUDGET,
+    CLEARED,
+    Budget,
+    ContextBudget,
+    DoesNotFit,
+    select_docs,
+    trim_history,
+)
+from atlas.middleware import pii
+from tests.test_shared_point import Scripted, call, scripted
 
 
 def _request(messages: list) -> ModelRequest:
@@ -86,59 +112,9 @@ def test_context_budget_keeps_the_view_under_the_history_slice():
     assert len(trimmed) < len(request.messages)
 
 
-def test_context_budget_never_lets_the_trimmed_window_start_on_an_orphaned_tool_message():
-    """The "trimming can sever a tool-call pair" guard, reproduced directly:
-    a budget tight enough to fit only the trailing `ToolMessage` would, with
-    a plain "keep the last N tokens" trim, keep that tool result while
-    dropping the `AIMessage` that issued its call - the malformed sequence
-    the callout warns providers reject. `start_on="human"` is the fix: at
-    the same tight budget it refuses to start on anything but a human
-    message, so it returns an empty view instead of a broken one."""
-    ends_on_tool_result = [
-        HumanMessage("what is the refund window for my order"),
-        AIMessage(
-            "let me look that up for you right now",
-            tool_calls=[
-                {
-                    "name": "search_kb",
-                    "args": {"query": "refund window policy details extended"},
-                    "id": "call-1",
-                }
-            ],
-        ),
-        ToolMessage("30 days", tool_call_id="call-1"),
-    ]
-    request = _request(ends_on_tool_result)
-
-    # Without the guard, this exact budget keeps the orphaned ToolMessage
-    # alone - the bug the chapter's callout describes.
-    from langchain_core.messages import trim_messages
-
-    unguarded = trim_messages(
-        request.messages,
-        max_tokens=8,
-        token_counter=count_tokens_approximately,
-        strategy="last",
-    )
-    assert len(unguarded) == 1
-    assert isinstance(unguarded[0], ToolMessage)  # the broken sequence
-
-    # With ContextBudget's start_on="human" guard, the same tight budget
-    # never produces that broken sequence.
-    budget = ContextBudget(Budget(history=8, retrieved=500))
-    captured = []
-
-    budget.wrap_model_call(request, lambda r: captured.append(r) or "ok")
-
-    assert not any(isinstance(m, ToolMessage) for m in captured[0].messages)
-
-
 def test_context_budget_leaves_the_system_message_field_untouched():
-    """ModelRequest.messages excludes the system message by construction
-    (it lives on request.system_message) - wrap_model_call only overrides
-    `messages`, so the system prompt survives any budget, including one too
-    tight to keep any conversation turns at all."""
-    budget = ContextBudget(Budget(history=1, retrieved=500))
+    """The system prompt lives on request.system_message, so no trim can cut it."""
+    budget = ContextBudget(Budget(history=40, retrieved=500))
     request = _request(_long_conversation(turns=10))
     captured = []
 
@@ -178,7 +154,10 @@ def test_select_docs_on_empty_input_returns_empty():
 
 
 def test_select_docs_never_exceeds_the_token_budget():
-    docs = [{"id": str(i), "text": f"document number {i} " * 5, "score": float(i)} for i in range(10)]
+    docs = [
+        {"id": str(i), "text": f"document number {i} " * 5, "score": float(i)}
+        for i in range(10)
+    ]
 
     kept = select_docs(docs, max_tokens=40)
 
@@ -253,3 +232,195 @@ def test_context_budget_trims_the_view_under_ainvoke_too():
     assert len(seen["messages"]) < len(history)
     assert count_tokens_approximately(seen["messages"]) <= 40
     assert isinstance(seen["messages"][0], HumanMessage)
+
+
+# --- The newest turn is larger than its slice (v1.3) --------------------------
+
+
+def _lookup(call_id: str, size: int) -> list:
+    """One call and its result, of about `size` tokens."""
+    asked = call("search_kb", call_id, query="refund")
+    return [asked, ToolMessage("r" * size * 4, tool_call_id=call_id)]
+
+
+QUESTION = HumanMessage("Can I still return it?")
+
+
+def test_langchains_trim_can_leave_a_result_without_its_call_or_nothing():
+    """Both ways to call `trim_messages` on a turn that doesn't fit."""
+    turn = [QUESTION, *_lookup("c1", 100)]
+    slice_ = {"max_tokens": 110, "token_counter": count_tokens_approximately}
+
+    assert [m.type for m in trim_messages(turn, **slice_)] == ["tool"]
+    assert trim_messages(turn, start_on="human", **slice_) == []
+
+
+def test_old_results_are_cleared_and_the_question_and_every_call_stay():
+    turn = [QUESTION, *_lookup("c1", 200), *_lookup("c2", 200), *_lookup("c3", 100)]
+    history = [*_long_conversation(5), *turn]
+
+    view = trim_history(history, max_tokens=420)
+
+    assert view[0] is QUESTION
+    assert [m.type for m in view] == ["human", *["ai", "tool"] * 3]
+    assert view[2].content == CLEARED and view[2].tool_call_id == "c1"
+    assert view[4:] == turn[4:]  # one result was enough
+    assert history[-5].content == "r" * 800  # the saved conversation keeps it
+
+
+def test_a_result_that_the_model_has_not_read_is_never_cleared():
+    with pytest.raises(DoesNotFit, match="not 200"):
+        trim_history([QUESTION, *_lookup("c1", 50), *_lookup("c2", 500)], 200)
+
+
+def test_a_question_larger_than_its_slice_stops_the_call():
+    with pytest.raises(DoesNotFit):
+        trim_history([*_long_conversation(5), HumanMessage("x" * 4000)], 200)
+
+
+def test_after_such_a_stop_the_next_question_works():
+    turn = [QUESTION, *_lookup("c1", 500)]
+    then = HumanMessage("Are you there?")
+
+    assert trim_history([*turn, then], 200) == [then]
+
+
+def test_an_empty_conversation_stays_empty():
+    assert trim_history([], 100) == []
+
+
+@tool
+def search_kb(query: str) -> str:
+    """Return a long article."""
+    return "r" * 8000  # about 2,000 tokens
+
+
+def test_the_budget_stops_an_agent_whose_newest_result_is_too_large():
+    model = scripted(call("search_kb", query="refund"), "done")
+    rule = ContextBudget(Budget(history=1000, retrieved=500))
+    agent = create_agent(model, [search_kb], middleware=[rule])
+
+    with pytest.raises(DoesNotFit):
+        agent.invoke({"messages": [QUESTION]})
+    assert len(model.seen) == 1  # the second call was never sent
+
+
+def test_the_budget_clears_old_results_inside_a_long_run():
+    calls = [call("search_kb", f"c{i}", query=str(i)) for i in range(3)]
+    model = scripted(*calls, "done")
+    agent = create_agent(model, [search_kb], middleware=[ContextBudget(BUDGET)])
+
+    out = agent.invoke({"messages": [QUESTION]})["messages"]
+
+    last = [m.content for m in model.seen[-1] if m.type == "tool"]
+    assert last[:2] == [CLEARED, CLEARED] and len(last[2]) == 8000
+    assert [len(m.content) for m in out if m.type == "tool"] == [8000] * 3
+
+
+# --- What LangChain's ready-made rules do ------------------------------------
+
+RULE = "Please never call me. Write to me."
+
+
+def _chat(rounds: int, size: int = 600) -> list:
+    chat = [HumanMessage(RULE)]
+    for i in range(rounds):
+        chat += [AIMessage(f"a{i} " + "y" * size), HumanMessage(f"q{i} " + "z" * size)]
+    return chat
+
+
+def _summary_rule(model: Scripted, **settings) -> SummarizationMiddleware:
+    settings = {"trigger": ("tokens", 4000), **settings}
+    return SummarizationMiddleware(model=model, **settings)
+
+
+def test_a_rule_given_early_never_reaches_the_model_that_writes_the_summary():
+    """By default only the last 4,000 tokens of what is cut are summarized."""
+    writer, model = scripted("She wants a refund."), scripted("ok")
+    saver, config = InMemorySaver(), {"configurable": {"thread_id": "t"}}
+    rules = [_summary_rule(writer)]
+    agent = create_agent(model, [], middleware=rules, checkpointer=saver)
+    agent.invoke({"messages": _chat(30)}, config)
+
+    assert RULE not in str(writer.seen[0])
+    assert RULE not in str(model.seen[0])
+    assert RULE not in str(agent.get_state(config).values)
+    assert any(RULE in str(s.values) for s in agent.get_state_history(config))
+
+
+def test_the_summary_rule_does_nothing_until_it_is_given_a_trigger():
+    assert SummarizationMiddleware(model=scripted()).trigger is None
+
+
+def test_a_long_run_can_summarize_the_question_that_started_it():
+    """Seven steps with three calls each: 28 messages after one question."""
+    steps = []
+    for i in range(7):
+        wants = [{"name": "note", "args": {}, "id": f"{i}-{j}"} for j in range(3)]
+        steps.append(AIMessage("", tool_calls=wants))
+
+    @tool
+    def note() -> str:
+        """Return a note."""
+        return "r" * 700
+
+    writer, model = scripted("S"), scripted(*steps, "done")
+    agent = create_agent(model, [note], middleware=[_summary_rule(writer)])
+    agent.invoke({"messages": [QUESTION]})
+
+    assert QUESTION.content not in str(model.seen[-1])
+
+
+def test_the_summary_stays_in_view_when_the_recent_messages_fill_the_slice():
+    writer, model = scripted("SUMMARY"), scripted("ok")
+    rules = [ContextBudget(BUDGET), _summary_rule(writer)]
+    agent = create_agent(model, [], middleware=rules)
+    agent.invoke({"messages": _chat(30, size=900)})
+
+    [view] = model.seen
+    assert "SUMMARY" in view[0].text and view[1].type == "human"
+    assert count_tokens_approximately(view) <= BUDGET.history
+    # LangChain's own trim cuts the summary first, because it's the oldest message
+    plain = trim_messages(
+        [view[0], *_chat(30, size=900)[-20:]],
+        max_tokens=4000,
+        token_counter=count_tokens_approximately,
+        start_on="human",
+    )
+    assert "SUMMARY" not in str(plain)
+
+
+def test_a_summary_can_repeat_an_address_that_the_mask_missed():
+    spelled = "jane at example dot com"
+    writer = scripted(f"Reach her at {spelled}.")
+    rules = [pii, _summary_rule(writer, trigger=("messages", 3), keep=("messages", 1))]
+    agent = create_agent(scripted("ok"), [], middleware=rules)
+    said = [HumanMessage(f"I'm {spelled}, or jane@example.com"), AIMessage("Thanks")]
+    out = agent.invoke({"messages": [*said, HumanMessage("Hello?")]})["messages"]
+
+    assert spelled in out[0].text and "jane@example.com" not in str(out)
+
+
+@pytest.mark.parametrize(("lookups", "cleared"), [(1, 0), (3, 0), (4, 1), (5, 2)])
+def test_context_editing_keeps_three_results_however_large(lookups, cleared):
+    @tool
+    def big(n: int) -> str:
+        """Return about 50,000 tokens."""
+        return "r" * 200_000
+
+    calls = [call("big", f"c{i}", n=i) for i in range(lookups)]
+    model = scripted(*calls, "done")
+    agent = create_agent(model, [big], middleware=[ContextEditingMiddleware()])
+    out = agent.invoke({"messages": [QUESTION]})["messages"]
+
+    last = [m.content for m in model.seen[-1] if m.type == "tool"]
+    assert last.count("[cleared]") == cleared
+    assert all(len(m.content) == 200_000 for m in out if m.type == "tool")
+
+
+def test_an_article_that_can_never_fit_is_logged_by_its_id(caplog):
+    docs = [{"id": "kb:9", "text": "x" * 12000, "score": 1.0}]
+
+    with caplog.at_level(logging.WARNING, logger="atlas"):
+        assert select_docs(docs, BUDGET.retrieved) == []
+    assert caplog.messages == ["article kb:9: 3004 tokens, slice 2000"]

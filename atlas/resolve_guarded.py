@@ -2,7 +2,7 @@
 
 See Chapter 8, "The Middleware System". The rules are in atlas/middleware.py. The
 finished agent, with the rules of later chapters, is `resolve_agent` in
-atlas/agent.py. That one doesn't have `call_limit` or `failed_reads` yet.
+atlas/agent.py. Chapter 12 gave that one `call_limit` and `failed_reads` too.
 
 Importing this module needs no API key. Running it does, because Resolve calls the
 model: `python -m atlas.resolve_guarded`. The tests put a scripted model in its place.

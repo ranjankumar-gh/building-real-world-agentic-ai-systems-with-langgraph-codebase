@@ -98,13 +98,16 @@ Chapter 12, "Context Engineering", puts the graph's model call and its
 documents on the budget. `triage` hands `classify` the view
 `atlas/context.py`'s `trim_history` cuts to `BUDGET.history`, so however
 long the thread grows, the classifier sees only the recent turns that fit
-the history slice; `state["messages"]` itself keeps every turn.
+the history slice; `state["messages"]` itself keeps every turn. A message
+larger than the whole slice raises `DoesNotFit`, and `hand_over` passes the
+customer to a person.
 (`triage_with_command` takes the same view.) `retrieve` passes the search
 results through `select_docs` with `BUDGET.retrieved` before it writes
 `retrieved`, so the best-scored documents that fit the slice are all that
 `route_after_retrieve` and `answer` ever see. An article larger than the
 whole slice leaves the list empty, which is Chapter 6's "nothing usable"
-path: retry, then escalate - never a reply that found nothing. Because the
+path: retry, then escalate - never a reply that found nothing. The log names
+the article. Because the
 cap lives in `retrieve`, `retrieved` is capped whatever node is mounted at
 "answer" through `build_graph` (Chapter 17's pattern); `atlas/resolve.py`'s
 adapter hands that mounted agent the capped documents and the profile as

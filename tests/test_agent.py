@@ -523,6 +523,44 @@ def test_under_ainvoke_a_revoked_subject_is_stopped_before_any_tool_runs():
     assert store.search(("audit", "C-1")) == []
 
 
+# --- Chapter 12: the finished agent gets Chapter 8's last two rules -----------
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_the_finished_agent_stops_after_eight_model_calls(asynchronous):
+    looks = [{**_SEARCH, "id": f"call-{i}"} for i in range(12)]
+    agent = _stack_agent(_scripted(*looks), InMemoryStore())
+    question = {"messages": [("user", "how long is the refund window?")]}
+    context = AtlasContext(role="support_agent", customer_id="C-1")
+
+    if asynchronous:
+        out = asyncio.run(agent.ainvoke(question, context=context))
+    else:
+        out = agent.invoke(question, context=context)
+
+    assert "Model call limits exceeded" in out["messages"][-1].text
+    assert len([m for m in out["messages"] if m.type == "tool"]) == 8
+
+
+def test_a_failed_lookup_is_answered_untagged_and_audited(monkeypatch):
+    def down(*args, **kwargs):
+        raise RuntimeError("search is down at kb.internal")
+
+    monkeypatch.setattr(tools_module.search_kb, "func", down)
+    store = InMemoryStore()
+    agent = _stack_agent(_scripted(_SEARCH), store)
+
+    out = agent.invoke(
+        {"messages": [("user", "how long is the refund window?")]},
+        context=AtlasContext(role="support_agent", customer_id="C-1"),
+    )
+
+    [result] = [m for m in out["messages"] if m.type == "tool"]
+    assert result.status == "error"
+    assert result.content.startswith("The lookup failed, so nothing was read.")
+    assert store.get(("audit", "C-1"), "call-s").value["result_status"] == "error"
+
+
 def test_an_edited_call_is_gated_and_audited_with_the_arguments_that_ran(monkeypatch):
     """langchain 1.7.1 swaps a reviewer's edit in inside the approval layer's
     own `wrap_tool_call`. Every gate that logs or checks arguments has to sit

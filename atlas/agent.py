@@ -28,24 +28,13 @@ below (`max_tokens=16_000`) rather than silently dropping it -
 the middleware argument is the only thing this chapter's increment changes
 about `resolve_agent`.
 
-Chapter 12, "Context Engineering", adds `ContextBudget` (see
-"Compose with summarization"). The chapter's own snippet shows the
-cumulative stack at that chapter, `[pii, context_budget, summarizer,
-AuthorityGate(), approval]`, with `context_budget = ContextBudget(BUDGET)`;
-the model binding it prints is the string id, for brevity. The REAL
-`resolve_agent` below reuses the existing `summarizer` instance rather than
-constructing a second `SummarizationMiddleware`: `create_agent`
-identifies middleware by class alone for any type without a further
-discriminator (the same rule Chapter 8's `pii_type` collision illustrated
-for `PIIMiddleware`), so two separate `SummarizationMiddleware` instances -
-even with identical config - collide with `AssertionError: Please remove
-duplicate middleware instances.`
-`ContextBudget` is the first `wrap_model_call` hook in the stack; it wraps
-the model invocation itself, which always runs after every `before_model`
-hook (`pii`'s and `summarizer`'s) regardless of its list position - so
-summarization still compresses the durable history before `ContextBudget`
-trims the per-call view of it, satisfying "Budget and summarization must
-compose in the right order" structurally, not by list ordering.
+Chapter 12, "Context Engineering", adds `ContextBudget`, and the two rules from
+Chapter 8 that this agent had been missing: `call_limit` and `failed_reads`.
+`ContextBudget` trims what each model call sees. It wraps the call, which always runs
+after every `before_model` rule, so the summary is written first wherever the two sit
+in the list. Reuse the one `summarizer`: `create_agent` tells rules apart by name, and
+a second `SummarizationMiddleware` raises `AssertionError: Please remove duplicate
+middleware instances.`
 
 Chapter 23, "Security, Privacy, Cost, and Governance", folds in the five
 middleware (each with its async twin, sharing one helper, the Chapter 8
@@ -76,7 +65,14 @@ from atlas.containment import RevocationGate
 from atlas.context import BUDGET, ContextBudget
 from atlas.cost import TenantBudgetGuard
 from atlas.memory import build_dev_store
-from atlas.middleware import AuthorityGate, approval, pii, summarizer
+from atlas.middleware import (
+    AuthorityGate,
+    approval,
+    call_limit,
+    failed_reads,
+    pii,
+    summarizer,
+)
 from atlas.security import AtlasContext, InjectionGuard, RoleAuthorityGate
 from atlas.tools import lookup_ticket, search_kb, set_ticket_status
 from atlas.tracing import trace_config
@@ -104,9 +100,8 @@ def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-5"):
 # and the answer together, so a cap sized for the answer alone can cut it off.
 model = init_chat_model("claude-sonnet-5", max_tokens=16_000)
 
-# Chapter 12: the explicit per-turn context budget. See "Enforcing the
-# budget" - BUDGET (history=4000, retrieved=2000) lives in atlas/context.py,
-# shared with atlas/graph.py's `answer`, which caps retrieved docs to it.
+# Chapter 12: BUDGET (history=4000, retrieved=2000) lives in atlas/context.py, and
+# atlas/graph.py's `triage` and `retrieve` read the same one.
 context_budget = ContextBudget(BUDGET)
 
 # Chapter 13 / Chapter 23: each gate writes to the store the graph it runs in
@@ -121,6 +116,7 @@ store = build_dev_store()
 
 RESOLVE_MIDDLEWARE = [
     RevocationGate(store),
+    call_limit,
     pii,
     context_budget,
     summarizer,
@@ -128,6 +124,7 @@ RESOLVE_MIDDLEWARE = [
     AuditGate(store),
     RoleAuthorityGate(),
     AuthorityGate(),
+    failed_reads,
     InjectionGuard(),
     TenantBudgetGuard(store),
 ]  # <1>
@@ -142,7 +139,11 @@ resolve_agent = create_agent(
     # "LangGraph"; this names it "resolve-agent" - see "Naming the fleet".
 )
 
-# 1. Order is the whole point: the first entry is the outermost wrapper, so
+# 1. Order is the whole point: the first entry is the outermost wrapper.
+#    `call_limit` comes before `summarizer`, so a run that has reached its limit
+#    doesn't pay for one more summary. `failed_reads` sits outside
+#    `InjectionGuard`, so the sentence it writes for a failed lookup isn't tagged
+#    as untrusted text, and inside `AuditGate`, which records the error.
 #    PII redaction runs before summarization and before the model ever sees
 #    the raw text. See "Composing the stack". `context_budget` sits between
 #    `pii` and `summarizer`, mirroring the chapter's own ordering of the two

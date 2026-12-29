@@ -1,92 +1,113 @@
 """Chapter 12, "Context Engineering" - the context budget.
 
-See "Enforcing the budget". Atlas's context window is now a resource it
-manages on purpose, not a buffer that fills until it overflows. `Budget` is
-a per-turn allocation of the model's context window. `trim_history` is the
-one trim every bounded model call shares: the most recent turns that fit the
-history slice, starting on a human turn. It returns a new list and never
-touches the durable history in state or the checkpoint.
+`Budget` says how many tokens of each model call go to the conversation and how many
+to looked-up articles. `BUDGET` is Atlas's one budget, so its users can't drift apart.
 
-Two callers apply it. `atlas.graph`'s `triage` node hands its classifier
-`trim_history(state["messages"], BUDGET.history)`, so the graph's own model
-call is bounded. `ContextBudget` is the `AgentMiddleware` that applies it to
-every call `resolve_agent` (atlas/agent.py) makes, via `wrap_model_call`,
-rewriting the *view* the model sees this turn (that distinction is the seam:
-`wrap_model_call` rewrites the request, `before_model` would mutate
-persisted state).
+`trim_history` makes the view of a conversation that one model call gets. It returns a
+new list and never touches the one it was given, so the saved conversation keeps every
+message. Three callers use it: `triage` and `triage_with_command` in atlas/graph.py
+(with the scripted Triage of `build_graph(model=...)`), and `ContextBudget`, a rule
+that covers every call of the finished Resolve in atlas/agent.py.
 
-`select_docs` is the hot-path half of *select*: rank retrieved documents by
-score and cap them to the retrieved slice, instead of handing the model
-every document the search returned. `atlas.graph`'s `retrieve` node calls it
-on the search results with `BUDGET.retrieved`, before `route_after_retrieve`
-reads the list, so an article larger than the whole slice leaves the list
-empty and takes Chapter 6's path (retry, then escalate) instead of reaching
-`answer`. The richer, long-term-memory half of select is Chapters 13-14.
+Older turns leave whole, so a tool result never loses its call. A summary at the front
+stays, because the turns that it replaced are gone from the saved conversation: until
+v1.3 the trim cut it first. The newest question is always kept too. Until v1.3 a newest turn larger than its slice left nothing at all, and the
+model was called with no messages. Now `clear_results` empties that turn's older tool
+results, and `DoesNotFit` stops the call if that isn't enough. In Triage the graph's
+`hand_over` turns the error into a sentence for the customer. In Resolve it ends the run.
 
-`BUDGET` is Atlas's one allocation (history=4000, retrieved=2000), shared by
-`triage`, by `ContextBudget` on `resolve_agent`, and by `retrieve`, so the
-slices cannot drift apart.
+`ContextBudget` works in `wrap_model_call`, which changes the request. `before_model`
+would change the saved conversation. The system prompt and the tool definitions travel
+outside `request.messages`, so they are neither trimmed nor counted.
 
-`ContextBudget`'s trim lives in `_view`, shared by `wrap_model_call` and its
-async twin `awrap_model_call` (Chapter 8 states the rule for
-`wrap_tool_call`; Chapter 12 extends it to `wrap_model_call`: under
-`ainvoke`/`astream` the model node calls the async hook, and a middleware
-with only the sync one raises `NotImplementedError` there).
+`select_docs` picks the articles. `retrieve` calls it before `route_after_retrieve`
+reads the list, so an article larger than the whole slice can leave the list empty, and
+then a person gets the question. The log is the only place that says why.
+"""
 
-The trim passes no `include_system`: `ModelRequest.messages` excludes the
-system message (`create_agent` carries it as `request.system_message` and
-prepends it only when it calls the model), so there is no system prompt in
-the list to keep, and the prompt never counts against `history`. The same
-holds for `triage`: its classifier's system prompt lives on the agent, not
-in `state["messages"]`.
-
-`atlas/state.py`'s `Doc` has carried `score: float` since Chapter 5 (set
-by the retriever); `select_docs` is its first reader."""
-
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AnyMessage, HumanMessage, trim_messages
-from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.messages.utils import (
+    convert_to_messages,
+    count_tokens_approximately,
+)
 
 from atlas.state import Doc
+
+log = logging.getLogger("atlas")
 
 
 @dataclass
 class Budget:
-    """A per-turn allocation of the model's context window, in tokens.
-    System prompt, scratch, and headroom take the remainder."""
+    """Tokens of each model call, by use. The system prompt, the tool definitions,
+    and the reply are outside it, so leave room for them."""
 
-    history: int  # reserved for conversation history
-    retrieved: int  # reserved for retrieved documents
+    history: int  # the conversation, with the newest question
+    retrieved: int  # looked-up articles
 
 
-BUDGET = Budget(history=4000, retrieved=2000)  # Atlas's allocation
+BUDGET = Budget(history=4000, retrieved=2000)  # Atlas's budget
+
+CLEARED = "[Removed to save space. Look it up again if you need it.]"
+
+
+class DoesNotFit(ValueError):
+    """The newest turn is larger than its slice, even with old results cleared."""
+
+
+def clear_results(turn: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
+    """Clear the oldest results of one turn until it fits. The question, every
+    call, and the results that the model hasn't read yet stay whole."""
+    turn = list(turn)
+    newest_call = max((i for i, m in enumerate(turn) if m.type == "ai"), default=0)
+    for i, message in enumerate(turn[:newest_call]):
+        if count_tokens_approximately(turn) <= max_tokens:
+            break
+        if message.type == "tool":
+            cleared = {"content": CLEARED, "artifact": None}
+            turn[i] = message.model_copy(update=cleared)
+    if (size := count_tokens_approximately(turn)) > max_tokens:
+        raise DoesNotFit(f"The newest turn needs {size} tokens, not {max_tokens}.")
+    return turn
+
+
+def is_summary(message: AnyMessage) -> bool:
+    """LangChain marks the message that its summary rule writes."""
+    return message.additional_kwargs.get("lc_source") == "summarization"
 
 
 def trim_history(messages: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
-    """The most recent turns that fit the history slice, as a new list.
-    The one trim every bounded model call shares."""
-    return trim_messages(
+    """The newest question and what followed it, then the older turns that fit."""
+    messages = convert_to_messages(messages)  # a bare string is a question
+    if messages and is_summary(messages[0]):  # it stands in for turns that are gone
+        room = max_tokens - count_tokens_approximately(messages[:1])
+        return [messages[0], *trim_history(messages[1:], room)]
+    view = trim_messages(
         messages,
         max_tokens=max_tokens,
         token_counter=count_tokens_approximately,
-        strategy="last",  # keep the most recent turns
-        start_on="human",
+        strategy="last",
+        start_on="human",  # a turn stays or goes as a whole
     )
+    if view or not messages:
+        return view
+    questions = [i for i, m in enumerate(messages) if m.type == "human"]
+    return clear_results(messages[questions[-1] if questions else 0 :], max_tokens)
 
 
 class ContextBudget(AgentMiddleware):
-    """Enforce the budget on every model call - without deleting anything
-    from persisted state."""
+    """Trim what each model call sees. The saved conversation keeps everything."""
 
     def __init__(self, budget: Budget) -> None:
         self.budget = budget
 
     def _view(self, request: ModelRequest) -> ModelRequest:
-        trimmed = trim_history(request.messages, self.budget.history)
-        return request.override(messages=trimmed)
+        view = trim_history(request.messages, self.budget.history)
+        return request.override(messages=view)
 
     def wrap_model_call(
         self,
@@ -104,13 +125,13 @@ class ContextBudget(AgentMiddleware):
 
 
 def select_docs(docs: list[Doc], max_tokens: int) -> list[Doc]:
-    """Take the highest-scored docs that fit the retrieved slice.
-    Include the best few that fit, not everything fetched."""
+    """The best-scored articles that fit. One that can never fit is logged."""
     kept, used = [], 0
     for doc in sorted(docs, key=lambda d: d["score"], reverse=True):
         cost = count_tokens_approximately([HumanMessage(doc["text"])])
-        if used + cost > max_tokens:
-            continue
-        kept.append(doc)
-        used += cost
+        if cost > max_tokens:
+            log.warning("article %s: %d tokens, slice %d", doc["id"], cost, max_tokens)
+        if used + cost <= max_tokens:
+            kept.append(doc)
+            used += cost
     return kept

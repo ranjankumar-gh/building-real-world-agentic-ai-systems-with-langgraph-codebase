@@ -362,6 +362,23 @@ def test_an_article_larger_than_the_slice_retries_then_escalates(monkeypatch):
     assert said == ["I'm passing you to a person."]
 
 
+def test_a_message_larger_than_the_slice_is_passed_to_a_person(monkeypatch):
+    """Chapter 12: `trim_history` stops the call, and `hand_over` answers."""
+
+    def classify(messages):
+        raise AssertionError("the model must not be called")
+
+    monkeypatch.setattr(graph_module, "classify", classify)
+    config = {"configurable": {"thread_id": "test-thread-giant-message"}}
+
+    result = graph.invoke({"messages": [HumanMessage("x" * 20_000)]}, config)
+
+    assert result["messages"][-1].text == (
+        "Sorry, I can't answer that right now, so I'm passing you to a person."
+    )
+    assert result["ticket"]["status"] == "escalated"
+
+
 def test_triage_hands_classify_the_history_slice_and_state_keeps_every_turn(
     monkeypatch,
 ):

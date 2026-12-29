@@ -12,8 +12,8 @@ Each rule covers every model call or every tool call, so it lives here and not i
   one type (one for input, one for output) make `create_agent` raise
   `AssertionError: Please remove duplicate middleware instances.` One instance
   with both flags covers both directions.
-- `summarizer` replaces old messages with a summary past a token threshold. A
-  stopgap until Chapter 12's context budget.
+- `summarizer` replaces old messages with a summary past a token threshold, in
+  the saved conversation. Chapter 12's budget trims only what one call sees.
 - `approval` is a `RecordingApproval`, a `HumanInTheLoopMiddleware` that pauses
   after the model on a call that would close a ticket, and writes the ids of the calls
   a human approved (or edited) to the `approved_calls` state key. An edit's new
