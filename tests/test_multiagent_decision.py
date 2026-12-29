@@ -54,17 +54,48 @@ def test_the_camp_table_in_dollars():
     assert cents(conversation(one_by_one(), cached=True)) == 25
     assert cents(conversation(all_at_once())) == 16
     assert cents(conversation(all_at_once(), cached=True)) == 19
-    assert cents(with_helpers()) == cents(with_helpers(cached=True)) == 30
+    assert cents(with_helpers()) == 30
+    assert cents(with_helpers(cached=True)) == 28
+    assert cents(with_helpers(cached=True, one_ahead=True)) == 25
 
 
-def test_a_cache_makes_a_helper_dearer_because_it_reads_its_page_once():
+def test_storing_a_helpers_whole_page_only_costs_more():
     assert conversation(helper(), cached=True) > conversation(helper())
 
 
+def test_helpers_can_share_their_instructions_by_hand():
+    """The handbook, the helper's own two replies, and its first reply read back
+    cost the same with a cache as without: 5,500 + 5 * 1,000."""
+    the_rest = 10 * (5_500 + 5_000)
+    alone = 10 * (1.25 + 0.1) * 1_500  # each stores them, and reads them back
+    shared = (1.25 + 19 * 0.1) * 1_500  # one stores them, for 19 reads
+    the_lead = 1.25 * 1_500 + 0.1 * 1_500 + 1.25 * 5_500 + 5 * 1_000
+    assert with_helpers(cached=True) == pytest.approx(the_rest + alone + the_lead)
+    assert with_helpers(cached=True, one_ahead=True) == pytest.approx(
+        the_rest + shared + the_lead
+    )
+
+
+def test_a_lead_that_writes_the_notes_again_loses_the_time_it_won():
+    rewritten = 10 * conversation(helper()) + conversation(lead(replies=10))
+    assert rewritten == with_helpers() + 5 * 4_500 == 171_000
+    assert round(100 * dollars(rewritten)) == 34
+    took = seconds()
+    assert took["ten helpers, and the lead writes it all again"] > took["all at once"]
+
+
 def test_more_questions_pay_the_helpers_back():
-    """Two without a cache, 11 with one, if nobody clears the handbooks."""
+    """Two without a cache, and six to nine with one, if nobody clears the
+    handbooks and no pause empties the cache."""
     assert questions_until_even() == 2
-    assert questions_until_even(cached=True) == 11
+    assert questions_until_even(cached=True) == 9
+    assert questions_until_even(cached=True, one_ahead=True) == 6
+
+
+def test_the_size_of_a_handbook_alone_never_pays_the_helpers_back(monkeypatch):
+    for size in (500, 5_000, 50_000):
+        monkeypatch.setattr(sums, "HANDBOOK", size)
+        assert with_helpers() - conversation(all_at_once()) == 67_500
 
 
 def test_seconds_by_hand():
@@ -73,6 +104,7 @@ def test_seconds_by_hand():
         "all at once": 5 + 2 + 50,
         "all at once, one short answer": 12,
         "ten helpers": 5 + 12 + 5,
+        "ten helpers, and the lead writes it all again": 5 + 12 + 50,
     }
 
 

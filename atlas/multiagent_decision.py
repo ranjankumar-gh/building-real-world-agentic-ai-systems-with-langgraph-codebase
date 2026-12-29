@@ -2,7 +2,7 @@
 build it.
 
 `conversation` prices one agent's calls. A job that's split is several
-conversations, so its price is their sum: see "What does it cost?" and
+conversations, so its price is their sum: see "What does a split cost?" and
 "In code" in the chapter. The unit is one input token at the full price, so
 multiply by your model's input price for money. The four rates are Claude
 Sonnet 5's, compared with its input price of $2 for a million tokens
@@ -65,24 +65,35 @@ def helper() -> list[tuple[int, int]]:
     return [(INSTRUCTIONS, REPLY), (HANDBOOK, REPLY)]
 
 
-def lead() -> list[tuple[int, int]]:
-    """Starts every helper in one call, and answers from their reports."""
-    return [(INSTRUCTIONS, REPLY), (CAMPS * REPLY, REPLY)]
+def lead(replies: int = 1) -> list[tuple[int, int]]:
+    """Starts every helper in one call, and adds one short reply. With
+    `replies=CAMPS`, it writes the notes out again."""
+    return [(INSTRUCTIONS, REPLY), (CAMPS * REPLY, replies * REPLY)]
 
 
-def with_helpers(more: int = 0, cached: bool = False) -> float:
-    """The whole split. A helper's page is read once after it's stored, so a
-    cache would only make it dearer: the lead alone gets one."""
+def with_helpers(more: int = 0, cached: bool = False, one_ahead: bool = False) -> float:
+    """The whole split, and `more` questions to the lead. The helpers can share
+    their instructions in a cache, and nothing else: each reads its handbook once,
+    so storing that would only cost more. Started together, every helper stores
+    the instructions. With `one_ahead`, the first stores them for the rest, who
+    wait until its first reply has begun."""
     helpers = CAMPS * conversation(helper())
+    if cached:
+        reads = 2 * CAMPS  # each helper sends its instructions twice
+        stores = 1 if one_ahead else CAMPS
+        shared = stores * STORE + (reads - stores) * REREAD
+        helpers += INSTRUCTIONS * (shared - reads)
     return helpers + conversation(lead() + [(0, REPLY)] * more, cached)
 
 
-def questions_until_even(cached: bool = False) -> int:
+def questions_until_even(cached: bool = False, one_ahead: bool = False) -> int:
     """How many more questions, each answered from what's on the page, until the
-    split has cost no more than the one agent that read everything."""
+    split has cost no more than the one agent that read everything. A question's
+    own words count as nothing. With a cache, no pause may be long enough to empty
+    it: five minutes, unless you pay for more."""
     for more in range(1, 1_000):
         alone = conversation(all_at_once() + [(0, REPLY)] * more, cached)
-        if with_helpers(more, cached) <= alone:
+        if with_helpers(more, cached, one_ahead) <= alone:
             return more
     raise ValueError("Never, within 1,000 questions.")
 
@@ -91,11 +102,15 @@ SECONDS_PER_REPLY, SECONDS_PER_LOOKUP = 5, 2  # 500 tokens written, one page fet
 
 
 def seconds() -> dict[str, int]:
-    """Time spent writing and fetching. Reading time isn't counted."""
+    """Time spent writing and fetching. Reading time isn't counted. A helper's
+    report is one reply, whether it's a camp's notes or a yes or no, thinking
+    included, so ten helpers take as long for a short answer as for the notes."""
     write, fetch = SECONDS_PER_REPLY, SECONDS_PER_LOOKUP
+    helpers = write + (write + fetch + write)
     return {
         "one by one": write + CAMPS * (fetch + write),
         "all at once": write + fetch + CAMPS * write,
         "all at once, one short answer": write + fetch + write,
-        "ten helpers": write + (write + fetch + write) + write,
+        "ten helpers": helpers + write,
+        "ten helpers, and the lead writes it all again": helpers + CAMPS * write,
     }
