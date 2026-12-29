@@ -1,0 +1,157 @@
+"""Chapter 16 - Atlas's research lead, with each helper as an ordinary tool.
+
+`atlas/research.py` builds the same team by hand, as a graph with a step for each
+helper. This one is shorter, and it's the one to copy: the lead calls a helper as it
+would call a search, and the helper's report is the tool's result. So two helpers can
+work side by side, and the count of helpers asked starts again with each question.
+
+`briefing` adds the customer's own words to the lead's task, so a fact that the lead
+forgets ("I'm in Germany") still arrives. Only the helper that searches Atlas's own
+pages gets them. `ask_web` gets the task alone, because what it's told can end up in a
+search box outside the company. Nothing checks what the lead writes in that task.
+
+Three rules handle what goes wrong. `helper_failed` turns a helper's crash into a
+report that says so. `ToolCallLimitMiddleware` refuses a helper past `MAX_ASKED`. And
+`LastWord` then takes the tools away, so that the lead has to answer with what it has.
+
+A step limit on the lead doesn't reach a helper, which is called inside a tool. So
+each helper has its own limit (`call_limit`, eight model calls).
+"""
+
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ModelRequest,
+    ModelResponse,
+    ToolCallLimitMiddleware,
+    ToolCallRequest,
+    ToolErrorMiddleware,
+)
+from langchain.tools import ToolRuntime, tool
+from langchain_core.messages import AnyMessage, SystemMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph.state import CompiledStateGraph
+
+from atlas.middleware import call_limit, redact_email
+from atlas.security import UNTRUSTED_NOTE, screen_untrusted
+from atlas.tools import search_kb, text_of, web_search_tool
+
+log = logging.getLogger("atlas")
+
+MAX_ASKED = 6  # helpers for one question; the same as MAX_HANDOFFS in research.py
+
+REPORT = (
+    "You look things up for a colleague, who sees only your last message. Do the job "
+    "you're given and no more. Report what you found and where. If you didn't find "
+    "it, or a search failed, say that. Don't fill the gap from memory."
+)
+
+docs_helper = create_agent(
+    model="claude-sonnet-5",
+    tools=[search_kb],
+    system_prompt=REPORT,
+    middleware=[call_limit],
+    name="doc-research",
+)
+web_helper = create_agent(
+    model="claude-sonnet-5",
+    tools=[web_search_tool],
+    system_prompt=REPORT,
+    middleware=[call_limit],
+    name="web-research",
+)
+
+
+def briefing(task: str, messages: Sequence[AnyMessage]) -> str:
+    """The lead's task, and then what the customer wrote, word for word."""
+    words = [redact_email(text_of(m)) for m in messages if m.type == "human"]
+    return "\n".join([f"Your job: {task}", "What the customer wrote:", *words])
+
+
+@tool
+def ask_docs(task: str, runtime: ToolRuntime) -> str:
+    """Look something up in our own help pages. Not for other companies' rules."""
+    page = briefing(task, runtime.state["messages"])
+    result = docs_helper.invoke({"messages": [("user", page)]})
+    return screen_untrusted(text_of(result["messages"][-1]), source="ask_docs")
+
+
+@tool
+def ask_web(task: str) -> str:
+    """Look something up on the public web. Not for our own rules. Leave out
+    anything about the customer: the task may be typed into a search box."""
+    result = web_helper.invoke({"messages": [("user", f"Your job: {task}")]})
+    return screen_untrusted(text_of(result["messages"][-1]), source="ask_web")
+
+
+def say_no_report(exc: Exception, request: ToolCallRequest) -> str:
+    log.error("%s failed", request.tool_call["name"], exc_info=exc)
+    return "This helper stopped with an error, so there's no report."
+
+
+helper_failed = ToolErrorMiddleware(say_no_report, tools=[ask_docs, ask_web])
+
+LAST_WORD = (
+    "You can't ask for more. Answer now with the reports you have, and say plainly "
+    "what you couldn't find out."
+)
+
+
+def asked(messages: Sequence[AnyMessage]) -> int:
+    """How many helpers have been called since the customer last wrote."""
+    count = 0
+    for message in reversed(messages):
+        if message.type == "human":
+            break
+        count += message.type == "tool"
+    return count
+
+
+class LastWord(AgentMiddleware):
+    """At the limit, the lead's next reply can only be an answer."""
+
+    def _closed(self, request: ModelRequest) -> ModelRequest:
+        if asked(request.messages) < MAX_ASKED:
+            return request
+        prompt = f"{request.system_prompt}\n\n{LAST_WORD}"
+        return request.override(
+            tool_choice={"type": "none"}, system_message=SystemMessage(prompt)
+        )
+
+    def wrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
+    ) -> ModelResponse:
+        return handler(self._closed(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        return await handler(self._closed(request))
+
+
+LEAD = (
+    "You answer the customer, and helpers look things up for you. A helper sees only "
+    "what you write in its task, so say what to find, why, and what to leave out. "
+    "Don't add a guess of your own to a task. If a report says something wasn't "
+    f"found, tell the customer so. {UNTRUSTED_NOTE}"
+)
+
+
+def build_lead(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
+    return create_agent(
+        model="claude-sonnet-5",
+        tools=[ask_docs, ask_web],
+        system_prompt=LEAD,
+        middleware=[
+            ToolCallLimitMiddleware(run_limit=MAX_ASKED),
+            LastWord(),
+            helper_failed,
+        ],
+        checkpointer=checkpointer,
+        name="research-lead",
+    )

@@ -68,6 +68,10 @@ without one - they are not required for the rest of the suite to pass.
   names, and `hear` puts a customer's message on the slip while somebody is deciding. The finished
   agent in `atlas/graph.py` uses the same `approval_gate`. `approval` in `atlas/middleware.py` now
   asks only before a ticket is closed. Until Chapter 23, the name in an answer is a claim.
+- **Chapter 16, The Supervisor Pattern.** The chapter's own code is `atlas/research_lead.py`, where
+  each helper is an ordinary tool and code adds the customer's own words to its briefing. The
+  supervisor in `atlas/research.py` is the version built by hand, and later chapters run it. Every
+  question to it has to send `"handoffs": 0`.
 - **Chapter 22, Deployment and Scaling.** `langgraph up` comes from the separate `langgraph-cli`
   package, which is NOT a dependency of this repo and which `uv sync` does not install. Install it
   as a tool: `uv tool install langgraph-cli`. Note that the `pip install langgraph-cli` form in the

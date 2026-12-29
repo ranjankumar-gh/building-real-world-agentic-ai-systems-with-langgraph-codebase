@@ -1,13 +1,22 @@
 """Chapter 16, "The Supervisor Pattern (and Swarm as Contrast)" - Atlas's
 research extension, built as a hand-rolled tool-calling supervisor.
 
-See "Building the supervisor by hand". Chapter 15 put this split to its own
-test, and it isn't worth it for the two short lookups here: seven model calls,
-one after another, against two for one agent with both tools
-(`tests/test_split_cost.py`). It starts to pay when the pages are long and more
-questions follow. It's built so that you can see how one works - by hand, from
-`create_agent` and `Command`-based handoff tools - specifically so the
-*handoff payload* is owned rather than defaulted away by a prebuilt library.
+The chapter's own code is `atlas/research_lead.py`, where a helper is an ordinary
+tool. That's shorter, it lets two helpers work at once, and it's the one to copy.
+This graph is what later chapters run, and it still has two uses: your own code runs
+between a helper's report and the lead, and each helper is a step on the graph's map.
+
+Chapter 15 put this split to its own test, and it isn't worth it for the two short
+lookups here: seven model calls, one after another, against two for one agent with
+both tools (`tests/test_split_cost.py`). It starts to pay when the pages are long and
+more questions follow. It's built by hand from `create_agent` and `Command`-based
+handoff tools, so the
+*handoff payload* (the briefing, in the chapter's word) is owned rather than
+defaulted away by a prebuilt library.
+
+What it doesn't do: the briefing is only what the lead wrote, so a customer's "I'm in
+Germany" can go missing. And nothing resets `handoffs` between two questions in one
+conversation, so every question has to send `"handoffs": 0`.
 
 `ResearchState` carries the shared conversation plus two extras: `assignment`,
 the scoped sub-task a specialist reads instead of the full transcript, and
@@ -39,7 +48,7 @@ again. Chapter 17's `Send` is how work runs side by side.
 The tool reads `runtime.state` from the coordinator's own graph, so the
 coordinator's state schema must carry `handoffs`: `SupervisorState` extends
 `AgentState` with it, and `supervisor` passes `state_schema=SupervisorState`.
-The run's input seeds `handoffs` at 0.
+The run's input seeds `handoffs` at 0, for every question.
 
 The tool is named explicitly - `@tool(f"delegate_to_{specialist}", ...)` -
 rather than left to default to the wrapper function's own name. Every call to
@@ -59,8 +68,10 @@ turn, so `report` passes the finding through `atlas/security.py`'s
 `screen_untrusted` (Chapter 23) first: a finding that matches the injection
 scan is withheld, and the rest is wrapped in `<untrusted-content>` tags, the
 same two checks `InjectionGuard` runs on a tool result. `findings` keeps the
-raw text, and `compile_findings` screens it the same way, so a finding the
-coordinator never saw is not handed to the customer at the bound's exit.
+raw text, and `compile_findings` leaves out what that screen withheld, so a finding
+the coordinator never saw is not handed to the customer at the bound's exit. A helper
+that raises is reported as failed (`no_report`), and each has its own limit of eight
+model calls, because a graph's step limit doesn't reach an agent called in a function.
 The coordinator's prompt says what the tags and the withheld notice mean.
 
 `build_supervisor_graph` wires it: `supervisor` -> a specialist (by the
@@ -110,14 +121,16 @@ fresh run.
 """
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from operator import add
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 from langchain.agents import AgentState, create_agent
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from langgraph.errors import NodeError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
@@ -125,8 +138,11 @@ from langgraph.store.base import BaseStore
 from langgraph.types import Command, RetryPolicy, Send
 
 from atlas.memory import SAFE_ID
-from atlas.security import screen_untrusted
+from atlas.middleware import call_limit
+from atlas.security import WITHHELD, screen_untrusted
 from atlas.tools import search_kb, text_of, web_search_tool
+
+log = logging.getLogger("atlas")
 
 
 class ResearchState(TypedDict):
@@ -163,7 +179,7 @@ def make_handoff(specialist: str, description: str) -> BaseTool:
             update={
                 "assignment": task,  # the scoped sub-task, not the transcript
                 "messages": [call, ack, *refused],  # the call AND its answers
-                "handoffs": runtime.state["handoffs"] + 1,
+                "handoffs": runtime.state.get("handoffs", 0) + 1,
             },
             graph=Command.PARENT,  # routes in the parent graph, where specialists live
         )
@@ -204,7 +220,10 @@ def report(specialist: str, finding: str) -> HumanMessage:
 def web_research(state: ResearchState) -> dict:
     """A specialist node: reads its SCOPED assignment, not the transcript."""
     agent = create_agent(
-        model="claude-sonnet-5", tools=[web_search_tool], name="web-research"
+        model="claude-sonnet-5",
+        tools=[web_search_tool],
+        middleware=[call_limit],  # the graph's step limit doesn't reach in here
+        name="web-research",
     )
     result = agent.invoke(
         {"messages": [{"role": "user", "content": state["assignment"]}]}
@@ -224,7 +243,10 @@ def doc_research(state: ResearchState) -> dict:
     distinct trace name, so a trace tree does not read as the same
     specialist calling itself twice."""
     agent = create_agent(
-        model="claude-sonnet-5", tools=[search_kb], name="doc-research"
+        model="claude-sonnet-5",
+        tools=[search_kb],
+        middleware=[call_limit],
+        name="doc-research",
     )
     result = agent.invoke(
         {"messages": [{"role": "user", "content": state["assignment"]}]}
@@ -246,13 +268,39 @@ def route_from_specialist(state: ResearchState) -> str:
     return "supervisor"
 
 
-def compile_findings(state: ResearchState) -> dict:
-    """The bound's exit: answer with what the specialists found so far."""
-    found = "\n".join(
-        f"- {f['source']}: {screen_untrusted(f['result'], f['source'])}"  # Ch23
-        for f in state["findings"]
+def no_report(
+    state: ResearchState, error: NodeError
+) -> Command[Literal["supervisor", "compile"]]:
+    """A helper that raised still reports: it says that it found nothing."""
+    log.error("%s failed", error.node, exc_info=error.error)
+    failed = "stopped with an error, so there's no report."
+    return Command(
+        update={
+            "findings": [{"source": error.node, "error": failed}],
+            "messages": [HumanMessage(f"{error.node} {failed}", name=error.node)],
+        },
+        goto=route_from_specialist(state),
     )
-    return {"messages": [AIMessage(f"Handoff limit reached. Findings:\n{found}")]}
+
+
+OUT_OF_TIME = "I couldn't finish looking into this."
+
+
+def compile_findings(state: ResearchState) -> dict:
+    """The bound's exit: no answer, but what was found, in the customer's terms.
+
+    Each handoff leaves one finding, so the last `handoffs` of them belong to this
+    question. A finding that the coordinator wasn't shown isn't shown here either."""
+    found = [
+        f"- {f['result']}"
+        for f in state["findings"][-state["handoffs"] :]
+        if "error" not in f and screen_untrusted(f["result"], "") != WITHHELD
+    ]
+    if not found:
+        return {"messages": [AIMessage(f"{OUT_OF_TIME} I found nothing I can use.")]}
+    listed = "\n".join(dict.fromkeys(found))  # the same report twice is one line
+    said = f"{OUT_OF_TIME} This is what I found, and nobody has checked it:\n{listed}"
+    return {"messages": [AIMessage(said)]}
 
 
 def build_supervisor_graph(
@@ -261,8 +309,8 @@ def build_supervisor_graph(
     """Wire the coordinator, the specialists, and the bound's exit."""
     g = StateGraph(ResearchState)
     g.add_node("supervisor", coordinator, destinations=("web_research", "doc_research"))
-    g.add_node("web_research", web_research)
-    g.add_node("doc_research", doc_research)
+    g.add_node("web_research", web_research, error_handler=no_report)
+    g.add_node("doc_research", doc_research, error_handler=no_report)
     g.add_node("compile", compile_findings)
     g.add_edge(START, "supervisor")
     g.add_edge("supervisor", END)  # normal exit: the coordinator answered
@@ -274,7 +322,7 @@ def build_supervisor_graph(
     return g.compile()
 
 
-supervisor_graph = build_supervisor_graph()  # invoke with "handoffs": 0
+supervisor_graph = build_supervisor_graph()  # every question sends "handoffs": 0
 
 
 # --- Chapter 17: Send-based map-reduce -------------------------------------
