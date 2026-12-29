@@ -215,10 +215,14 @@ def resume_research(thread_id: str, max_concurrency: int = 8) -> dict:
 
 def take_message(thread_id: str, text: str, ticket: dict | None = None) -> dict:
     """Keep the wish, note that there's something to read, and answer. If the store
-    is down, the customer still gets the answer."""
+    is down, the customer still gets the answer. A conversation belongs to one
+    customer, or one's sentences would become the other's notes."""
     config = {"configurable": {"thread_id": thread_id}}
     before = graph.get_state(config).values
-    ticket = ticket or before.get("ticket") or {}
+    saved = before.get("ticket") or {}
+    ticket = ticket or saved
+    if saved.get("customer_id") not in (None, ticket.get("customer_id")):
+        raise ValueError("a second customer needs a conversation of their own")
     if customer := ticket.get("customer_id"):
         store, ticket_id = graph.store, ticket.get("id")
         seen = len(before.get("messages", []))

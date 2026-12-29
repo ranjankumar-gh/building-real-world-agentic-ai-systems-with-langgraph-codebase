@@ -382,6 +382,10 @@ CALL, TEXT, EMAIL = "contact_call", "contact_text", "contact_email"
         ("Why did you stop emailing me?", {}),
         ("Don't stop texting me.", {}),
         ("Your bot won't stop texting me", {}),  # a refusal, and missed
+        # a line that a mail program broke
+        ("Please don't\ncall me", {CALL: "don't call me"}),
+        ("My sync fails\nstop texting me", {TEXT: "stop texting me"}),
+        ("Only if the server is down\ncall me", {}),
         # missed: put another way
         ("I'd rather not get phone calls", {}),
         # wrong, on the side of "don't"

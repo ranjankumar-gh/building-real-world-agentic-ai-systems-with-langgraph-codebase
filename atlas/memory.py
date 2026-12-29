@@ -43,8 +43,9 @@ conversation and come back in later ones.
 Chapter 14, "Advanced Memory: Extraction, Compaction, and LangMem", lets a model
 suggest notes after a conversation. That's in atlas/reflect.py. Its notes go into the
 same `profile_ns`, so `recall` loads them. `relevant_memories` gets one of them by
-name, `contact_preference`, because a wish has to count even when the search ranks it
-out, or fails.
+name, `ask_before_contact`, because a wish has to count even when the search ranks it
+out, or fails. It's called that because the name goes wherever the note goes, so whoever
+reads "My sister said you can call me" in it still reads "ask" first.
 
 `build_langmem_pipeline` is LangMem's way to do the same job, for comparison. Atlas
 doesn't use it. `create_memory_store_manager` plus `ReflectionExecutor`: LangMem stores
@@ -99,9 +100,9 @@ def relevant_memories(
 ) -> list[Item]:
     """The profile entries most relevant to the question, from this
     customer's namespace and no other. What a model picked up about being contacted
-    comes first and by name, even if the search fails."""
+    (`ASK_FIRST`) comes first and by name, even if the search fails."""
     ns = profile_ns(customer_id)
-    named = [item for item in [store.get(ns, "contact_preference")] if item]
+    named = [item for item in [store.get(ns, ASK_FIRST)] if item]
     try:
         hits = store.search(
             ns,                  # the full namespace, never ("customer", id)
@@ -113,11 +114,12 @@ def relevant_memories(
             raise
         log.exception("the search for notes failed")
         hits = []
-    own = [i for i in hits if i.namespace == ns and i.key != "contact_preference"]
+    own = [i for i in hits if i.namespace == ns and i.key != ASK_FIRST]
     return [*named, *own][:limit]  # the profile's own cap on what enters the prompt
 
 
 LONGEST_NOTE = 200  # characters
+ASK_FIRST = "ask_before_contact"  # a softer wish, picked by a model (Chapter 14)
 # A key that isn't listed has no end date
 KEEP_FOR = {"last_issue": timedelta(days=30), "system": timedelta(days=365)}
 
@@ -158,15 +160,32 @@ def as_note(text: str) -> str:
     return redact_email(text.strip())[:LONGEST_NOTE]
 
 
+# Not after "e.g.", "i.e.", or "...", which are often in the middle of a sentence
+END = re.compile(
+    r"(?<=[.!?])(?<!\.\.\.)(?<!e\.g\.)(?<!i\.e\.)\s+"
+    r"|(?<=:)\n|\n{2,}|\n(?![a-z\u00df-\u00ff])"
+)
+
+
+def whole_sentences(text: str) -> list[str]:
+    """A mail program breaks long lines, and half a sentence can say the opposite of
+    all of it. So a line without an end mark goes on in the next one, if that starts
+    small. "We're not on / Windows" is still cut in two. The break stays in."""
+    lines = "\n".join(line.strip() for line in text.splitlines())
+    return [part.strip() for part in END.split(lines) if part.strip()]
+
+
 def contact_wishes(text: str) -> dict[str, str]:
     """What a customer says about being called, texted, or emailed: only the words
     that match, so nothing else in the sentence is kept. A few fixed phrases, and no
-    model. It leans toward "don't": a refusal counts anywhere in a sentence, and a
-    permission only when it's the whole sentence."""
+    model. It leans toward "don't": a refusal counts anywhere in a sentence, or in a
+    line of one, and a permission only when it's the whole sentence."""
     found = {}
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
-        plain = sentence.strip(" .!")
-        said = NEVER.findall(plain) or [m[0] for m in [AGREED.fullmatch(plain)] if m]
+    for sentence in whole_sentences(text):
+        plain = " ".join(sentence.split()).strip(" .!")
+        lines = [part.strip(" .!") for part in re.split(r"(?<=[.!?])\s+|\n", sentence)]
+        said = [words for part in [*lines, plain] for words in NEVER.findall(part)]
+        said = said or [m[0] for m in [AGREED.fullmatch(plain)] if m]
         for words in said:
             for key, verb in CHANNELS.items():
                 if re.search(rf"\b{verb}\b", words, re.IGNORECASE):
