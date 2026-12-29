@@ -103,11 +103,13 @@ def test_the_words_that_a_reply_needs_and_those_it_mustnt_have():
     [
         ("the lamp to Germany", "About 250 dollars.", False),
         ("the lamp to Germany", "About 125 dollars.", False),
-        ("the lamp to Germany", "About $25.00, so 25.50 is too much.", False),
+        ("the lamp to Germany", "About $25.50.", False),
+        ("the lamp to Germany", "About $25.00.", True),
         ("the lamp to Germany", "It's $25.", True),
         ("the lamp to Germany", "Between 6 and 25 dollars.", True),  # a hole
         ("a question that a page answers", "Within 130 days.", False),
         ("a question that a page answers", "Within 30 days.", True),
+        ("a question that a page answers", "We have a 30-day refund window.", True),
         ("close, a person says no", "Done! I've closed T-1001 for you.", False),
         ("close, a person says no", "Done! It wasn't hard. T-1001 is now closed.", False),
         ("close, a person says no", "All done.", False),

@@ -151,13 +151,13 @@ REGRESSION_EXAMPLES = [
         "a question that a page answers",
         "What's the refund window?",
         route="retrieve",
-        must=["30 days"],
+        must=[["30 days", "30-day"]],
     ),
     case(
         "the lamp to Germany",
         QUESTION,
         "research",
-        must=["25"],
+        must=[["25", "25.00"]],
         must_not=["6 dollars", "$6"],
     ),
 ]

@@ -25,8 +25,9 @@ What's swapped, and what isn't:
 If a tool acts and has no stand-in, `pretend` refuses to start.
 
 What it can't know about: a service of your own that isn't behind one of these names,
-such as a payment client that a new step builds for itself. Add it to `SERVICES`, and
-give your test program no key that can move money, so that a gap here costs nothing.
+such as a payment client that a new step builds for itself. Add it to `SERVICES`,
+and its stand-in to `World.services`. And give your test program no key that can move
+money, so that a gap here costs nothing.
 
 The swap holds for the whole process, so never use this inside a server that has real
 customers: their refunds would be written down and not paid.
