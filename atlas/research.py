@@ -1,10 +1,11 @@
 """Chapter 16, "The Supervisor Pattern (and Swarm as Contrast)" - Atlas's
 research extension, built as a hand-rolled tool-calling supervisor.
 
-See "Building the supervisor by hand". Chapter 15 gave the split decision
-its blessing (`atlas/multiagent_decision.py`): Atlas's research workload is
-parallel-independent, so it earns a multi-agent split. This module builds
-that split the way the chapter argues it should be built - by hand, from
+See "Building the supervisor by hand". Chapter 15 put this split to its own
+test, and it isn't worth it for the two short lookups here: seven model calls,
+one after another, against two for one agent with both tools
+(`tests/test_split_cost.py`). It starts to pay when the pages are long and more
+questions follow. It's built so that you can see how one works - by hand, from
 `create_agent` and `Command`-based handoff tools - specifically so the
 *handoff payload* is owned rather than defaulted away by a prebuilt library.
 
