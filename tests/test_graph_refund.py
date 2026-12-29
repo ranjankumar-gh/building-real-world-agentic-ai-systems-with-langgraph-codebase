@@ -965,13 +965,22 @@ def test_a_program_killed_after_paying(
 
 
 SLOW = """
+import threading
 class Slow(PostgresSaver):  # Triage's result is still on its way when the program dies
     def put(self, config, checkpoint, metadata, versions):
         if metadata["step"] > 0:
             time.sleep(60)
-        return super().put(config, checkpoint, metadata, versions)
+        saved = super().put(config, checkpoint, metadata, versions)
+        if metadata["step"] == 0:
+            question_saved.set()
+        return saved
     def put_writes(self, *args):
         time.sleep(60)
+def pay_and_die_once_saved(*args):  # or it could die before the question was saved
+    assert question_saved.wait(30)
+    pay_and_die(*args)
+question_saved = threading.Event()
+graph_refund.charge_refund = pay_and_die_once_saved
 with Slow"""
 
 
