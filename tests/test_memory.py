@@ -71,6 +71,7 @@ from atlas.memory import (
     profile_ns,
     reflect,
     relevant_memories,
+    save_wishes,
     submit_langmem_reflection,
 )
 
@@ -373,6 +374,9 @@ CALL, TEXT, EMAIL = "contact_call", "contact_text", "contact_email"
         ("Email me, never phone.", {CALL: "never phone"}),
         ("Don't text me, call me.", {TEXT: "Don't text me"}),
         ("Don't call and don't text me", {CALL: "Don't call", TEXT: "don't text me"}),
+        ("Can you stop calling me?", {CALL: "stop calling me"}),
+        ("My sync fails, and please stop texting me", {TEXT: "stop texting me"}),
+        ("I want you to stop emailing me", {EMAIL: "stop emailing me"}),
         # and taking it back
         ("Call me from now on.", {CALL: "Call me from now on"}),
         ("Please call me", {CALL: "Please call me"}),
@@ -385,6 +389,10 @@ CALL, TEXT, EMAIL = "contact_call", "contact_text", "contact_email"
         ("I never call your office", {}),
         ("It's not true that you can call me", {}),
         ("Don't call the API", {}),
+        # they want the messages
+        ("Why did you stop emailing me?", {}),
+        ("Don't stop texting me.", {}),
+        ("Your bot won't stop texting me", {}),  # a refusal, and missed
         # missed: put another way
         ("I'd rather not get phone calls", {}),
         # wrong, on the side of "don't"
@@ -426,6 +434,17 @@ def _embed(texts: list[str]) -> list[list[float]]:
     """A scripted embedding: one number for each word it knows. Not a real one."""
     known = ("sync", "invoice", "tuesday", "call")
     return [[float(w in t.lower()) for w in known] + [0.01] for t in texts]
+
+
+def test_a_wish_is_saved_while_the_embedding_service_is_down():
+    def down(texts):
+        raise ConnectionError("no embeddings today")
+
+    store = InMemoryStore(index={"embed": down, "dims": 5, "fields": ["value"]})
+    save_wishes(store, "C-1", {CALL: "Never call me"}, "T-1")
+    assert load_wishes(store, "C-1") == {CALL: "Never call me"}
+    with pytest.raises(ConnectionError):  # an ordinary note does need it
+        store.put(profile_ns("C-1"), "last_issue", {"value": "sync fails"})
 
 
 def test_a_search_can_rank_a_wish_out_and_the_key_still_finds_it():

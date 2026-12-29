@@ -134,9 +134,14 @@ CHANNELS = {
 VERB = "(?:" + "|".join(CHANNELS.values()) + ")"
 # "call", "call or text", or "call, text, or email"
 VERBS = rf"(?:(?:{VERB},\s+)*{VERB},?\s+(?:or|and)\s+{VERB}|{VERB})"
+# "Stop calling me", "Can you stop calling me?" Not "Why did you stop emailing me?" or
+# "Don't stop texting me", from customers who want the messages.
+STOP = (
+    r"(?:^|(?<=please )|(?<=, )|(?<=\bcan you )|(?<=\bcould you )|(?<=\byou to ))stop"
+)
 # "Don't call me", "never call or text". Not "I never call" or "you never call me".
 DONT = (
-    r"(?<!\bi )(?<!\bwe )(?:don['\u2019]?t|do not|stop|(?<!\byou )never)"
+    rf"(?<!\bi )(?<!\bwe )(?:don['\u2019]?t|do not|{STOP}|(?<!\byou )never)"
     r"\s+(?:ever\s+)?"
 )
 ENDS = (
@@ -182,8 +187,11 @@ def still_good(item: Item) -> bool:
 def save_wishes(
     store: BaseStore, customer_id: str, wishes: dict[str, str], ticket_id: str | None
 ) -> dict[str, str]:
+    """Not embedded: a wish is loaded by its key, so saving one mustn't need the
+    embedding service, and that service needn't see it."""
     for key, words in wishes.items():
-        store.put(profile_ns(customer_id), key, {"value": words, "ticket": ticket_id})
+        note = {"value": words, "ticket": ticket_id}
+        store.put(profile_ns(customer_id), key, note, index=False)
     return wishes
 
 
