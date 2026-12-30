@@ -3,8 +3,10 @@
     python -m tests.both_ways_program DSN WAY ACT NAME [DIE]
 
 WAY is "plain", "graph", or "bare" (LangGraph with nothing added). DIE is the place at
-which the program ends at once, as if somebody had pulled the plug. Reading and paying are
-stand-ins that write down each call. The payment service pays each name once."""
+which the program ends at once, as if somebody had pulled the plug. With "slow", two
+programs wait for each other before they act, and a payment takes two seconds. Reading
+and paying are stand-ins that write down each call. The payment service pays each name
+once."""
 
 import os
 import sys
@@ -41,9 +43,18 @@ def main(dsn: str, way: str, act: str, name: str, die: str = "") -> None:
             os._exit(9)
         return f"${wants['amount']} is on its way."
 
+    def together() -> None:
+        if die != "slow":
+            return
+        outside.execute("INSERT INTO calls VALUES ('ready')")
+        ready = "SELECT count(*) FROM calls WHERE what = 'ready'"
+        while outside.execute(ready).fetchone()[0] < 2:
+            sleep(0.01)
+
     yes = act == "yes"
     if way == "plain":
         steps = job_plain.the_steps(read, pay)
+        together()
         if act == "start":
             print(job_plain.start(db, name, WORDS, steps))
         elif act == "pick_up":
@@ -57,11 +68,12 @@ def main(dsn: str, way: str, act: str, name: str, die: str = "") -> None:
 
     with PostgresSaver.from_conn_string(dsn) as saver:
         graph = job_graph.build(read, pay, saver)
+        together()
         if way == "bare":
             if act == "start":
                 job_graph.begin(graph, name, WORDS)
             else:
-                job_graph.resume(graph, name, yes, act)
+                print(job_graph.resume(graph, name, yes, act))
         elif act == "start":
             print(job_graph.start(graph, db, name, WORDS))
         elif act == "pick_up":

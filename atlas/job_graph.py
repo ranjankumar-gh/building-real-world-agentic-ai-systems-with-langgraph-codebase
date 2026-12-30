@@ -65,8 +65,9 @@ def begin(graph: CompiledStateGraph, name: str, words: str) -> None:
     graph.invoke({"words": words}, on(name), durability="sync")
 
 
-def resume(graph: CompiledStateGraph, name: str, yes: bool, by: str) -> None:
-    graph.invoke(Command(resume={"yes": yes, "by": by}), on(name), durability="sync")
+def resume(graph: CompiledStateGraph, name: str, yes: bool, by: str) -> str:
+    said = Command(resume={"yes": yes, "by": by})
+    return graph.invoke(said, on(name), durability="sync")["reply"]
 
 
 # --- What the library doesn't do by itself ---------------------------------------

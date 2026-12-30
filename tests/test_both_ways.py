@@ -137,13 +137,18 @@ def test_two_programs_pick_up_at_once(db, way):
 
 
 def test_alone_it_takes_a_yes_and_a_no(db):
-    """Both programs act on their answer. The money went out, and the record that's left
-    is whichever finished last."""
-    run("bare", "start", "t1")
-    two = [go("bare", said, "t1", "slow") for said in ("yes", "no")]
-    assert [program.wait(timeout=120) for program in two] == [0, 0]
-    assert paid(db) == 20
-    assert record(db, "graph", "t1")["by"] in ("yes", "no")
+    """Both programs act on their answer: the money goes out, and one of them says that
+    it wasn't approved. It's a race, so there are three tries. The first one did it each
+    time that I ran this."""
+    for name in ("t1", "t2", "t3"):
+        db.execute("DELETE FROM calls WHERE what = 'ready'")
+        run("bare", "start", name)
+        two = [go("bare", said, name, "slow") for said in ("yes", "no")]
+        said = [program.communicate(timeout=120)[0].strip() for program in two]
+        assert "False" not in said  # nobody is refused
+        if said == ["$20 is on its way.", "Not approved."]:
+            return
+    raise AssertionError(said)
 
 
 def test_alone_a_second_message_starts_the_job_again(db):
