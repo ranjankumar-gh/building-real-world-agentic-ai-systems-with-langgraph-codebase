@@ -463,7 +463,7 @@ def test_an_ainvoke_through_the_resolved_graph_passes_every_gate(
     assert tool_result.content.startswith('<untrusted-content source="search_kb">')
     assert out["messages"][-1].content == "30 days."
     [audit] = lines(graph.store, "C-5")
-    assert (audit["call"], audit["role"]) == ("c-1", "support_agent")
+    assert (audit["tool"], audit["role"]) == ("search_kb", "support_agent")
     assert graph.store.search(("customer", "C-5", "budget"))
 
 
@@ -529,5 +529,7 @@ def test_the_async_mount_runs_a_tool_and_resumes_the_nested_pause(
 
     assert done["messages"][-1].content == "Ticket T-1001 is resolved."
     assert tools_module._TICKETS["T-1001"]["status"] == "resolved"
-    audited = {r["call"] for r in lines(graph.store, "C-6")}
-    assert audited == {"c-1", "c-2"}
+    [looked, *changed] = sorted(lines(graph.store, "C-6"), key=lambda r: r["tool"])
+    assert looked["tool"] == "lookup_ticket"
+    assert [r["tool"] for r in changed] == ["set_ticket_status"] * 2
+    assert len({r["call"] for r in changed}) == 1  # a line before, and one after

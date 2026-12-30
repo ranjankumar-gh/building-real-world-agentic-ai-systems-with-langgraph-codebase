@@ -198,7 +198,7 @@ def test_the_question_says_which_rules_an_answer_has_to_meet(door, extra):
     assert [r["by"] for r in rows if r.get("event") == "refund"] == ["lead-3"]
 
 
-def test_an_answer_about_a_tool_that_looks_like_one_about_money(door):
+def test_an_answer_about_a_tool_that_looks_like_one_about_money(door, monkeypatch):
     here = door(
         call("set_ticket_status", ticket_id="T-1001", status="resolved"), "Done."
     )
@@ -208,8 +208,16 @@ def test_an_answer_about_a_tool_that_looks_like_one_about_money(door):
     assert here.answer(LEAD, chat, question.id, {**YES, "decisions": 5}) == "unusable"
     assert here.answer(LEAD, chat, question.id, YES) == "unusable"
     assert tools._TICKETS["T-1001"]["status"] == "open"
-    yes = {**YES, "decisions": [{"type": "approve"}]}
+    passed_on, answer = [], here.copy.answer
+
+    def keep(chat: str, question_id: str, said: dict) -> str:
+        passed_on.append(said)
+        return answer(chat, question_id, said)
+
+    monkeypatch.setattr(here.copy, "answer", keep)
+    yes = {**YES, "by": "ceo", "decisions": [{"type": "approve"}]}
     assert here.answer(LEAD, chat, question.id, yes) == "finished"
+    assert passed_on == [{"decisions": [{"type": "approve"}]}]  # and nothing else
     assert tools._TICKETS["T-1001"]["status"] == "resolved"
 
 
@@ -859,9 +867,18 @@ def test_no_run_starts_while_shes_being_forgotten(door):
         assert end(here, BEN, here.message(BEN, "Hi")) == "Hello."
 
 
-def test_what_the_payment_service_says_stays_out_of_the_daybook(door, monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "outcome"),
+    [
+        (effects.RefundRefused, "provider refused"),
+        (effects.RefundError, "failed: RefundError"),
+    ],
+)
+def test_what_the_payment_service_says_stays_out_of_the_daybook(
+    door, monkeypatch, kind, outcome
+):
     def refuses(*args: Any) -> None:
-        raise effects.RefundRefused("the card of Ada Smith, 5 Elm Street, was closed")
+        raise kind("the card of Ada Smith, 5 Elm Street, was closed")
 
     monkeypatch.setattr(graph_module, "charge_refund", refuses)
     here = door()
@@ -869,7 +886,7 @@ def test_what_the_payment_service_says_stays_out_of_the_daybook(door, monkeypatc
     here.answer(LEAD, chat, question, YES)
     rows = lines(here.store, "C-7")
     assert "Ada" not in json.dumps(rows)
-    assert "provider refused" in [row.get("outcome") for row in rows]
+    assert outcome in [row.get("outcome") for row in rows]
 
 
 def test_an_open_refund_comes_first(door):
