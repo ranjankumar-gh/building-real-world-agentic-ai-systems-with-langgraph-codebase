@@ -3,8 +3,8 @@
 See "Retention, and the erasure request the audit log cannot honor".
 Everything Atlas persists it persists forever: checkpoints accumulate per
 superstep per thread (Ch9), the store holds customer profiles and learned
-facts (Ch13-14), and Ch23's audit log deliberately keeps raw tool arguments
-and every approval decision, so a refund stays traceable to an approval.
+facts (Ch13-14), and Ch23's audit log keeps a bare line for each act and
+every approval decision, so a refund stays traceable to an approval.
 None of it had a delete path.
 
 `erase_customer` is that path, and it is deliberately partial. It removes
