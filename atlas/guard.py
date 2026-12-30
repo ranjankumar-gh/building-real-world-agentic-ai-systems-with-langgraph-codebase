@@ -56,6 +56,7 @@ class Guard(BaseCallbackHandler):
 
     def __init__(self, store: BaseStore, customer_id: str | None, chat: str) -> None:
         self.store, self.customer_id, self.chat = store, customer_id, chat
+        self.day: dict[Any, tuple[str, ...]] = {}  # a call that ends after midnight
 
     def check(self) -> None:
         if is_revoked(self.store, self.customer_id):
@@ -63,7 +64,7 @@ class Guard(BaseCallbackHandler):
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **about) -> None:
         self.check()
-        ns = spend_ns(self.customer_id, today())
+        ns = self.day[run_id] = spend_ns(self.customer_id, today())
         asked = count_tokens_approximately(messages[0])
         row = {"dollars": price(asked, REPLY), "over": False, "chat": self.chat}
         self.store.put(ns, str(run_id), row, index=False)  # first the row, then the sum
@@ -76,8 +77,7 @@ class Guard(BaseCallbackHandler):
             used = response.generations[0][0].message.usage_metadata
             if used:  # else the estimate stays
                 real = {"dollars": price(**bill(used)), "over": True, "chat": self.chat}
-                ns = spend_ns(self.customer_id, today())
-                self.store.put(ns, str(run_id), real, index=False)
+                self.store.put(self.day.pop(run_id), str(run_id), real, index=False)
         except Exception:  # the reply is there and paid for, so she gets it
             log.exception("couldn't write down what a call cost")
 

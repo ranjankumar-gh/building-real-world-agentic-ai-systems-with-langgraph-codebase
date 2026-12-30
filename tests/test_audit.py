@@ -20,7 +20,7 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 
 from atlas import graph as graph_module
-from atlas.audit import AuditGate, audit_ns, lines, record_approval
+from atlas.audit import AuditGate, audit_ns, lines, record_approval, write_line
 from atlas.graph import _make_builder, graph
 from atlas.security import AtlasContext
 
@@ -974,3 +974,13 @@ def test_a_replay_at_the_same_amount_records_the_amount_charged(charged):
         ("lead-3", "T-1001", 10.0, "charged"),
         ("lead-3", "T-1001", 10.0, "replayed: already charged"),
     ]
+
+
+def test_a_line_without_a_time_doesnt_keep_the_others_from_the_reader():
+    store = InMemoryStore()
+    store.put(audit_ns("C-1"), "old", {"event": "from an older version"})
+    for event in ("one", "two", "three"):
+        write_line(store, "C-1", event, "lead-3")
+
+    found = [row["event"] for row in lines(store, "C-1")]
+    assert found == ["from an older version", "one", "two", "three"]

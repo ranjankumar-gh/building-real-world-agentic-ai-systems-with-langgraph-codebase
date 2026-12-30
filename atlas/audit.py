@@ -98,7 +98,8 @@ def lines(store: BaseStore, customer_id: str | None) -> list[dict[str, Any]]:
     own = [item for item in found if item.namespace == ns]
 
     def when(item: Item) -> tuple[str, datetime]:  # a coarse clock can give two alike
-        return item.value.get("at") or item.value["recorded_at"], item.created_at
+        said = item.value.get("at") or item.value.get("recorded_at")
+        return said or item.created_at.isoformat(), item.created_at
 
     return [item.value for item in sorted(own, key=when)]
 

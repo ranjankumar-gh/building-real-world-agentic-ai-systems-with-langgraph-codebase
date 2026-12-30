@@ -25,7 +25,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from atlas import agent as agent_module
-from atlas import cost, effects, middleware, reflect, serve, tools
+from atlas import cost, effects, guard, middleware, reflect, serve, tools
 from atlas.audit import audit_ns, lines
 from atlas.containment import is_revoked, revoke
 from atlas.door import Door, NotAllowed, Pass, signed, token_for
@@ -62,7 +62,7 @@ def saves() -> Iterator[ConnectionPool]:
         with pool.connection() as db:
             db.execute("DROP TRIGGER IF EXISTS daybook ON store")
             db.execute(
-                "TRUNCATE checkpoints, checkpoint_writes, checkpoint_blobs, store"
+                "TRUNCATE checkpoints, checkpoint_writes, checkpoint_blobs, store CASCADE"
             )
         yield pool
 
@@ -330,6 +330,36 @@ def test_the_reader_of_notes_and_the_judge_stop_too(door, monkeypatch):
         here.copy.judge()
 
 
+def test_a_reading_that_runs_out_of_money_doesnt_use_up_its_tries(door, monkeypatch):
+    here = door("Hello.", "Hello.")
+    for token, about in ((ADA, "T-1001"), (BEN, "T-2002")):
+        end(here, token, here.message(token, "My lamp flickers.", about=about))
+    read = []
+
+    def reading(atlas: Any, customer_id: str, chat: str) -> None:
+        if customer_id == "C-7":
+            raise TooMuch(customer_id)
+        read.append(customer_id)
+
+    monkeypatch.setattr(reflect, "reflect", reading)
+    tries = Tries(here.store)
+    for _ in range(4):
+        reflect.read_quiet(here.copy.atlas, reflect.timedelta(0), tries)
+    assert reflect.given_up(here.store, tries) == []
+    assert read  # and hers doesn't stop his
+
+
+def test_a_call_that_ends_after_midnight_is_billed_once(monkeypatch):
+    days = iter(["2027-01-01"] * 2 + ["2027-01-02"] * 9)
+    store, message = InMemoryStore(), priced("Hello.")
+    monkeypatch.setattr(guard, "today", lambda: next(days))
+    monkeypatch.setattr(cost, "today", lambda now=None: next(days))
+    with guarded(store, "C-7"):
+        scripted(message).invoke("Hi")
+    assert cost.spent(store, "C-7", "2027-01-01") == pytest.approx(0.009)
+    assert cost.spent(store, "C-7", "2027-01-02") == 0
+
+
 def test_a_store_that_cant_be_read_stops_the_call():
     class Down(InMemoryStore):
         def get(self, *args: Any, **kwargs: Any) -> Any:
@@ -539,7 +569,7 @@ def places_with(saves: ConnectionPool, *words: str) -> list[str]:
 
 def his(here: Door, saves: ConnectionPool) -> list[str]:
     """Every row that belongs to C-8, and every save of his conversation."""
-    [chat] = serve.conversations(here.copy.atlas, "C-8")
+    [[chat], _] = serve.conversations(here.copy.atlas, "C-8")
     asks = ["SELECT t::text AS row FROM store t WHERE prefix LIKE '%C-8%'"]
     for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
         asks.append(f"SELECT t::text AS row FROM {table} t WHERE thread_id = '{chat}'")
@@ -600,23 +630,40 @@ def test_an_open_refund_comes_first(door):
     assert "charged" in [r.get("outcome") for r in lines(here.store, "C-7")]
 
 
-def test_an_erasure_that_was_cut_off_can_be_run_again(door, saves, monkeypatch):
+def test_one_that_cant_be_deleted_doesnt_keep_the_others_and_it_can_run_again(door, saves, monkeypatch):
     here = fill(door)
-    end(here, ADA, here.message(ADA, "Thanks. Ada Smith", about="T-1001"))
-    real, done = PostgresSaver.delete_thread, []
+    for _ in range(3):
+        end(here, ADA, here.message(ADA, "Thanks. Ada Smith", about="T-1001"))
+    real, asked = PostgresSaver.delete_thread, []
 
-    def dies(self: Any, name: str) -> None:
-        if done:
-            raise ConnectionError("cut off")
-        done.append(real(self, name))
+    def fails_once(self: Any, name: str) -> None:
+        asked.append(name)
+        if len(asked) == 1:
+            raise ConnectionError("not this one")
+        real(self, name)
 
-    monkeypatch.setattr(PostgresSaver, "delete_thread", dies)
-    with pytest.raises(ConnectionError):
+    monkeypatch.setattr(PostgresSaver, "delete_thread", fails_once)
+    with pytest.raises(ExceptionGroup):
         here.forget(LEAD, "C-7")
+    assert len(asked) == 4
+    assert serve.conversations(here.copy.atlas, "C-7")[0] == asked[:1]
+    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "erasure began"
     assert places_with(saves, "Ada Smith") != []
     monkeypatch.setattr(PostgresSaver, "delete_thread", real)
     here.forget(LEAD, "C-7")
     assert places_with(saves, "Ada Smith") == []
+
+
+def test_a_broken_save_of_somebody_else_doesnt_keep_hers(door, saves):
+    here = fill(door)
+    [[chat], _] = serve.conversations(here.copy.atlas, "C-8")
+    broken = "UPDATE checkpoint_blobs SET blob = %s, type = 'msgpack' WHERE thread_id = %s"
+    with saves.connection() as db:
+        db.execute(broken, [b"\xc1", chat])
+    with pytest.raises(ValueError, match="invalid type"):
+        here.forget(LEAD, "C-7")
+    assert places_with(saves, "Ada", "Elm Street") == []
+    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "erasure began"
 
 
 def test_somebody_with_nothing_to_erase(door):

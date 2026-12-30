@@ -45,7 +45,7 @@ from langgraph.pregel import Pregel
 from langgraph.store.base import BaseStore, Item
 from pydantic import BaseModel, Field
 
-from atlas.guard import guarded, may_spend
+from atlas.guard import Stopped, TooMuch, guarded, may_spend
 from atlas.memory import (
     ASK_FIRST,
     LONGEST_NOTE,
@@ -267,6 +267,8 @@ def read_quiet(
         try:
             with guarded(atlas.store, job.namespace[1], job.key):
                 reflect(atlas, job.namespace[1], job.key)
+        except (Stopped, TooMuch):
+            tries[name] = tries[name] - 1  # nothing is wrong with it, so it waits
         except Exception:
             log.exception("couldn't read %s, try %d", job.key, tries[name])
         else:

@@ -275,13 +275,15 @@ class Copy:
         with self.claim() as take:
             if not all(take(place) for place in places(customer_id)):
                 raise Busy(customer_id)
-            chats = conversations(self.atlas, customer_id)
+            chats, unread = conversations(self.atlas, customer_id)
             if still := [chat for chat in chats if self.stands(chat) in OPEN]:
                 raise NotSettled(still)
             store, saver = self.atlas.store, self.atlas.checkpointer
             report = erase_customer(store, customer_id, chats, saver)
             for chat in chats:
                 LIVE.pop(chat, None)
+            if unread:  # hers are gone, and a person has to look at that save
+                raise unread
             return report
 
     # --- What nobody has to ask for ---------------------------------------------
@@ -427,15 +429,23 @@ def places(customer_id: str) -> list[str]:
     return [f"customer:{customer_id}:{n}" for n in range(AT_ONCE)]
 
 
-def conversations(atlas: CompiledStateGraph, customer_id: str) -> list[str]:
-    """Hers, from the saves themselves: by who started a run, and by the ticket."""
-    found: dict[str, None] = {}
-    for save in atlas.checkpointer.list(None):
-        ticket = save.checkpoint["channel_values"].get("ticket") or {}
-        whose = (save.metadata or {}).get("customer_id"), ticket.get("customer_id")
-        if customer_id in whose:
-            found[save.config["configurable"]["thread_id"]] = None
-    return list(found)
+def conversations(
+    atlas: CompiledStateGraph, customer_id: str
+) -> tuple[list[str], Exception | None]:
+    """Hers, by who started a run, and by the ticket for a run that nobody's name is on.
+    The second look opens everybody's saves. If one can't be read, it ends there, and
+    the error comes back with what the first look found."""
+    saver, unread = atlas.checkpointer, None
+    by_name = saver.list(None, filter={"customer_id": customer_id})
+    found = {save.config["configurable"]["thread_id"]: None for save in by_name}
+    try:
+        for save in saver.list(None):
+            ticket = save.checkpoint["channel_values"].get("ticket") or {}
+            if ticket.get("customer_id") == customer_id:
+                found[save.config["configurable"]["thread_id"]] = None
+    except Exception as exc:
+        unread = exc
+    return list(found), unread
 
 
 def on(chat: str) -> dict:

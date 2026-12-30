@@ -33,7 +33,7 @@ tests/test_erasure.py's 12-vs-123 tests.
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.store.base import BaseStore, Item
@@ -119,6 +119,16 @@ def erase_customer(
     if not SAFE_ID.fullmatch(customer_id):  # a "%" or "_" would widen the match
         raise ValueError(f"unsafe customer id: {customer_id!r}")
     report = ErasureReport(customer_id=customer_id)
+    errors: list[Exception] = []
+
+    def gone(delete: Callable[..., None], *what: Any) -> bool:
+        try:  # one that can't be deleted doesn't keep the others
+            delete(*what)
+        except Exception as exc:
+            errors.append(exc)
+            return False
+        return True
+
     cancel_jobs(store, customer_id)  # first: a late job must not write notes again
 
     namespaces = _every(
@@ -130,14 +140,14 @@ def erase_customer(
         if not is_customers(namespace, customer_id):
             continue  # "customer.123..." also matches the prefix of "12"
         for item in _own_items(store, namespace):
-            store.delete(namespace, item.key)
-            report.items_deleted += 1
+            if gone(store.delete, namespace, item.key):
+                report.items_deleted += 1
         report.namespaces_deleted.append(namespace)
 
     if checkpointer is not None:
         for thread_id in thread_ids:
-            checkpointer.delete_thread(thread_id)
-            report.threads_deleted.append(thread_id)
+            if gone(checkpointer.delete_thread, thread_id):
+                report.threads_deleted.append(thread_id)
 
     if retain_audit:
         # NOT deleted, and said out loud. The audit log is the record that a
@@ -157,4 +167,6 @@ def erase_customer(
     if store.get(revocation_ns(customer_id), "revocation") is not None:
         report.retained.append((revocation_ns(customer_id), "revocation"))
 
+    if errors:
+        raise ExceptionGroup("not everything is deleted, so run it again", errors)
     return report
