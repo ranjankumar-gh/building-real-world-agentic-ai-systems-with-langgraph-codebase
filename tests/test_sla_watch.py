@@ -66,7 +66,7 @@ def test_a_yes_sends_one_message(here):
     watch, door, desk, told = here
     watch.look()
     assert desk.sent == []  # nobody has said anything yet
-    assert told == ["May I write to C-2? 1 new questions."]
+    assert told == ["May I write to C-2? New questions: 1."]
     [question] = door.questions(LEE)
     assert question["tickets"][0]["id"] == "T-1"
     assert door.may_write(LEE, question["id"], True) == "sent"
@@ -190,6 +190,37 @@ def test_a_softer_wish_counts_and_a_permission_does_too(here):
     assert len(door.questions(LEE)) == 1
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        "No more emails please", "Please don't write to me", "Stop contacting me",
+        "don't contact me", "unsubscribe", "Don't send me any more messages",
+        "Leave me alone.", "Please only call me", "Do not send me emails",
+        "I don\u2019t want any emails", "Take me off your list", "Never message us again",
+    ],
+)  # fmt: skip
+def test_what_she_writes_to_atlas_counts_in_more_ways_here(here, words):
+    watch, door, desk, _ = here
+    watch.look()
+    door.message(token("C-2", "customer"), f"Where's my lamp? {words}")
+    assert door.may_write(LEE, the_only(door), True) == "doesn't want email"
+    assert desk.sent == []
+    door.message(token("C-2", "customer"), "You can email me again.")
+    watch.look()
+    assert len(door.questions(LEE)) == 1
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "I don't see your email", "You never answered my email", "Don't stop emailing me",
+        "Why did you stop writing?", "The app doesn't send messages", "I can't write well",
+    ],
+)  # fmt: skip
+def test_what_isnt_such_a_wish(words):
+    assert not sla_watch.STOP_WRITING.search(words)
+
+
 @pytest.mark.parametrize("whom", ["C-2", None])
 def test_a_stop_beats_a_yes(here, whom):
     watch, door, desk, _ = here
@@ -217,6 +248,15 @@ def test_a_question_is_good_for_three_days(here):
     assert door.may_write(LEE, number, True) == "not waiting" and desk.sent == []
 
 
+def test_a_question_that_ran_out_isnt_accepted_while_the_clock_stands_still(here):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    later(3 * DAY + 1)
+    assert door.may_write(LEE, number, True) == "no answer"
+    assert desk.sent == [] and door.questions(LEE) == []
+
+
 # --- When something can't be read, nothing goes out ----------------------------------
 
 
@@ -240,6 +280,36 @@ def test_what_cant_be_checked_isnt_sent_and_the_clock_tries_again(
         assert desk.sent == []
     watch.look()
     assert len(desk.sent) == 1
+
+
+def test_a_no_takes_back_a_yes_that_waits(here, monkeypatch):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    with monkeypatch.context() as down:
+        down.setattr(desk, "waiting", broken)
+        assert "not done yet" in door.may_write(LEE, number, True)
+        assert door.may_write(LEE, number, False) == "no"
+    desk.close("T-2")
+    for _ in range(30):
+        later(HOUR)
+        watch.look()
+    assert desk.sent == [] and door.questions(LEE) == []
+
+
+def test_the_report_comes_without_the_ticket_system(here, monkeypatch):
+    watch, door, desk, told = here
+    watch.look()
+    number = the_only(door)
+    with monkeypatch.context() as down:
+        down.setattr(desk, "write", broken)
+        door.may_write(LEE, number, True)
+        down.setattr(desk, "waiting", broken)
+        door.stop(LEE, "C-77")
+        watch.daily()
+    assert f"Nobody knows whether C-2 got check-in {number}." in told[-1]
+    assert "Stopped: C-77." in told[-1] and "last look 0 hours ago" in told[-1]
+    assert "The ticket system doesn't answer, so I can't say who's waiting." in told[-1]
 
 
 def test_a_yes_doesnt_wait_for_longer_than_a_day(here, monkeypatch):
@@ -291,6 +361,30 @@ def test_nobody_knows_so_a_person_looks(here, sent, monkeypatch):
     assert door.settle(LEE, number, not sent) is False
     watch.look()
     assert len(door.questions(LEE)) == (0 if sent else 1)
+
+
+def test_a_no_cant_end_a_message_that_may_have_gone_out(here, monkeypatch):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    with monkeypatch.context() as down:
+        down.setattr(desk, "write", broken)
+        door.may_write(LEE, number, True)
+    assert door.may_write(LEE, number, False) == "not waiting"
+    assert watch.answered(number, False, "lee") == "not waiting"
+    assert watch.row(number)["came_of"] is None
+
+
+def test_what_nobody_knows_takes_no_place_among_the_twenty(here, monkeypatch):
+    watch, door, desk, _ = here
+    desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}", 30 + n) for n in range(25)}
+    watch.look()
+    with monkeypatch.context() as down:
+        down.setattr(desk, "write", broken)
+        for question in door.questions(LEE):
+            door.may_write(LEE, question["id"], True)
+    watch.look()
+    assert {q["customer"] for q in door.questions(LEE)} == {f"C-{n}" for n in range(5)}
 
 
 def test_settle_cant_end_an_open_question(here):
@@ -460,12 +554,12 @@ def test_the_daily_report_says_what_waits_also_on_a_good_day(here):
     later(DAY)
     desk.close("T-2")
     watch.daily()
-    assert "Check-ins: last look 24 hours ago, 1 open questions." in told[-1]
+    assert "Check-ins: last look 24 hours ago. Open questions: 1." in told[-1]
     assert "The oldest has waited 1 days for a lead." in told[-1]
     desk.close("T-1")
     watch.look()
     watch.daily()
-    assert "0 open questions." in told[-1]
+    assert "Check-ins: last look 0 hours ago. Open questions: 0." in told[-1]
 
 
 def test_no_more_than_twenty_questions_and_the_longest_waits_first(here):
@@ -475,6 +569,25 @@ def test_no_more_than_twenty_questions_and_the_longest_waits_first(here):
     asked = {q["customer"] for q in door.questions(LEE)}
     assert asked == {f"C-{n}" for n in range(10, 30)}
     assert "Not asked yet: 10." in watch.on_my_list()
+
+
+def test_a_manager_who_never_answers_is_asked_about_everybody_in_turn(here):
+    watch, door, desk, _ = here
+    desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}", 30 + n) for n in range(30)}
+    watch.look()
+    later(3 * DAY + HOUR)
+    watch.look()
+    second = {q["customer"] for q in door.questions(LEE)}
+    assert {f"C-{n}" for n in range(10)} <= second and len(second) == 20
+
+
+def test_a_clock_that_was_put_back(here):
+    watch, _, _, _ = here
+    later(9 * DAY)
+    watch.look()
+    later(-9 * DAY)
+    [first, *_] = watch.on_my_list()
+    assert "the clock was put back" in first and "-" not in first.removeprefix("Check-ins")
 
 
 # --- What's kept, and for how long ----------------------------------------------------
@@ -533,13 +646,15 @@ def test_forgetting_her_takes_her_check_ins_along(here):
         door.forget(LEE, "C-2")
     assert the_only(door) == number
     ends.end_hold(watch.store, "C-2")
+    watch.sql("INSERT INTO sla_watch.no_mail VALUES ('C-2'), ('C-3')")
     door.forget(LEE, "C-2")
     assert saved_threads(watch) == set() and watch.open() == []
+    assert watch.sql("SELECT * FROM sla_watch.no_mail") == [{"customer": "C-3"}]
     assert door.may_write(LEE, number, True) == "not waiting"
 
 
 def test_atlas_doesnt_see_these_conversations(here):
-    """They'd be carried on, counted, and deleted as if they were Atlas's own."""
+    """They'd be counted, and deleted on Atlas's own day, as if they were its own."""
     watch, _, _, _ = here
     watch.look()
     assert watch.chats() == [] and len(saved_threads(watch)) == 1
@@ -570,7 +685,7 @@ def test_the_finished_atlas_with_sla_watch_on_its_clock(monkeypatch):
         watch.tick()
         door = WatchDoor(watch, signed(KEY), lambda number: None)
         assert door.may_write(LEE, the_only(door), True) == "sent"
-        assert len(desk.sent) == 1 and any("0 open questions" in line for line in told)
+        assert len(desk.sent) == 1 and any("Open questions: 0" in line for line in told)
 
 
 def test_a_message_is_marked_only_once_even_without_a_claim(here):

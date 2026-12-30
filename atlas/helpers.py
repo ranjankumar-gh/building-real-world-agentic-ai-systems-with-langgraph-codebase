@@ -27,7 +27,7 @@ whole job of this module - it is a seam, not business logic.
 
 Both are deliberately model-free. `compose_answer` templates the retrieved
 article rather than calling a model, for the same reason
-`atlas/sla_watch.py`'s `compose_checkin` does: the retrieve/answer path then
+`atlas/sla_watch.py` sends one fixed message: the retrieve/answer path then
 runs with no API key and no network, which is what makes the graph's routing,
 retry, and escalation behavior testable offline.
 """

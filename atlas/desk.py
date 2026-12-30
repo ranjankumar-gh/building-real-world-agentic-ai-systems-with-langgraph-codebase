@@ -19,12 +19,14 @@ class Waiting(TypedDict):
 class Desk(Protocol):
     def waiting(self) -> list[Waiting]:
         """Every open ticket that waits for us. One that's closed, or that we have
-        answered, isn't in it. If this can't be known, raise an error."""
+        answered, isn't in it. If this can't be known, raise an error. Give it a time
+        limit of a few seconds: while it hangs, Atlas's clock stands still."""
 
     def write(self, name: str, customer: str, text: str) -> None:
         """Send this to the address in your own records. `name` is the same for each try
         of one message, for a mail service that remembers names. Any error means that
-        nobody knows whether it was sent."""
+        nobody knows whether it was sent. Give it a time limit, too, and raise an error
+        when it's over. After that, it mustn't go on trying by itself."""
 
 
 class PretendDesk:

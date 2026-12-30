@@ -139,12 +139,15 @@ without one - they are not required for the rest of the suite to pass.
   hour for customers who have waited longer than a day, asks a lead for each of them, and sends one
   fixed message after a yes. There's no model in it. Open Atlas with `open_watch` in place of
   `open_copy`, and use `WatchDoor` where `Door` was. `atlas/desk.py` has the two functions that you
-  write for your own tickets and mail. Its tables are made by `scripts/setup_sla_watch.py`, after the
-  other two, in a schema of their own. If you've used `scripts/lock_daybook.sql`, make `atlas_app`
-  before you run it. What it doesn't do is at the top of the module: read that before you put back a
-  backup. `python -m tests.month DSN` is the chapter's made-up month, and it empties the tables in
-  that database. The first edition's version, which ran as a second graph on the Agent Server, is gone,
-  with its tools, its cases in `atlas/evals.py`, and its entry in `langgraph.json`.
+  write for your own tickets and mail. Its tables are made by `scripts/setup_sla_watch.py`, after
+  the other two, in a schema of their own: `uv run python -m scripts.setup_sla_watch`. Give both
+  functions in `atlas/desk.py` a time limit, because SLA Watch has none. It also remembers customers
+  who wrote "unsubscribe" or "no more emails," in more ways than Chapter 13 looks for. If you've
+  used `scripts/lock_daybook.sql`, make `atlas_app` before you run it. What it doesn't do is at the
+  top of the module: read that before you put back a backup. `uv run python -m tests.month DSN` is
+  the chapter's made-up month, and it empties the tables in that database. The first edition's
+  version, which ran as a second graph on the Agent Server, is gone, with its tools, its cases in
+  `atlas/evals.py`, and its entry in `langgraph.json`.
 
 ## Reading paths
 

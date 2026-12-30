@@ -4,27 +4,33 @@ Once an hour, it looks for customers who have waited longer than a day, and asks
 for each of them: may I write to her? After a yes, one fixed message goes out. There's
 no model in it, and nothing in it chooses its own next step, so it isn't an agent.
 
-`Watch` is Atlas's own `Copy` (Chapter 22) with one more job on its clock, and
-`WatchDoor` is Atlas's `Door` (Chapter 23) with two more ways in. What's reused: the
-claim, the clock and its three tries, the daily report, the login, the daybook, the stop,
-her wishes (Chapter 13), `forget`, and the cleaning (Chapter 24). What's new:
+`Watch` is Atlas's own `Copy` (Chapter 22) with two more jobs on its clock, to look and
+to clean, and `WatchDoor` is Atlas's `Door` (Chapter 23) with three more ways in. What's
+reused: the claim, the clock and its three tries, the daily report, the login, the
+daybook, the stop, her wishes (Chapter 13), `forget`, and the cleaning (Chapter 24).
+What's new:
 
 - a graph with two steps, `ask` and `write`. It keeps the question and the answer. Its
   saves are in a schema of their own, because Atlas's clock would take every conversation
-  in its tables for one of Atlas's, carry it on, and delete it;
+  in its tables for one of Atlas's, count it, and delete it on its own day;
 - the table `check_ins`, one row for each question. The database allows one open row for
-  a customer, and `tried` can be set only once, right before the message goes out.
+  a customer, and `tried` can be set only once, right before the message goes out;
+- the table `no_mail`, for customers who wrote to Atlas that they want no messages, in
+  more ways than Chapter 13 looks for (`STOP_WRITING`).
 
 So a message is tried once, whoever asks twice: two answers at the same moment, a clock
 that carries on what a dead program left, or an old save that's run again. The price is
 that a program that dies in the middle leaves a message about which nobody knows. The
-daily report names it. Look in the mail service, and then call `settle`.
+daily report names it. Look in the mail service, and then call `settle`. Until you do,
+she isn't written to again, and her row stays. If you say "not sent" and it was, she's
+asked about again, and gets it twice after another yes.
 
 Right before the message, `why_not` looks again: has somebody stopped Atlas for her, does
 she want no email, has anything on the tickets changed since the lead saw them? If one of
 these can't be read, nothing is sent, and the clock tries again until the yes is a day
 old. A question goes when its facts change, or after three days, and the next look asks
-anew if she's still waiting. An answer that isn't True or False leaves it open.
+anew if she's still waiting. An answer that isn't True or False leaves it open. A no
+also takes back a yes, as long as the message hasn't been tried.
 
 What this doesn't do:
 
@@ -32,11 +38,18 @@ What this doesn't do:
   starts over, too, so the mail service won't help. Before you start any copy, call
   `Door.stop`, and compare the open questions with what the mail service has sent.
 - The mail service, or the mail itself, can deliver one message twice.
+- It sets no time limit. If your mail service or ticket system hangs, so does this copy's
+  clock, with the daily report. `atlas/desk.py` asks both for a limit.
+- Some wishes will be missed. `STOP_WRITING` is a list of phrases, and it sees only what
+  she writes through `WatchDoor.message`, from the day on which you start to use it.
 - In the moment between the last look and the message, a ticket can still be closed.
 - A day is 24 hours, on Sundays too, and all of this is in UTC. What "waits for us" means
   is up to your ticket system (`atlas/desk.py`).
 - Customers whom it may not write to are in the daily report, and need a person.
-- After `forget`, she's asked about again if the ticket system still has her waiting.
+- `forget` also deletes when she was last written to, and that she wants no messages. If
+  the ticket system still has her waiting, the next look asks about her, and after a yes
+  she's written to, even if the last message was an hour ago.
+- If the clock is put back, it looks again when it has caught up. The report says so.
 - The clock and the daily report are Atlas's. If its last copy is down, nobody hears
   about it from here. A report that doesn't come is the sign.
 
@@ -45,6 +58,7 @@ a question that waits for the old one is asked again.
 """
 
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -66,7 +80,8 @@ from atlas.desk import Desk, Waiting
 from atlas.door import LEAD, Door
 from atlas.erasure import ErasureReport
 from atlas.live import Busy
-from atlas.memory import ASK_FIRST, NEVER, load_wishes, profile_ns
+from atlas.memory import AGREED, ASK_FIRST, NEVER
+from atlas.memory import contact_wishes, load_wishes, profile_ns
 from atlas.serve import DAY, HOUR, Copy, on, open_copy
 
 log = logging.getLogger(__name__)
@@ -75,6 +90,20 @@ LATE = DAY  # ask about a customer who has waited longer than this
 QUIET = 7 * DAY  # after a message or a no, leave her and the lead alone for so long
 QUESTION, YES = 3 * DAY, DAY  # how long a question is good for, and a yes
 AT_MOST = 20  # open questions, so that somebody reads them
+
+# "No more emails please", "Don't contact me", "unsubscribe". Wider than `NEVER`, because
+# here a mistake is cheap: she's in the daily report, and a person writes to her. Not
+# "I don't see your email."
+STOP_WRITING = re.compile(
+    r"\bunsubscribe\b|\bleave (?:me|us) alone\b|\bopt(?:ing)? out\b"
+    r"|\b(?:take|remove) (?:me|us) (?:off|from)\b"
+    r"|\bonly (?:call|phone|text|ring) (?:me|us)\b|\b(?:call|phone|text) (?:me|us) only\b"
+    r"|(?:(?<!\byou )\b(?:do not|don['\u2019]?t|never)|\bno (?:more|further)"
+    r"|(?<!\bdid you )(?<!n['\u2019]t )(?<!\bdo not )\b(?:stop|quit))\s+"
+    r"(?:(?!see|saw|get|got|have|recei|find|underst|know|open|answer|repl|stop)"
+    r"[\w'\u2019]+\s+){0,4}(?:e-?mail|messag|contact|writ|letter|newsletter)",
+    re.IGNORECASE,
+)
 
 SCHEMA = "sla_watch"
 TABLE = """
@@ -87,6 +116,7 @@ CREATE TABLE IF NOT EXISTS sla_watch.check_ins (
     came_of text, ended float8);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open
     ON sla_watch.check_ins (customer) WHERE came_of IS NULL"""
+NO_MAIL = "CREATE TABLE IF NOT EXISTS sla_watch.no_mail (customer text PRIMARY KEY)"
 
 
 class CheckIn(TypedDict, total=False):
@@ -144,8 +174,6 @@ class Watch(Copy):
 
     def write(self, job: CheckIn) -> dict:
         number, said = job["id"], job["said"]
-        if self.row(number).get("tried"):  # somebody tried before, so nobody knows
-            return {}
         if not said["yes"]:
             why = said.get("why", "no")
         elif self.too_old(job["customer"], said["at"]):
@@ -153,7 +181,7 @@ class Watch(Copy):
         else:
             why = self.why_not(job)
         if why is None:
-            if not self.only_try(number):  # two at once, and the other one was first
+            if not self.only_try(number):  # it was tried before, or taken back
                 return {}
             try:
                 self.desk.write(named(number), job["customer"], text(job["tickets"]))
@@ -187,16 +215,20 @@ class Watch(Copy):
         if is_revoked(self.store, customer):
             return "stopped"
         wish = load_wishes(self.store, customer).get("contact_email", "")
-        if NEVER.search(wish):
+        wrote = "SELECT 1 FROM sla_watch.no_mail WHERE customer = %s"
+        if NEVER.search(wish) or self.sql(wrote, customer):
             return "doesn't want email"
         soft = self.store.get(profile_ns(customer), ASK_FIRST)
         return "wants to be asked first" if soft else None
 
     def end(self, number: int, came_of: str, by: str) -> bool:
-        """The first ending counts. The daybook gets numbers, and no words."""
+        """The first ending counts. Once it's tried, only "sent" or "not sent" can end it,
+        because she may have got it. The daybook gets numbers, and no words."""
         done = """UPDATE sla_watch.check_ins SET came_of = %s, ended = %s
-            WHERE id = %s AND came_of IS NULL RETURNING customer"""
-        for row in (rows := self.sql(done, came_of, self.now(), number)):
+            WHERE id = %s AND came_of IS NULL AND (tried IS NOT NULL) = %s
+            RETURNING customer"""
+        tried = came_of in ("sent", "not sent")
+        for row in (rows := self.sql(done, came_of, self.now(), number, tried)):
             line = {"check_in": number, "came_of": came_of}
             write_line(self.store, row["customer"], "check-in came to", by, **line)
         return bool(rows)
@@ -214,22 +246,28 @@ class Watch(Copy):
 
     def look(self) -> None:
         """Twice is harmless. One bad row doesn't stop the others, and `on_time` tells a
-        person if it fails three times."""
+        person if it fails three times. The open questions come first, so that those that
+        run out make room. Then come new ones, for whoever was asked about longest ago."""
         late, asked, failed = self.late(), [], []
-        for customer in dict.fromkeys([row["customer"] for row in self.open()] + [*late]):
+        last = "SELECT customer, max(asked) AS at FROM sla_watch.check_ins GROUP BY 1"
+        before = {row["customer"]: row["at"] for row in self.sql(last)}
+        in_turn = sorted(late, key=lambda customer: before.get(customer, 0))
+        todo = [(row["customer"], False) for row in self.open()]
+        for customer, ask in todo + [(customer, True) for customer in in_turn]:
             try:
                 with self.only_one(customer) as ours:
                     if not ours:
                         continue  # somebody is answering, or another copy is here
-                    self.go_on(customer)
-                    if customer in late and self.may_ask(customer):
+                    if ask and self.may_ask(customer):
                         asked += self.put(customer, late[customer])
+                    if not ask or customer in asked:
                         self.go_on(customer)
             except Exception as why:
                 log.exception("%s's check-in", customer)
                 failed.append(type(why).__name__)
+        self.store.put(("clock",), "last look", {"at": self.now()}, index=False)
         if asked:
-            self.send(f"May I write to {', '.join(asked)}? {len(asked)} new questions.")
+            self.send(f"May I write to {', '.join(asked)}? New questions: {len(asked)}.")
         if failed:
             raise RuntimeError(f"{len(failed)} check-ins failed: {failed}")
 
@@ -247,7 +285,7 @@ class Watch(Copy):
         lately = """SELECT 1 FROM sla_watch.check_ins WHERE customer = %s
             AND came_of IN ('sent', 'no') AND ended > %s"""
         quiet = self.sql(lately, customer, self.now() - QUIET)
-        full = len(self.open()) >= AT_MOST
+        full = sum(not row["tried"] for row in self.open()) >= AT_MOST
         return not quiet and not full and self.keep_away(customer) is None
 
     def put(self, customer: str, tickets: list[Waiting]) -> list[str]:
@@ -291,14 +329,19 @@ class Watch(Copy):
         return rows[0] if rows else {}
 
     def answered(self, number: int, yes: bool, by: str) -> str:
-        """The first answer counts. It says what came of it."""
+        """The first yes counts, and a no takes it back if nothing has been tried. It says
+        what came of it."""
         with self.only_one(self.row(number).get("customer", "")) as ours:
             if not ours:
                 raise Busy(named(number))  # try again in a moment
             if not self.graph.get_state(on(named(number))).interrupts:
-                return "not waiting"
+                taken_back = not yes and self.end(number, "no", by)
+                return "no" if taken_back else "not waiting"
+            said: dict[str, Any] = {"yes": yes, "by": by}
+            if yes and self.now() - self.row(number)["asked"] > QUESTION:
+                said = {"yes": False, "by": "the clock", "why": "no answer"}
             try:
-                self.resume(number, yes=yes, by=by)
+                self.resume(number, **said)
             except Exception:  # the yes is saved, and the clock goes on with it
                 log.exception("%s stays where it was", named(number))
             return self.row(number).get("came_of") or "not done yet, or nobody knows"
@@ -310,11 +353,10 @@ class Watch(Copy):
         return [*super().not_served(), *self.on_my_list()]
 
     def on_my_list(self) -> list[str]:
+        """What needs the ticket system comes last, so that the rest is there without it."""
         rows, now = self.open(), self.now()
-        last = self.store.get(("clock",), "check-ins")
-        looked = f"{(now - last.value['done']) / HOUR:.0f} hours ago" if last else "never"
         open_ = [row for row in rows if not row["tried"]]
-        lines = [f"Check-ins: last look {looked}, {len(open_)} open questions."]
+        lines = [f"Check-ins: last look {self.looked()}. Open questions: {len(open_)}."]
         if open_:
             days = (now - open_[0]["asked"]) / DAY
             lines.append(f"The oldest has waited {days:.0f} days for a lead.")
@@ -323,14 +365,28 @@ class Watch(Copy):
             for row in rows
             if row["tried"]
         ]
-        late, asked = self.late(), {row["customer"] for row in rows}
-        away = {who: why for who in late if (why := self.keep_away(who))}
-        lines += [f"{who} is waiting, and I can't write: {away[who]}." for who in away]
-        if len(rows) >= AT_MOST:
-            lines.append(f"Not asked yet: {len(late.keys() - asked - away.keys())}.")
         if not ends.may_clean(self.store) and (old := self.old()):
             lines.append(f"Check-ins past their end, and not deleted: {len(old)}.")
+        try:
+            late = self.late()
+        except Exception:
+            log.exception("the ticket system")
+            missing = "The ticket system doesn't answer, so I can't say who's waiting."
+            return [*lines, missing]
+        away = {who: why for who in late if (why := self.keep_away(who))}
+        lines += [f"{who} is waiting, and I can't write: {away[who]}." for who in away]
+        if len(open_) >= AT_MOST:
+            asked = {row["customer"] for row in rows}
+            lines.append(f"Not asked yet: {len(late.keys() - asked - away.keys())}.")
         return lines
+
+    def looked(self) -> str:
+        if not (last := self.store.get(("clock",), "last look")):
+            return "never"
+        ago = self.now() - last.value["at"]
+        if ago < 0:
+            return "in the future, so the clock was put back, and I wait until then"
+        return f"{ago / HOUR:.0f} hours ago"
 
     def old(self) -> list[dict]:
         rows = "SELECT * FROM sla_watch.check_ins WHERE ended < %s"
@@ -356,13 +412,25 @@ class Watch(Copy):
             hers = "SELECT id FROM sla_watch.check_ins WHERE customer = %s"
             for row in self.sql(hers, customer_id):
                 self.drop(row["id"])
+            self.sql("DELETE FROM sla_watch.no_mail WHERE customer = %s", customer_id)
             return report
 
 
 class WatchDoor(Door):
-    """Atlas's door, and two more ways in, for a lead."""
+    """Atlas's door, and three more ways in, for a lead."""
 
     copy: Watch
+
+    def message(self, token: str, text: str, *more: Any, **about: Any) -> str:
+        """As before. And if she wants no messages, remember that, until she says plainly
+        that she may be emailed again."""
+        who, wish = self.let_in(token, {"customer"}), contact_wishes(text)
+        if STOP_WRITING.search(text):
+            new = "INSERT INTO sla_watch.no_mail VALUES (%s) ON CONFLICT DO NOTHING"
+            self.copy.sql(new, who.name)
+        elif AGREED.fullmatch(wish.get("contact_email", "")):
+            self.copy.sql("DELETE FROM sla_watch.no_mail WHERE customer = %s", who.name)
+        return super().message(token, text, *more, **about)
 
     def questions(self, token: str) -> list[dict]:
         self.let_in(token, LEAD)
@@ -381,10 +449,10 @@ class WatchDoor(Door):
 
     def settle(self, token: str, number: int, sent: bool) -> bool:
         """For a message about which nobody knows, after a look in the mail service. If
-        it wasn't sent, the next look asks again."""
+        it wasn't sent, the next look asks again. `end` refuses if nobody has tried."""
         who, row = self.let_in(token, LEAD), self.copy.row(number)
         with self.copy.only_one(row.get("customer", "")) as ours:
-            if not ours or not isinstance(sent, bool) or not row.get("tried"):
+            if not ours or not isinstance(sent, bool):
                 return False
             return self.copy.end(number, "sent" if sent else "not sent", who.name)
 
@@ -395,6 +463,7 @@ def set_up(dsn: str, app: str = "atlas_app") -> None:
     with psycopg.connect(dsn, autocommit=True) as db:
         db.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
         db.execute(TABLE)
+        db.execute(NO_MAIL)
         with saves(dsn) as saver:
             saver.setup()
         if db.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [app]).fetchone():

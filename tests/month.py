@@ -1,17 +1,18 @@
 """Chapter 27: a made-up month for SLA Watch, and what customers got.
 
-    python -m tests.month DSN [WITHOUT]
+    uv run python -m tests.month DSN [WITHOUT]
 
 The database, the login, the claims, and the saves are real. The tickets, the mail
 service, the clock, and the people are pretended, and the same in every run. WITHOUT
 takes out one part that the page of questions asked for: "yes", "look again", "once",
-"who", "wishes", "a week", or "told". Then the same month happens again.
+"who", "wishes", "a week", or "told". "Once" is two locks, and "the claim" and "the mark"
+take out one of them. Then the same month happens again.
 
-What goes wrong in it, on purpose: the program dies six times around a message, three of
-them after it went out. Two more times, the mail service sends a message and then says
-nothing. Every fifth yes comes twice at the same moment. Somebody who isn't a lead says
-yes on ten days. The clock stands still for a day. The lead is away for four days, and
-says no to one customer in eight, whom they have called already."""
+What goes wrong in it, on purpose: the program breaks off six times around a message,
+three of them after it went out. Two more times, the mail service sends a message and
+then says nothing. Every fifth yes comes twice at the same moment. Somebody who isn't a
+lead says yes on up to ten days. The clock stands still for a day. The lead is away for
+four days, and says no to one customer in eight, whom they have called already."""
 
 import json
 import sys
@@ -72,11 +73,17 @@ def taken_out(part: str) -> type[ClockedWatch]:
     def is_free(self, customer):
         return super(Without, self).only_one(f"{customer}:{Random().random()}")
 
+    def try_again(self, number):  # it marks the row, and never refuses
+        mark = "UPDATE sla_watch.check_ins SET tried = %s WHERE id = %s"
+        self.sql(mark, self.now(), number)
+        return True
+
     if part == "look again":
         Without.why_not = lambda self, job: self.keep_away(job["customer"])
-    if part == "once":
+    if part in ("once", "the claim"):
         Without.only_one = is_free
-        Without.only_try = lambda self, number: True
+    if part in ("once", "the mark"):
+        Without.only_try = try_again
     if part == "wishes":
         Without.keep_away = lambda self, customer: None
     if part == "a week":
@@ -137,6 +144,7 @@ def month(dsn: str, part: str = "") -> dict:
                 here = questions if clock in (9, 14) and day % 7 < 5 else []
                 here = [] if day in NOBODY_THERE else here
             if clock == 9 and day % 3 == 0 and questions:
+                count["strangers tried"] += 1
                 for who in ("", token("sam", "support_agent")):
                     if part == "who":
                         who = token()  # nobody looks at the pass
@@ -181,6 +189,7 @@ def summary(tickets, sent, count, unknown, lines, ends) -> dict:
         "customers who waited more than a day": len(late),
         "questions": sum(row["n"] for row in ends),
         "messages": len(sent),
+        "tries by a stranger": count["strangers tried"],
         "wrong": {k: v for k, v in wrong.items() if v},
         "sent on a stranger's yes": count["strangers"],
         "nobody knows": len(unknown),

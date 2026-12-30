@@ -58,7 +58,7 @@ def empty(dsn: str) -> None:
         db.execute("TRUNCATE checkpoints, checkpoint_writes, checkpoint_blobs, store")
         db.execute("TRUNCATE sla_watch.checkpoints, sla_watch.checkpoint_writes")
         db.execute("TRUNCATE sla_watch.checkpoint_blobs")
-        db.execute("TRUNCATE sla_watch.check_ins RESTART IDENTITY")
+        db.execute("TRUNCATE sla_watch.check_ins, sla_watch.no_mail RESTART IDENTITY")
 
 
 @contextmanager
