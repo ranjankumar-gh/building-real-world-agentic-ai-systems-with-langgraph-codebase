@@ -112,12 +112,14 @@ without one - they are not required for the rest of the suite to pass.
   `Door.hold` keeps everything of one customer until `Door.end_hold`. The daily report asks about
   the hold when its day has come, and it names who's stopped, who has asked to be forgotten and is
   still here, and what has no end. After you've put back a backup, turn the cleaning off, and put
-  back the holds, the stops, and the open requests from the daybook, before you start Atlas. The search of the help pages gives up
-  after ten seconds. The monthly count of tokens has a row for each call. The store that `run_research`
+  back the holds first, then the stops, and the open requests last, from the daybook, before you start
+  Atlas. A request that comes before its hold erases somebody for good. The search of the help pages
+  gives up after ten seconds. The monthly count of tokens has a row for each call. The store that `run_research`
   could keep its findings in is gone. `tests/test_ends.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the
   tables there, and is skipped without it.
-  Every model that Atlas uses comes from `atlas/models.py`, which gives up after ten minutes of
-  silence. The client tries three times, so one silent call takes half an hour.
+  Every model that Atlas asks for an answer comes from `atlas/models.py`, which gives up after ten
+  minutes of silence. The client tries three times, so one silent call takes half an hour. The search
+  of a customer's notes gets ten seconds and two tries, and then Atlas answers without them.
 
 ## Reading paths
 

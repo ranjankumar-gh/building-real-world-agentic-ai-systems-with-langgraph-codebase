@@ -59,9 +59,9 @@ class Embeddings(Protocol):
 def default_embeddings() -> Embeddings:
     """Chapter 13's model, imported and built only when called. Raises at
     once if `OPENAI_API_KEY` is not set."""
-    from langchain.embeddings import init_embeddings
+    from atlas.models import embeddings
 
-    return init_embeddings("openai:text-embedding-3-small")
+    return embeddings()
 
 
 def chunk_article(text: str, size: int = 400, overlap: int = 50) -> list[str]:

@@ -107,7 +107,8 @@ def relevant_memories(
     try:
         hits = store.search(
             ns,                  # the full namespace, never ("customer", id)
-            query=question,      # ranked by similarity when an index is configured
+            # ranked by similarity when an index is configured
+            query=question[:LONGEST_QUESTION],
             limit=limit * 4,     # over-fetch: the filter below may drop some
         )
     except Exception:
@@ -120,6 +121,7 @@ def relevant_memories(
 
 
 LONGEST_NOTE = 200  # characters
+LONGEST_QUESTION = 2000  # characters of it that the search gets
 ASK_FIRST = "ask_before_contact"  # a softer wish, picked by a model (Chapter 14)
 # A key that isn't listed has no end date
 KEEP_FOR = {"last_issue": timedelta(days=30), "system": timedelta(days=365)}
@@ -257,13 +259,13 @@ def build_prod_store(db_uri: str = DB_URI) -> Iterator[BaseStore]:
     Chapter 9's `scripts/setup_checkpointer.py` does for the checkpointer.
     Requires a live Postgres instance and embedding-provider credentials -
     the external-service exception (see tests/test_memory.py)."""
-    from langchain.embeddings import init_embeddings
     from langgraph.store.postgres import PostgresStore
 
-    embeddings = init_embeddings("openai:text-embedding-3-small")
+    from atlas.models import embeddings
+
     with PostgresStore.from_conn_string(
         db_uri,
-        index=IndexConfig(embed=embeddings, dims=1536, fields=["value"]),
+        index=IndexConfig(embed=embeddings(), dims=1536, fields=["value"]),
     ) as store:
         yield store      # compile the graph with store=store
 

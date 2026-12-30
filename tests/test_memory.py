@@ -266,7 +266,7 @@ def test_live_postgres_prod_store_with_a_scripted_embedding(monkeypatch):
         def embed_query(self, text):
             return self.embed_documents([text])[0]
 
-    monkeypatch.setattr(embeddings, "init_embeddings", lambda name: Scripted())
+    monkeypatch.setattr(embeddings, "init_embeddings", lambda name, **how: Scripted())
     dsn, who = os.environ["ATLAS_POSTGRES_TEST_DSN"], f"P-{uuid.uuid4().hex}"
     create_store_tables(dsn)
     create_store_tables(dsn)  # a second run changes nothing

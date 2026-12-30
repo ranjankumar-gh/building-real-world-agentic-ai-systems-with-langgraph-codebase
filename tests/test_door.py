@@ -43,9 +43,11 @@ DSN = os.environ.get("ATLAS_POSTGRES_TEST_DSN", "")
 pytestmark = pytest.mark.skipif(not DSN, reason="needs a live Postgres")
 
 KEY = b"only for these tests"
-ADA, BEN = token_for(KEY, Pass("C-7", "customer")), token_for(KEY, Pass("C-8", "customer"))
-AGENT = token_for(KEY, Pass("agent-7", "support_agent"))
-LEAD = token_for(KEY, Pass("lead-3", "support_lead"))
+DAY = 86_400.0  # a whole suite can take longer than the usual 15 minutes
+ADA = token_for(KEY, Pass("C-7", "customer"), DAY)
+BEN = token_for(KEY, Pass("C-8", "customer"), DAY)
+AGENT = token_for(KEY, Pass("agent-7", "support_agent"), DAY)
+LEAD = token_for(KEY, Pass("lead-3", "support_lead"), DAY)
 SOLD = {
     "T-1001": {"id": "T-1001", "amount": 49.0, "customer_id": "C-7"},
     "T-2002": {"id": "T-2002", "amount": 80.0, "customer_id": "C-8"},

@@ -10,16 +10,21 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from datetime import date
+from functools import partialmethod
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anthropic
+import openai
 import pytest
 from langchain_core.messages import HumanMessage
+from langgraph.store.memory import InMemoryStore
 
 from atlas import ends, middleware, models, triage
-from atlas.graph import build_graph
+from atlas.graph import build_graph, recall
 from atlas.live import Busy
+from atlas.memory import LONGEST_QUESTION, profile_ns
 from tests.test_door import (  # noqa: F401  (fixtures)
     ADA,
     DSN,
@@ -196,3 +201,56 @@ def test_every_model_in_atlas_comes_from_there():
         ],
         "deep_research.py": ['"anthropic:claude-sonnet-5",'],
     }
+
+
+@pytest.fixture
+def silent_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
+    """`embeddings()` asks this server, and waits half a second. There's no key."""
+    server = Server()
+    port = server.door.getsockname()[1]
+    monkeypatch.setenv("OPENAI_API_KEY", "")  # an empty one, and nobody checks
+    for kind in (openai.OpenAI, openai.AsyncOpenAI):
+        unchecked = partialmethod(kind.__init__, _enforce_credentials=False)
+        monkeypatch.setattr(kind, "__init__", unchecked)
+        monkeypatch.setattr(kind, "_validate_headers", lambda *about: None)
+    monkeypatch.setenv("OPENAI_API_BASE", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setattr(models, "SEARCH_SECONDS", 0.5)
+    yield server
+    server.close()
+
+
+def test_a_silent_search_is_asked_twice_and_nothing_is_fetched_first(
+    silent_search, monkeypatch
+):
+    """The file for counting tokens would come from the internet, without a limit."""
+    fetched = []
+    monkeypatch.setattr("tiktoken.load.read_file", lambda path: fetched.append(path))
+    monkeypatch.setattr("tiktoken.get_encoding", lambda name: fetched.append(name))
+    monkeypatch.setattr("tiktoken.encoding_for_model", lambda name: fetched.append(name))
+    came = within(20, lambda: models.embeddings().embed_query("Hello?"))
+    assert isinstance(came, openai.APITimeoutError)
+    assert len(silent_search.asked) == 2 and fetched == []
+
+
+def test_when_the_search_of_her_notes_is_silent_atlas_goes_on_without(silent_search):
+    store = InMemoryStore(index={"embed": models.embeddings(), "dims": 1536})
+    wish = {"value": "Never call me.", "ticket": "T-1"}
+    store.put(profile_ns("C-7"), "contact_call", wish, index=False)
+    state = {
+        "ticket": {"customer_id": "C-7", "id": "T-2"},
+        "messages": [HumanMessage("Hello? " * 10_000)],
+    }
+    came = within(20, lambda: recall(state, SimpleNamespace(store=store)))
+    assert came == {"customer_profile": {"contact_call": "Never call me."}}
+    assert len(silent_search.asked) == 2
+    assert len(silent_search.said) < 2 * (LONGEST_QUESTION + 2_000)
+
+
+def test_every_search_model_comes_from_there_too():
+    found = [
+        path.name
+        for path in Path(models.__file__).parent.rglob("*.py")
+        if re.search(r"init_embeddings\(|OpenAIEmbeddings", path.read_text("utf-8"))
+    ]
+    assert found == ["models.py"]

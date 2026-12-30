@@ -36,8 +36,9 @@ What this doesn't do:
 - After you've put back a backup, the yes in it counts, and a hold that's younger than the
   backup is gone, and so is a request to be forgotten. Before you start any copy, call
   `Door.allow_cleaning(token, on=False)`. Find the holds and the open requests in the
-  daily duplicate of the daybook, and call `Door.hold` or `Door.forget` again for each.
-  Only then allow the cleaning again.
+  daily duplicate of the daybook. Call `Door.hold` for each hold first, and only then
+  `Door.forget` for each request: the other way around, somebody on hold is erased for
+  good. Then allow the cleaning again.
 - A conversation that wasn't started through `atlas/live.py`, and that has no ticket, has
   nobody's name on it. So no hold protects it.
 - There's one hold for each customer. A second one takes the place of the first.
