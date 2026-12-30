@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Companion codebase for Building Real-World Agentic AI Systems with LangGraph."
 requires-python = ">=3.11"
 dependencies = [
-    "agentevals>=0.0.9",
     "deepagents==0.7.56",
     "langchain==1.7.1",
     "langchain-anthropic>=1.9.3",
@@ -17,7 +16,7 @@ dependencies = [
     "langsmith==0.18.2",
     "mcp>=1.28.1",
     "openevals>=0.2.0",
-    # LangMem 0.0.30 imports orjson without declaring it.
+    # LangMem 0.0.30 needs orjson and doesn't ask for it (tests/test_reasons.py).
     "orjson>=3.11.9",
     "psycopg[binary,pool]>=3.3.4",
 ]
@@ -30,15 +29,12 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-# Chapter 26: a deprecation is a failing check, not a log line. Only the two
-# frameworks' own deprecation classes fail the run; LangChainBetaWarning
-# subclasses DeprecationWarning directly, not these, so a beta surface used
-# on purpose still passes. The last matching entry wins, so each ignore below
-# must stay after the errors.
+# Chapter 26: a warning that something will go away fails the test. A beta warning
+# doesn't. The last line that matches wins, so what to ignore comes last.
 filterwarnings = [
     "error::langgraph.warnings.LangGraphDeprecationWarning",
     "error::langchain_core._api.deprecation.LangChainDeprecationWarning",
-    # Added 2026-10-08: trustcall (a LangMem dependency, not Atlas code) still
-    # imports Send from langgraph.constants. Remove when LangMem's pin moves.
+    # trustcall, which LangMem uses, imports Send from its old place. This can
+    # go when tests/test_reasons.py says so.
     "ignore:Importing Send:langgraph.warnings.LangGraphDeprecationWarning:trustcall",
 ]

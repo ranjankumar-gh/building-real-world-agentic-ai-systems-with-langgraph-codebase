@@ -61,8 +61,8 @@ The v1.3 branch of this repo pins LangGraph 1.3.6 and LangChain 1.7.1; v1.2 pinn
 and LangChain 1.3.0. Each is a tested snapshot, not a claim about the latest release. If you run
 v1.2 code on the newer releases, these change:
 
-- **An edited approval.** LangChain 1.7 keeps a reviewer's edit in a private state key and applies it
-  as the call runs. A state schema that extends `AgentState` instead of
+- **An edited approval.** Since LangChain 1.4.2, a reviewer's edit is kept in a private state key and
+  applied as the call runs. A state schema that extends `AgentState` instead of
   `HumanInTheLoopMiddleware.state_schema` drops the edit, and the model's own arguments run.
 - **`PIIMiddleware(apply_to_output=True)`.** Since LangChain 1.7.0 it holds a reply back until it is
   redacted, so that agent's reply arrives as one message, not as tokens.

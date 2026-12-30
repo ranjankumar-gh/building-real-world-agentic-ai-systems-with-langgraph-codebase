@@ -127,6 +127,14 @@ without one - they are not required for the rest of the suite to pass.
   needs `ATLAS_POSTGRES_TEST_DSN`, whose saved conversations it deletes. `scripts/count_lines.py`
   counts lines of code, in files or, with `--atlas`, in all of Atlas. The function that recommended a
   stack from two answers is gone.
+- **Chapter 26, The Frontier and Future-Proofing.** `tests/test_reasons.py` checks two lines in
+  `pyproject.toml` that are only there because of how a library works today. When one of the tests
+  fails, that's good news: its message names the line to take out. `filterwarnings` in the same file
+  makes a test fail when LangGraph or LangChain warns that something will go away. To try newer
+  versions, make a second folder with `git worktree add ../atlas-next -b try-new-versions`, and run
+  `uv add` and the tests there. LangGraph, LangChain, and LangSmith often have to move together.
+  `atlas/deploy/upgrade_check.py` is gone, because it moved one package at a time, and `agentevals`
+  is gone from the dependencies, because nothing here used it.
 
 ## Reading paths
 

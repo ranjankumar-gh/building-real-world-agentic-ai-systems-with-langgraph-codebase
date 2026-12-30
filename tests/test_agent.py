@@ -289,7 +289,7 @@ def test_resolve_stack_carries_the_security_middleware_in_argued_order():
     so this compares positions by identity via RESOLVE_MIDDLEWARE.index
     rather than by name.
 
-    `approval` must wrap outside all four gates: since langchain 1.7 it
+    `approval` must wrap outside all four gates: since langchain 1.4.2 it
     substitutes a reviewer's edited arguments in its own wrap_tool_call, and
     a gate outside it would log and check arguments that never ran.
 

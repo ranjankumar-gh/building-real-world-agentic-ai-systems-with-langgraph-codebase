@@ -203,7 +203,7 @@ resolve_agent = create_agent(
 #    `ToolMessage` answering it. The agent routes to the `tools` node only
 #    for calls with no answering `ToolMessage`, so a rejected call never
 #    reaches ANY `wrap_tool_call` middleware, regardless of list position.
-#    An edit is different since langchain 1.7: the message keeps the
+#    An edit is different since langchain 1.4.2: the message keeps the
 #    model's own call, and `approval`'s `wrap_tool_call` swaps in the
 #    reviewer's arguments as the call runs. So `approval` goes outside all
 #    four gates. Inside them, `AuditGate` would record, and the authority
