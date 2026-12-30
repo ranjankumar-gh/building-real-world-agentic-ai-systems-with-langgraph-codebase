@@ -26,6 +26,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from atlas import graph as graph_module
+from atlas.audit import lines
 from atlas.breaks import ScriptedModel
 from atlas.context import Budget, ContextBudget
 from atlas.graph import build_graph
@@ -461,8 +462,8 @@ def test_an_ainvoke_through_the_resolved_graph_passes_every_gate(
     tool_result = next(m for m in out["messages"] if m.type == "tool")
     assert tool_result.content.startswith('<untrusted-content source="search_kb">')
     assert out["messages"][-1].content == "30 days."
-    audit = graph.store.get(("audit", "C-5"), "c-1")
-    assert audit.value["role"] == "support_agent"
+    [audit] = lines(graph.store, "C-5")
+    assert (audit["call"], audit["role"]) == ("c-1", "support_agent")
     assert graph.store.search(("customer", "C-5", "budget"))
 
 
@@ -480,6 +481,7 @@ def test_the_async_mount_runs_a_tool_and_resumes_the_nested_pause(
     from langgraph.types import Command
 
     monkeypatch.setattr(tools_module, "_TICKETS", copy.deepcopy(tools_module._TICKETS))
+    monkeypatch.setitem(tools_module._OWNERS, "T-1001", "C-6")
     lookup = {"name": "lookup_ticket", "args": {"ticket_id": "T-1001"}, "id": "c-1"}
     resolve_call = {
         "name": "set_ticket_status",
@@ -527,5 +529,5 @@ def test_the_async_mount_runs_a_tool_and_resumes_the_nested_pause(
 
     assert done["messages"][-1].content == "Ticket T-1001 is resolved."
     assert tools_module._TICKETS["T-1001"]["status"] == "resolved"
-    audited = {r.key for r in graph.store.search(("audit", "C-6"))}
+    audited = {r["call"] for r in lines(graph.store, "C-6")}
     assert audited == {"c-1", "c-2"}

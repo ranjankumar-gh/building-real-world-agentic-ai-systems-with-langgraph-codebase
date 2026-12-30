@@ -52,6 +52,8 @@ from langgraph.runtime import Runtime
 from langgraph.store.base import BaseStore
 from langgraph.types import Command
 
+from atlas.tools import ticket_owner
+
 Content = str | list[str | dict[str, Any]]
 
 
@@ -92,17 +94,24 @@ APPROVER_ROLES: frozenset[str] = frozenset({"support_lead"})
 
 class RoleAuthorityGate(AgentMiddleware):
     """Blocks a tool call the caller's ROLE isn't permitted to make - a
-    dimension AuthorityGate (Ch8) never checked. Runs BEFORE AuthorityGate
-    in the middleware stack, so an unauthorized role never reaches the
-    approval-required check at all."""
+    dimension AuthorityGate (Ch8) never checked - and a call about a ticket
+    that belongs to somebody else than the customer this run is for. The
+    model picks the ticket's number, so a stranger's text can pick it, too.
+    Runs BEFORE AuthorityGate in the middleware stack, so an unauthorized
+    role never reaches the approval-required check at all."""
 
     def _refusal(self, request: ToolCallRequest) -> ToolMessage | None:
-        role = request.runtime.context.role
-        name = request.tool_call["name"]
-        if name in ROLE_TOOL_PERMISSIONS.get(role, set()):
+        who, call = request.runtime.context, request.tool_call
+        if call["name"] not in ROLE_TOOL_PERMISSIONS.get(who.role, set()):
+            why = f"role '{who.role}' is not authorized to call {call['name']}"
+        elif "ticket_id" not in call["args"]:
+            return None  # nothing in it belongs to anybody
+        elif ticket_owner(str(call["args"]["ticket_id"])) == who.customer_id:
             return None
+        else:  # the same words for a wrong number and for somebody else's
+            why = "This customer has no ticket with that number."
         return ToolMessage(
-            f"role '{role}' is not authorized to call {name}",
+            why,
             tool_call_id=request.tool_call["id"],
             status="error",
         )

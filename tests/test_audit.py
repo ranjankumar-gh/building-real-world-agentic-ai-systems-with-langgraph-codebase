@@ -20,7 +20,7 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 
 from atlas import graph as graph_module
-from atlas.audit import AuditGate, audit_ns, record_approval
+from atlas.audit import AuditGate, audit_ns, lines, record_approval
 from atlas.graph import _make_builder, graph
 from atlas.security import AtlasContext
 
@@ -50,12 +50,14 @@ def test_audit_gate_records_a_successful_tool_call_after_it_runs():
     result = gate.wrap_tool_call(request, handler)
 
     assert result.content == "Ticket T-1001 set to pending."
-    record = store.get(("audit", "C-1"), "call-1")
-    assert record.value["tool"] == "set_ticket_status"
-    assert record.value["args"] == {"ticket_id": "T-1001", "status": "pending"}
-    assert record.value["role"] == "support_agent"
-    assert record.value["result_status"] == "success"
-    assert "recorded_at" in record.value
+    before, record = lines(store, "C-1")
+    assert (before["call"], before["result_status"]) == ("call-1", "started")
+    assert record["call"] == "call-1"
+    assert record["tool"] == "set_ticket_status"
+    assert record["args"] == {"ticket_id": "T-1001", "status": "pending"}
+    assert record["role"] == "support_agent"
+    assert record["result_status"] == "success"
+    assert "recorded_at" in record
 
 
 def test_audit_gate_records_an_error_result_status_too():
@@ -77,8 +79,21 @@ def test_audit_gate_records_an_error_result_status_too():
 
     gate.wrap_tool_call(request, handler)
 
-    record = store.get(("audit", "C-1"), "call-1")
-    assert record.value["result_status"] == "error"
+    assert lines(store, "C-1")[-1]["result_status"] == "error"
+
+
+def test_two_calls_with_one_id_are_two_lines_and_words_stay_out():
+    """A model can give two calls the same id, and what it searches for may be hers."""
+    store = InMemoryStore()
+    for ticket in ("T-1001", "T-1002"):
+        asked = _request("lookup_ticket", {"ticket_id": ticket}, "support_agent", "C-1")
+        AuditGate(store).wrap_tool_call(asked, lambda _: ToolMessage("", tool_call_id="1"))
+    asked = _request("search_kb", {"query": "Ada's lamp"}, "support_agent", "C-1")
+    AuditGate(store).wrap_tool_call(asked, lambda _: ToolMessage("", tool_call_id="1"))
+
+    rows = lines(store, "C-1")
+    assert [r["args"].get("ticket_id") for r in rows] == ["T-1001", "T-1002", None]
+    assert "Ada" not in str(rows)
 
 
 def test_audit_gate_keeps_customers_in_separate_namespaces():
@@ -90,8 +105,8 @@ def test_audit_gate_keeps_customers_in_separate_namespaces():
         lambda _req: ToolMessage("30 days", tool_call_id="call-1"),
     )
 
-    assert store.get(("audit", "C-1"), "call-1") is not None
-    assert store.get(("audit", "C-2"), "call-1") is None
+    assert len(lines(store, "C-1")) == 1
+    assert lines(store, "C-2") == []
 
 
 def test_audit_gate_writes_a_durable_record_never_bypassing_the_handler():
@@ -128,8 +143,8 @@ def test_audit_gate_writes_to_the_graphs_store_not_its_own():
         request, lambda _req: ToolMessage("30 days", tool_call_id="call-1")
     )
 
-    assert graphs.get(audit_ns("C-1"), "call-1") is not None
-    assert own.get(audit_ns("C-1"), "call-1") is None
+    assert len(lines(graphs, "C-1")) == 1
+    assert lines(own, "C-1") == []
 
 
 def test_audit_gate_async_twin_records_the_same_row():
@@ -145,7 +160,7 @@ def test_audit_gate_async_twin_records_the_same_row():
         )
     )
 
-    assert store.get(audit_ns("C-1"), "call-1").value["result_status"] == "error"
+    assert lines(store, "C-1")[-1]["result_status"] == "error"
 
 
 def test_audit_gate_records_a_command_result_without_failing():
@@ -156,7 +171,7 @@ def test_audit_gate_records_a_command_result_without_failing():
         lambda _req: Command(update={}),
     )
 
-    assert store.get(audit_ns("C-1"), "call-1").value["result_status"] == "command"
+    assert lines(store, "C-1")[-1]["result_status"] == "command"
 
 
 def test_record_approval_is_append_only():

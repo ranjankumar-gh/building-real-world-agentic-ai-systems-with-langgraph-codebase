@@ -7,6 +7,7 @@ import pytest
 from langchain_core.tracers.run_collector import RunCollectorCallbackHandler
 from langgraph.graph import START, MessagesState, StateGraph
 
+from atlas import tools
 from atlas.graph_approved import decide, hear
 from atlas.planted import HOME_PAGE, PLANTED, QUESTION, WHERE, WRONG, play
 from atlas.tracing import sheet, trace_config
@@ -57,8 +58,9 @@ def test_a_helpers_steps_are_under_the_call_that_asked_for_them():
     assert depth["atlas-research"] < depth["ask_web"] < depth["web_search_tool"]
 
 
-def test_the_sheet_of_the_finished_atlas_and_of_a_pause():
+def test_the_sheet_of_the_finished_atlas_and_of_a_pause(monkeypatch):
     """A run that pauses and the one that goes on are two traces, with one name."""
+    monkeypatch.setitem(tools._OWNERS, "T-1001", "C-7")
     kept = RunCollectorCallbackHandler()
     config = {**trace_config("support", "t", "C-7"), "callbacks": [kept]}
     atlas = finished_atlas(scripted(RESOLVED, "It's closed."))

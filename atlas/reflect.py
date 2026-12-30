@@ -45,6 +45,7 @@ from langgraph.pregel import Pregel
 from langgraph.store.base import BaseStore, Item
 from pydantic import BaseModel, Field
 
+from atlas.guard import guarded, may_spend
 from atlas.memory import (
     ASK_FIRST,
     LONGEST_NOTE,
@@ -132,8 +133,7 @@ def transcript(messages: list[AnyMessage], since: int) -> tuple[str, list[str]]:
 
 
 def may_keep(sentence: str) -> bool:
-    """Atlas screens all of a customer's notes at once (Chapter 23), so one that looks
-    like an attack would hide the others from Resolve, "Never call me" too."""
+    """Nothing that looks like an attack: Resolve wouldn't get to see it (Chapter 23)."""
     if len(sentence) > LONGEST_NOTE or NEVER_KEEP.search(sentence):
         return False
     return not scan_for_injection(sentence)
@@ -260,10 +260,13 @@ def read_quiet(
         waited = datetime.now(UTC) - datetime.fromisoformat(job.value["said_on"])
         if waited < quiet or tries.get(job.value["id"], 0) >= TRIES:
             continue
+        if not may_spend(atlas.store, job.namespace[1]):  # it can wait (Chapter 23)
+            continue
         name = job.value["id"]
         tries[name] = tries.get(name, 0) + 1  # before, so that a kill counts, too
         try:
-            reflect(atlas, job.namespace[1], job.key)
+            with guarded(atlas.store, job.namespace[1], job.key):
+                reflect(atlas, job.namespace[1], job.key)
         except Exception:
             log.exception("couldn't read %s, try %d", job.key, tries[name])
         else:

@@ -67,7 +67,8 @@ without one - they are not required for the rest of the suite to pass.
   10's Atlas with a person in front of the refund. `decide` takes an answer for the one question it
   names, and `hear` puts a customer's message on the slip while somebody is deciding. The finished
   agent in `atlas/graph.py` uses the same `approval_gate`. `approval` in `atlas/middleware.py` now
-  asks only before a ticket is closed. Until Chapter 23, the name in an answer is a claim.
+  asks only before a ticket is closed. The name in an answer is a claim, unless it comes through
+  Chapter 23's `Door`.
 - **Chapter 16, The Supervisor Pattern.** The chapter's own code is `atlas/research_lead.py`, where
   each helper is an ordinary tool and code adds the customer's own words to its briefing. The
   supervisor in `atlas/research.py` is the version built by hand, and later chapters run it. Every
@@ -77,7 +78,7 @@ without one - they are not required for the rest of the suite to pass.
   you like. It lets one copy at a time into a conversation, picks up abandoned runs, does the jobs of
   the clock, and leaves within a limit. A run goes to a person after three tries, or when it's nearly
   as old as the payment service's memory: set `REMEMBERED`. `lost` lists the conversations that a new
-  version can't go on with. It isn't a web server, and it checks no login (Chapter 23). Its claims
+  version can't go on with. It isn't a web server, and Chapter 23's `Door` checks the login. Its claims
   need a direct connection, and not a pooler that lends connections out between transactions. Create
   the tables first, with `scripts/setup_checkpointer.py` and `scripts/setup_store.py`.
   `tests/test_serve.py` starts and kills real programs on `ATLAS_POSTGRES_TEST_DSN`, empties the
@@ -87,15 +88,21 @@ without one - they are not required for the rest of the suite to pass.
   package, which isn't a dependency here: `uv tool install langgraph-cli`. `langgraph up` also needs
   Docker, and a license or a LangSmith key. On Windows, set `PYTHONIOENCODING=utf-8` first, because
   the command prints an emoji.
-- **Chapter 23, Security, Privacy, Cost, and Governance.** `atlas/auth.py` (new) is server-side
-  identity for the Agent Server: `@auth.authenticate` turns a bearer token into an identity plus
-  the role that identity holds, `@auth.on` denies any unhandled resource, and `@auth.on.threads`
-  filters threads to their owner. It is deliberately NOT wired into `langgraph.json` - adding
-  `"auth": {"path": "./atlas/auth.py:auth"}` makes every request to a local `langgraph up` need a
-  token, which would break this repo's run-with-no-setup promise. Add that line when you deploy.
-  Tokens in `DEV_IDENTITIES` are seeded and mockable like every other backend here; `verify_token`
-  is the seam a real deployment replaces. `tests/test_auth.py` calls the handlers directly, so the
-  identity layer is testable with no server running.
+- **Chapter 23, Security, Privacy, and Governance.** `atlas/door.py` is the way in: `Door(copy,
+  prove, ticket_of)` stands in front of Chapter 22's `Copy`, and your web server calls nothing else.
+  It takes a customer's number and a colleague's name from a pass, and a ticket's owner and amount
+  from the ticket system. `signed` is a stand-in for your login. `atlas/guard.py` puts two checks on
+  every model call, tool, and refund of a run: has somebody stopped this customer, or everybody
+  (`atlas/containment.py`), and is there money left for her today (`atlas/cost.py`)? `Copy` wraps its
+  runs in it. A graph that you call yourself isn't guarded, unless you do the same with `guarded`.
+  `atlas/audit.py` writes a line before each change and one after, without the customer's words, and
+  `scripts/lock_daybook.sql` makes Postgres refuse to change or delete one. `Door.forget` erases a
+  customer. `tests/test_door.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the tables there, and is
+  skipped without it.
+  `atlas/auth.py` is a login for the Agent Server, which goes around all of `Door` and `guarded`. It
+  isn't switched on, so that a local server needs no token: add
+  `"auth": {"path": "./atlas/auth.py:auth"}` to `langgraph.json` when you deploy. The tokens in
+  `DEV_IDENTITIES` are made up, and `verify_token` is what a real login replaces.
 
 ## Reading paths
 

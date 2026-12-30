@@ -36,6 +36,7 @@ from langgraph.types import Command
 
 from atlas import agent as agent_module
 from atlas import tools as tools_module
+from atlas.audit import lines
 from atlas.agent import (
     RESOLVE_MIDDLEWARE,
     RESOLVE_PROMPT,
@@ -486,7 +487,7 @@ def test_the_whole_stack_runs_under_ainvoke_and_every_gate_acts():
 
     tool_result = next(m for m in out["messages"] if m.type == "tool")
     assert tool_result.content.startswith('<untrusted-content source="search_kb">')
-    assert store.get(("audit", "C-1"), "call-s").value["result_status"] == "success"
+    assert lines(store, "C-1")[-1]["result_status"] == "success"
     spent = store.search(("customer", "C-1", "budget"))
     assert spent and spent[0].value["tokens"] > 0
 
@@ -505,7 +506,7 @@ def test_under_ainvoke_the_role_gate_refuses_and_the_refusal_is_audited():
     tool_result = next(m for m in out["messages"] if m.type == "tool")
     assert tool_result.status == "error"
     assert "not authorized" in tool_result.content
-    assert store.get(("audit", "C-1"), "call-s").value["result_status"] == "error"
+    assert lines(store, "C-1")[-1]["result_status"] == "error"
 
 
 def test_under_ainvoke_a_revoked_subject_is_stopped_before_any_tool_runs():
@@ -558,7 +559,7 @@ def test_a_failed_lookup_is_answered_untagged_and_audited(monkeypatch):
     [result] = [m for m in out["messages"] if m.type == "tool"]
     assert result.status == "error"
     assert result.content.startswith("The lookup failed, so nothing was read.")
-    assert store.get(("audit", "C-1"), "call-s").value["result_status"] == "error"
+    assert lines(store, "C-1")[-1]["result_status"] == "error"
 
 
 def test_an_edited_call_is_gated_and_audited_with_the_arguments_that_ran(monkeypatch):
@@ -592,7 +593,7 @@ def test_an_edited_call_is_gated_and_audited_with_the_arguments_that_ran(monkeyp
         Command(resume={"decisions": [decision]}), config, context=context
     )
 
-    assert store.get(("audit", "C-1"), "call-e").value["args"] == executed
+    assert lines(store, "C-1")[-1]["args"] == executed
     result = next(m for m in out["messages"] if m.type == "tool")
     assert "pending" in result.text
 

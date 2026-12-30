@@ -34,6 +34,37 @@ from atlas.security import graph_store
 
 MONTHLY_TOKEN_CAP = 2_000_000
 
+# --- The bill for the day, in dollars, which atlas/guard.py keeps ------------------
+
+# Claude Sonnet 5, in dollars for a million tokens (Anthropic's price page, 2026-12-30)
+ASKED, REPLIED, REREAD, STORED = 2.00, 10.00, 0.20, 2.50
+REPLY = 2_000  # tokens we expect at most in a reply, the thinking included
+DAILY_LIMIT = 1.00  # dollars for one customer: pick yours
+
+
+def price(asked: int, replied: int, reread: int = 0, stored: int = 0) -> float:
+    whole = asked * ASKED + replied * REPLIED + reread * REREAD + stored * STORED
+    return whole / 1_000_000
+
+
+def today(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+
+
+def spend_ns(customer_id: str | None, day: str) -> tuple[str, ...]:
+    """A row for each model call. Work that's nobody's, such as the judge's, goes on
+    Atlas's own bill, which has no limit here."""
+    return ("customer", customer_id, "spend", day) if customer_id else ("spend", day)
+
+
+def spent(store: BaseStore, customer_id: str | None, day: str | None = None) -> float:
+    """The bill of one day. Its rows have the conversation, for the price of a case."""
+    ns, found = spend_ns(customer_id, day or today()), []
+    while page := store.search(ns, limit=1000, offset=len(found)):
+        found += page
+    return sum(row.value["dollars"] for row in found if row.namespace == ns)
+
+
 
 def current_period(now: datetime | None = None) -> str:
     """The billing window this call belongs to, as `YYYY-MM`.

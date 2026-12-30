@@ -63,7 +63,8 @@ SLA = "docs.internal/sla"
 
 
 @pytest.fixture(autouse=True)
-def none_left_running() -> Any:
+def none_left_running(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setitem(tools._OWNERS, "T-1001", ME)
     yield
     assert finish(10) == []
     LIVE.clear()

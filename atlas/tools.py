@@ -89,6 +89,15 @@ _TICKETS: dict[str, dict] = {
 }
 
 
+# Whose ticket it is. The rules around a tool ask this (Chapter 23), and the model
+# never sees it. Yours comes from the ticket system.
+_OWNERS: dict[str, str] = {"T-1001": "C-1"}
+
+
+def ticket_owner(ticket_id: str) -> str | None:
+    return _OWNERS.get(ticket_id)
+
+
 @tool
 def lookup_ticket(ticket_id: str) -> dict:
     """Fetch the current state of a support ticket by its id."""

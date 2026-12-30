@@ -27,13 +27,17 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
 - `stay` closes the door as soon as it's told to stop, also while the clock is at work.
 - `leave` takes nothing new, asks each run to stop at its next save, and waits. What it
   returns wasn't finished in time. The next `pick_up`, on any copy, finds all of them.
+- a customer can have three runs at a time, over all copies. Each run is `guarded`
+  (Chapter 23): it stops at a person's word, and at a limit on her bill for the day.
+- `forget` erases one customer. It takes all three of her places first, so nothing of
+  hers can be running while it deletes, or start before it's done.
 - `lost` is for before a release: which conversations can the new version not read?
 
-What this doesn't do. It isn't a web server, and nobody has proved who `customer_id` is:
-take it from your login (Chapter 23). A run is on record from its first save, so a
-program that's killed in the moment before that loses the message. A claim is lost if
-its connection breaks while the program lives on, and then two copies can work on one
-conversation. The names of Chapter 10 are what stops a second payment. Each claim holds a
+What this doesn't do. It isn't a web server, and it believes any `customer_id` and any
+name in an answer: let people in through `atlas/door.py` (Chapter 23). A run is on
+record from its first save, so a program that's killed in the moment before that loses
+the message. A claim is lost if its connection breaks while the program lives on, and
+then two copies can work on one conversation. The names of Chapter 10 are what stops a second payment. Each claim holds a
 connection of its own, and fails silently through a pooler that lends one connection to
 several programs, such as PgBouncer in transaction mode. The rows of `Tries` are never deleted.
 """
@@ -58,11 +62,14 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from atlas.alerts import longest_wait, report, waiting
+from atlas.containment import is_revoked
+from atlas.erasure import ErasureReport, erase_customer
 from atlas.graph import attempt
 from atlas.graph_approved import decide, hear
 from atlas.graph_refund import carry_on, give_up
 from atlas.graph_saved import standing
-from atlas.live import Busy, NotTheirs, finish, owner, start, theirs
+from atlas.guard import Stopped, guarded
+from atlas.live import LIVE, Busy, NotTheirs, finish, owner, start, theirs
 from atlas.memory import build_prod_store, contact_wishes, save_wishes
 from atlas.monitor import run_quality_monitor
 from atlas.reflect import add_job, given_up, read_quiet
@@ -76,6 +83,15 @@ MINUTE, DAY = 60, 24 * 60 * 60
 REMEMBERED = DAY  # how long the payment service knows a name: ask yours
 TOO_OLD = REMEMBERED - 60 * MINUTE  # time enough for the last try to end
 WAIT = "longest wait for a person, in hours"  # the one number that's collected here
+
+
+AT_ONCE = 3  # runs for one customer, over all copies
+OPEN = ("paused", "unfinished")
+
+
+class NotSettled(Exception):
+    """She has conversations that wait for a person, or that stopped halfway. Finish
+    those first: one may be about her money."""
 
 
 class NotHere(Exception):
@@ -143,12 +159,16 @@ class Copy:
         """Start `work`, or first carry on what a dead copy left in this conversation."""
         if chat and not theirs(self.atlas, chat, customer_id):
             raise NotTheirs(chat)  # before the claim, so that nobody learns a name
+        if is_revoked(self.atlas.store, customer_id):
+            raise Stopped(customer_id)  # and a yes doesn't pay, either (Chapter 23)
         held, control = ExitStack(), RunControl()
         try:
             now = self.now()
             take = held.enter_context(self.claim())
             if chat and not take(chat):
                 raise Busy(chat)
+            if not any(take(place) for place in places(customer_id)):
+                raise Busy(chat)  # `forget` holds all of them
             # Nobody else has the claim, so an unfinished run is a dead one.
             dead = bool(chat) and self.stands(chat) == "unfinished"
             if not (dead or work):
@@ -156,7 +176,7 @@ class Copy:
                 return chat
 
             def do(name: str) -> None:
-                with held:
+                with held, guarded(self.atlas.store, customer_id, name):
                     if not chat:  # it got its name a moment ago
                         take(name)
                     who = AtlasContext(role="support_agent", customer_id=customer_id)
@@ -237,6 +257,22 @@ class Copy:
         self.begin(chat, owner(self.atlas.get_state(on(chat))) or "", work)
         return done.result()
 
+    def forget(self, customer_id: str) -> ErasureReport:
+        """Delete what Atlas has about one customer, and keep the lines in `audit.py`.
+        If it's cut off, call it again. It does nothing while one of her runs is going,
+        on any copy, or while something of hers is open: a refund may be on its way."""
+        with self.claim() as take:
+            if not all(take(place) for place in places(customer_id)):
+                raise Busy(customer_id)
+            chats = conversations(self.atlas, customer_id)
+            if still := [chat for chat in chats if self.stands(chat) in OPEN]:
+                raise NotSettled(still)
+            store, saver = self.atlas.store, self.atlas.checkpointer
+            report = erase_customer(store, customer_id, chats, saver)
+            for chat in chats:
+                LIVE.pop(chat, None)
+            return report
+
     # --- What nobody has to ask for ---------------------------------------------
 
     def pick_up(self) -> None:
@@ -246,7 +282,7 @@ class Copy:
                 whose = owner(self.atlas.get_state(on(chat)))
                 try:
                     self.begin(chat, whose or "", None)
-                except (Busy, NotTheirs):
+                except (Busy, NotTheirs, Stopped):
                     continue  # somebody has it, or it wasn't started through `start`
                 except NotHere:
                     return  # leaving, or full: it's still there in a minute
@@ -280,6 +316,10 @@ class Copy:
             lines.append(f"Couldn't be read for notes: {', '.join(stuck)}.")
         self.send("\n".join(lines))
 
+    def judge(self) -> None:
+        with guarded(self.atlas.store, None):  # nobody's bill, and everybody's stop
+            run_quality_monitor()
+
     def tick(self) -> None:
         """Call this every minute, on every copy. One failure doesn't stop the rest."""
         tries = Tries(self.atlas.store)
@@ -289,7 +329,7 @@ class Copy:
             ("report", DAY, self.daily),
         ]
         if ls.utils.tracing_is_enabled():  # it reads traces, and it's paid by the call
-            jobs.append(("judge", 15 * MINUTE, run_quality_monitor))
+            jobs.append(("judge", 15 * MINUTE, self.judge))
         for job in jobs:
             if self.leaving:
                 return
@@ -360,6 +400,22 @@ def lost(atlas: CompiledStateGraph) -> list[tuple[str, str]]:
                 steps.append(name.removeprefix("branch:to:"))
         found += [(about["thread_id"], step) for step in steps if step not in known]
     return found
+
+
+def places(customer_id: str) -> list[str]:
+    """As many of her runs can go at a time, over all copies."""
+    return [f"customer:{customer_id}:{n}" for n in range(AT_ONCE)]
+
+
+def conversations(atlas: CompiledStateGraph, customer_id: str) -> list[str]:
+    """Hers, from the saves themselves: by who started a run, and by the ticket."""
+    found: dict[str, None] = {}
+    for save in atlas.checkpointer.list(None):
+        ticket = save.checkpoint["channel_values"].get("ticket") or {}
+        whose = (save.metadata or {}).get("customer_id"), ticket.get("customer_id")
+        if customer_id in whose:
+            found[save.config["configurable"]["thread_id"]] = None
+    return list(found)
 
 
 def on(chat: str) -> dict:

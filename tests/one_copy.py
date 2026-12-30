@@ -24,7 +24,7 @@ from langgraph.store.postgres import PostgresStore
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from atlas import effects, middleware
+from atlas import effects, middleware, tools
 from atlas import graph as graph_module
 from atlas.alerts import waiting
 from atlas.live import watch
@@ -33,6 +33,7 @@ from tests.test_resolve_mounted import PENDING, finished_atlas, on
 from tests.test_shared_point import Scripted
 from tests.versions import CHANGES
 
+tools._OWNERS["T-1001"] = "C-7"
 TABLES = (
     "CREATE TABLE IF NOT EXISTS paid (key text PRIMARY KEY, receipt text)",
     "CREATE TABLE IF NOT EXISTS asked (key text)",

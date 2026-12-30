@@ -14,6 +14,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langgraph.store.base import BaseStore
 
+from atlas.audit import EVERYBODY
 from atlas.security import graph_store
 
 
@@ -31,18 +32,25 @@ def revoke(store: BaseStore, subject: str, reason: str) -> None:
     """Take back authority already granted, persisted with whatever
     durability the caller's store provides - gone on restart with
     `atlas/memory.py`'s dev-default `build_dev_store()`, durable across
-    one with `build_prod_store(db_uri)` in production. One-way in either
-    case: nothing in this module reinstates a revocation, because
-    reinstatement is a human decision made outside the run that tripped."""
-    store.put(revocation_ns(subject), "revocation", _revocation(reason))
+    one with `build_prod_store(db_uri)` in production. Nothing in a run gives
+    it back: `give_back` is for a person, outside the run that tripped."""
+    store.put(revocation_ns(subject), "revocation", _revocation(reason), index=False)
 
 
 async def arevoke(store: BaseStore, subject: str, reason: str) -> None:
-    await store.aput(revocation_ns(subject), "revocation", _revocation(reason))
+    row = _revocation(reason)
+    await store.aput(revocation_ns(subject), "revocation", row, index=False)
 
 
-def is_revoked(store: BaseStore, subject: str) -> bool:
-    return store.get(revocation_ns(subject), "revocation") is not None
+def is_revoked(store: BaseStore, subject: str | None) -> bool:
+    """For this customer, or for everybody. None asks only about everybody."""
+    subjects = [EVERYBODY] + ([subject] if subject else [])
+    return any(store.get(revocation_ns(s), "revocation") for s in subjects)
+
+
+def give_back(store: BaseStore, subject: str) -> None:
+    """The way back. A person decides it, and `atlas/door.py` writes down who."""
+    store.delete(revocation_ns(subject), "revocation")
 
 
 class RevocationGate(AgentMiddleware):
@@ -78,8 +86,11 @@ class RevocationGate(AgentMiddleware):
     ) -> ModelResponse:
         subject: str = request.runtime.context.customer_id
         store = graph_store(request.runtime, self.store)
-        item = await store.aget(revocation_ns(subject), "revocation")
-        self._check(subject, item is not None)
+        rows = [
+            await store.aget(revocation_ns(s), "revocation")
+            for s in (EVERYBODY, subject)
+        ]
+        self._check(subject, any(rows))
         return await handler(request)
 
 

@@ -45,6 +45,7 @@ RESOLVED = call("set_ticket_status", ticket_id="T-1001", status="resolved")
 @pytest.fixture(autouse=True)
 def seeds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools, "_TICKETS", deepcopy(tools._TICKETS))
+    monkeypatch.setattr(tools, "_OWNERS", {"T-1001": "C-7", "T-1002": "C-7"})
     monkeypatch.setitem(_REFUNDS, "T-1001", {"status": "pending", "amount": 49.0})
     _LEDGER.clear()
     summary = scripted(*[AIMessage("They talked.")] * 9)
@@ -325,6 +326,8 @@ import os, sys
 from langgraph.checkpoint.postgres import PostgresSaver
 from tests.test_resolve_mounted import PENDING, ask, finished_atlas
 from tests.test_shared_point import scripted
+from atlas import tools
+tools._OWNERS["T-1001"] = "C-7"
 dsn, thread = sys.argv[1:]
 class Dies(type(scripted("x"))):
     def _generate(self, messages, *args, **kwargs):
