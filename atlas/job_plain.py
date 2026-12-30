@@ -27,6 +27,8 @@ If it hasn't, this lets the clock go on:
 
     UPDATE jobs SET tries = 0, since = now() WHERE id = 'the job'
 
+A job that waits for a yes needs its colleague, and not these lines. A late yes counts.
+
 What to know before you copy it:
 
 - Each program needs a connection of its own, opened with `autocommit=True`. The

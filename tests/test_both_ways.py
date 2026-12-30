@@ -7,6 +7,7 @@ tables they clear."""
 import os
 import subprocess
 import sys
+from functools import partial
 from threading import Thread, Timer
 from time import sleep
 
@@ -435,6 +436,60 @@ def test_a_fresh_yes_goes_on_at_the_next_look(db, saver, way, monkeypatch):
     assert record(db, way, "t1")["reply"] == "$20 is on its way."
 
 
+def let_go_on(job: Way, db) -> None:
+    if job.it is job_plain:
+        db.execute("UPDATE jobs SET tries = 0, since = now() WHERE id = 't1'")
+    else:
+        job.job[0].invoke(None, job_graph.on("t1"), durability="sync")
+        db.execute("DELETE FROM tries WHERE id = 't1'")
+
+
+@pytest.mark.parametrize("act", ["start", "answer"])
+def test_killed_at_any_of_the_librarys_saves(db, saver, monkeypatch, act):
+    """After the first save, the job goes on at the clock's next look, and nobody has to
+    write the message or the yes again. The program dies before its save number n."""
+    paid_for, asked = [], []
+
+    def pay(name, wants):
+        asked.append(name)
+        return "$20 is on its way."
+
+    job = Way("graph", db, saver, pay=pay)
+    real = {name: getattr(saver, name) for name in ("put", "put_writes")}
+    died = True
+    while died:
+        name, left = f"t{len(paid_for) + 1}", [len(paid_for)]
+        asked.clear()
+        if act == "answer":
+            job.start(name)
+
+        def save(how, *args, left=left, **more):
+            left[0] -= 1
+            if left[0] < 0:  # and nothing gets saved after that
+                raise KeyboardInterrupt
+            return real[how](*args, **more)
+
+        with monkeypatch.context() as patch:
+            for how in real:
+                patch.setattr(saver, how, partial(save, how))
+            try:
+                getattr(job, act)(name)
+                died = False
+            except KeyboardInterrupt:
+                died = True
+        later(db, 7)
+        job.pick_up()
+        saved = alone(saver, name)
+        if not saved.created_at:  # nothing was saved yet, so she writes again
+            assert job.start(name)
+        if act == "start" or saved.interrupts:  # and so does the colleague
+            assert job.answer(name), left
+        assert record(db, "graph", name)["reply"] == "$20 is on its way."
+        assert len(asked) <= 2
+        paid_for.append(name)
+    assert len(paid_for) > 5
+
+
 @both
 def test_a_person_lets_a_job_go_on(db, saver, way):
     """With the two lines at the top of each file."""
@@ -455,13 +510,42 @@ def test_a_person_lets_a_job_go_on(db, saver, way):
     down.clear()
     job.pick_up()
     assert job.standing_still() == ["t1"]
-    if way == "plain":
-        db.execute("UPDATE jobs SET tries = 0, since = now() WHERE id = 't1'")
-    else:
-        db.execute("DELETE FROM tries WHERE id = 't1'")
-        job.job[0].update_state(job_graph.on("t1"), None)
-    assert job.standing_still() == []
+    let_go_on(job, db)
     job.pick_up()
+    assert job.standing_still() == []
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+
+
+@both
+def test_a_person_lets_a_job_go_on_that_was_never_read(db, saver, way):
+    down = [True]
+
+    def read(words):
+        if down:
+            raise ConnectionError
+        return {"amount": 20}
+
+    job = Way(way, db, saver, read=read)
+    with pytest.raises(ConnectionError):
+        job.start("t1")
+    for _ in range(4):
+        later(db, 60)
+        job.pick_up()
+    assert job.standing_still() == ["t1"]
+    down.clear()
+    let_go_on(job, db)
+    job.pick_up()
+    assert job.answer("t1")
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+
+
+@both
+def test_those_lines_do_a_waiting_job_no_harm(db, saver, way):
+    job = Way(way, db, saver)
+    job.start("t1")
+    later(db, 13 * 60)
+    let_go_on(job, db)
+    assert job.answer("t1")
     assert record(db, way, "t1")["reply"] == "$20 is on its way."
 
 

@@ -13,10 +13,12 @@ payment service first whether the money has gone. If it has, this ends the job:
 
     graph.update_state(on("the job"), {"reply": "It is paid."}, as_node="pay")
 
-If it hasn't, these two let the clock go on. The second saves the job with a new time:
+If it hasn't, these two let the job go on, in this order. The first does the next step:
 
+    graph.invoke(None, on("the job"), durability="sync")
     DELETE FROM tries WHERE id = 'the job'
-    graph.update_state(on("the job"), None)
+
+A job that waits for a yes needs its colleague, and not these lines. A late yes counts.
 
 The limits in `atlas/job_plain.py` hold here, too, except that a step's result doesn't
 have to be JSON, and that no transaction stays open while a step runs."""
@@ -117,12 +119,14 @@ def work(
     graph: CompiledStateGraph, db: Connection, name: str, steps: tuple[str, ...] = STEPS
 ) -> None:
     """Go on with this job. The try is counted before it starts, so that a dead
-    program's try counts, too."""
+    program's try counts, too. LangGraph saves a result first and the next place after
+    it. If a program died in between, `next` is empty, and `tasks` still has the step."""
     count = """INSERT INTO tries VALUES (%s, 1, now()) ON CONFLICT (id)
         DO UPDATE SET n = tries.n + 1, tried = now() WHERE tries.n < %s
         AND tries.tried < now() - 6 ^ tries.n * interval '1 minute'"""
     saved = graph.get_state(on(name))
-    if not set(saved.next) & set(steps) or too_old(saved):
+    begun = set(saved.next) or {task.name for task in saved.tasks}
+    if not begun & {*steps, "ask"} or saved.interrupts or too_old(saved):
         return
     if db.execute(count, [name, LIMIT]).rowcount:
         graph.invoke(None, on(name), durability="sync")
