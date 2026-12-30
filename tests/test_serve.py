@@ -23,7 +23,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres import PostgresStore
-from langgraph.types import Send
+from langgraph.types import Command, Send, interrupt
 from psycopg_pool import ConnectionPool
 from typing_extensions import TypedDict
 
@@ -245,6 +245,7 @@ def test_the_tries_are_counted_across_programs(copy):
     first.p.wait(30)
     for _ in range(3):
         time.sleep(0.5)
+        half_an_hour_later()
         next_one = copy(says=["DIE"])
         next_one.tell("pick_up")
         next_one.p.wait(30)
@@ -252,6 +253,34 @@ def test_the_tries_are_counted_across_programs(copy):
     last = copy(says=["DIE"])
     last.do("pick_up")
     assert "passing you to a person" in last.end(chat)
+
+
+def half_an_hour_later() -> None:
+    rows(
+        "UPDATE store SET updated_at = updated_at - interval '30 minutes'"
+        " WHERE prefix = 'tries' RETURNING 1"
+    )
+
+
+def test_a_run_that_kills_its_copy_doesnt_hold_up_the_others(copy):
+    bad = copy(says=["DIE"])
+    one = bad.do("message", None, ME, "Hello", TICKET)
+    bad.p.wait(30)
+    time.sleep(0.5)
+    first = copy(says=["DIE"])
+    first.tell("pick_up")
+    first.p.wait(30)
+    other = copy(says=["DIE"])
+    two = other.do("message", None, ME, "Hi", TICKET)
+    other.p.wait(30)
+    time.sleep(0.5)
+    b = copy(says=["Here you are.", "And you."])
+    b.do("pick_up")
+    assert b.end(two) == "Here you are."
+    assert b.end(one) == NOT_DONE  # tried a moment ago, so its next try can wait
+    half_an_hour_later()
+    b.do("pick_up")
+    assert b.end(one) == "And you."
 
 
 def grow_old(hours: float) -> None:
@@ -316,7 +345,7 @@ def test_a_job_that_kills_three_copies_is_told_to_a_person(copy):
         time.sleep(0.5)
     last = copy()
     said = last.do("deadly", "job", 10**9)
-    assert said == ["sent", "The clock's job 'job' failed three times. It rests a day."]
+    assert said == ["sent", "The clock's job 'job' failed 3 times. It rests an hour."]
     assert last.read() is False
     assert last.do("deadly", "job", 10**9) is False  # and it's still alive
 
@@ -458,6 +487,30 @@ def test_lost_sees_a_step_that_waits_for_several_and_one_that_was_sent(copy, kin
         assert lost(new) == []  # it's done, so nobody waits
 
 
+@pytest.mark.parametrize("kind", ["edge", "send"])
+def test_lost_sees_what_comes_after_a_step_while_another_one_waits(copy, kind):
+    def version(name: str, saver: PostgresSaver) -> Any:
+        b = StateGraph(MessagesState)
+        b.add_node("a", start_over)
+        b.add_node("b", lambda state: {"messages": [str(interrupt("?"))]})
+        b.add_node(name, start_over)
+        b.add_edge(START, "a")
+        b.add_edge(START, "b")
+        if kind == "edge":
+            b.add_edge("a", name)
+        else:
+            b.add_conditional_edges("a", lambda state: [Send(name, state)], [name])
+        return b.compile(checkpointer=saver)
+
+    with PostgresSaver.from_conn_string(DSN) as saver:
+        old, new = version("x", saver), version("y", saver)
+        old.invoke({"messages": ["hi"]}, on("chat"))
+        assert lost(old) == []
+        assert lost(new) == [("chat", "x")]
+        old.invoke(Command(resume="yes"), on("chat"))
+        assert lost(new) == []
+
+
 # --- In this process -------------------------------------------------------------------
 
 
@@ -509,7 +562,7 @@ def test_an_error_in_one_job_of_the_clock_doesnt_stop_the_rest(pool, monkeypatch
     assert sent[0].count("No number came in") == 6
 
 
-def test_three_failures_in_a_row_and_a_job_rests_for_a_day(pool, monkeypatch):
+def test_three_failures_in_a_row_and_a_job_rests_for_an_hour(pool, monkeypatch):
     sent: list[str] = []
     here, clock = Copy(finished_atlas(scripted()), pool, sent.append), [10.0**9]
     monkeypatch.setattr(here, "now", lambda: clock[0])
@@ -524,12 +577,28 @@ def test_three_failures_in_a_row_and_a_job_rests_for_a_day(pool, monkeypatch):
 
     assert [ask() for _ in range(6)] == [None, None, None, False, False, False]
     assert len(sent) == 1
-    clock[0] += serve.DAY
+    clock[0] += serve.HOUR
     assert [ask() for _ in range(3)] == [None, False, False]  # once more, and told again
     assert (len(sent), len(tried)) == (2, 4)
-    clock[0] += serve.DAY
+    clock[0] += serve.HOUR
     assert ask(lambda: None) is True  # repaired, so it's back to every minute
     assert ask(lambda: None) is True
+
+
+def test_a_release_can_change_how_often_a_job_runs(pool, monkeypatch):
+    here, clock = Copy(finished_atlas(scripted()), pool), [10.0**9]
+    monkeypatch.setattr(here, "now", lambda: clock[0])
+
+    def ran(every: int, ticks: int) -> int:
+        n = 0
+        for _ in range(ticks):
+            clock[0] += 60
+            n += here.on_time("job", every, lambda: None)
+        return n
+
+    assert ran(300, 60) in (12, 13)
+    assert ran(900, 60) in (3, 4, 5)  # less often
+    assert ran(300, 60) in (12, 13)  # and more often again
 
 
 def test_the_time_comes_from_the_database(pool, monkeypatch):

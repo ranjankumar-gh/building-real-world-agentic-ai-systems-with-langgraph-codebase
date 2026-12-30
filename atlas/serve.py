@@ -20,7 +20,10 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
   clock of the database. It's marked as done after the job, so a copy that dies in
   between leaves a job that's done twice. Each job of `tick` stands that. Before you add
   one that doesn't, mark it first. A job that fails three times in a row, or kills three
-  copies, is told to a person and rests for a day.
+  copies, is told to a person and rests for an hour. The mark is the time at which the
+  stretch began, so it stays true when a release changes how often the job runs.
+- `pick_up` waits longer before each new try of a run (Chapter 4), so one that kills its
+  copy doesn't take the others down with it a minute later.
 - traces are always masked (Chapter 20), also when somebody turned them on by setting a
   variable. The judge of Chapter 21 runs only when there are traces, and its number stays
   out of the report until a person has checked it.
@@ -79,9 +82,9 @@ from atlas.tracing import configure_tracing, install_trace_client
 
 log = logging.getLogger(__name__)
 
-MINUTE, DAY = 60, 24 * 60 * 60
+MINUTE, HOUR, DAY = 60, 60 * 60, 24 * 60 * 60
 REMEMBERED = DAY  # how long the payment service knows a name: ask yours
-TOO_OLD = REMEMBERED - 60 * MINUTE  # time enough for the last try to end
+TOO_OLD = REMEMBERED - HOUR  # time enough for the last try to end
 WAIT = "longest wait for a person, in hours"  # the one number that's collected here
 
 
@@ -112,6 +115,14 @@ class Tries:
 
     def __setitem__(self, save: str, n: int) -> None:
         self.store.put(("tries",), save, {"n": n}, index=False)
+
+    def too_soon(self, save: str, now: float) -> bool:
+        """5 minutes after the first try, and 25 after the second. The third is the last,
+        so after that there's nothing to wait for."""
+        row = self.store.get(("tries",), save)
+        if not row or row.value["n"] > 2:
+            return False
+        return now < row.updated_at.timestamp() + MINUTE * 5 ** row.value["n"]
 
 
 class Copy:
@@ -277,9 +288,13 @@ class Copy:
 
     def pick_up(self) -> None:
         """Carry on every run that stopped and that no copy is working on."""
+        tries, now = Tries(self.atlas.store), self.now()
         for _, chat, why in waiting(self.atlas):
             if why == "unfinished":
-                whose = owner(self.atlas.get_state(on(chat)))
+                stopped = self.atlas.get_state(on(chat))
+                if tries.too_soon(stopped.config["configurable"]["checkpoint_id"], now):
+                    continue
+                whose = owner(stopped)
                 try:
                     self.begin(chat, whose or "", None)
                 except (Busy, NotTheirs, Stopped):
@@ -290,22 +305,23 @@ class Copy:
     def on_time(self, job: str, every: int, do: Callable[[], Any]) -> bool:
         """Do this job once in each stretch of `every` seconds, whoever asks."""
         store, now = self.atlas.store, self.now()
+        begun = now - now % every  # still true when a release changes `every`
         with self.claim() as take:
             if not take(f"clock:{job}"):
                 return False
             row = store.get(("clock",), job)
             old = row.value if row else {"done": -1, "tries": 0, "rest": 0}
-            if old["done"] >= now // every or now < old["rest"]:
+            if old["done"] >= begun or now < old["rest"]:
                 return False
-            if old["tries"] == 3:  # three in a row: tell a person, and try tomorrow
-                rests = {**old, "tries": 2, "rest": now + DAY}
+            if old["tries"] == 3:  # three in a row: tell a person, and try later
+                rests = {**old, "tries": 2, "rest": now + HOUR}
                 store.put(("clock",), job, rests, index=False)
-                self.send(f"The clock's job {job!r} failed three times. It rests a day.")
+                self.send(f"The clock's job {job!r} failed 3 times. It rests an hour.")
                 return False
             tried = {**old, "tries": old["tries"] + 1}  # before, so that a kill counts
             store.put(("clock",), job, tried, index=False)
             do()
-            done = {"done": now // every, "tries": 0, "rest": 0}
+            done = {"done": begun, "tries": 0, "rest": 0}
             store.put(("clock",), job, done, index=False)
             return True
 
@@ -394,9 +410,13 @@ def lost(atlas: CompiledStateGraph) -> list[tuple[str, str]]:
         if about["checkpoint_ns"] or about["thread_id"] in seen:
             continue
         seen.add(about["thread_id"])
-        steps = [send.node for send in saved.get("__pregel_tasks") or []]
-        for name, value in saved.items():
-            if name.startswith("branch:to:") or (name.startswith("join:") and value):
+        half_done = [(name, value) for _, name, value in save.pending_writes or []]
+        steps = []
+        for name, value in [*saved.items(), *half_done]:
+            if name == "__pregel_tasks":
+                sent = value if isinstance(value, list) else [value]
+                steps += [send.node for send in sent]
+            elif name.startswith("branch:to:") or (name.startswith("join:") and value):
                 steps.append(name.removeprefix("branch:to:"))
         found += [(about["thread_id"], step) for step in steps if step not in known]
     return found
