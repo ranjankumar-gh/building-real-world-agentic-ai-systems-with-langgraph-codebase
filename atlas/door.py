@@ -36,10 +36,11 @@ from time import time
 
 from atlas.audit import EVERYBODY, REFUSED, write_line
 from atlas.containment import give_back, revoke
+from atlas.ends import is_set_aside, set_aside, take_back
 from atlas.erasure import ErasureReport
 from atlas.live import NotTheirs, owner, watch
 from atlas.memory import SAFE_ID
-from atlas.serve import Copy, on
+from atlas.serve import Copy, NotSettled, on
 
 log = logging.getLogger(__name__)
 STAFF = {"support_agent", "support_lead"}
@@ -146,10 +147,21 @@ class Door:
         who = self.let_in(token, LEAD)
         if subject(customer_id) == EVERYBODY:
             raise ValueError("one customer at a time")
+        if is_set_aside(self.store, customer_id):  # one lead's yes, and another's no
+            raise NotSettled("set aside")
         self.write(customer_id, "erasure began", who)
         report = self.copy.forget(customer_id)
         self.write(customer_id, "erased", who)
         return report
+
+    def keep(self, token: str, customer_id: str, on: bool = True) -> None:
+        """Nothing of hers is deleted, by the clock or by `forget`, until a lead takes
+        this back with `on=False` (Chapter 24)."""
+        who = self.let_in(token, LEAD)
+        if subject(customer_id) == EVERYBODY:
+            raise ValueError("one customer at a time")
+        self.write(customer_id, "set aside" if on else "not set aside any more", who)
+        (set_aside if on else take_back)(self.store, customer_id)
 
     def write(self, customer_id: str | None, event: str, who: Pass, **facts) -> None:
         write_line(self.store, customer_id, event, who.name, **facts)

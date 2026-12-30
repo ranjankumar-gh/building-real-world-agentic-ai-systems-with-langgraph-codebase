@@ -99,28 +99,13 @@ sources, in the style of `atlas/tools.py`. Atlas's support graph doesn't use
 `research_graph`, because Triage has no route that leads to research. `run_research`
 in `atlas/run.py` runs it with saves. Chapter 18's `atlas/deep_research.py`
 imports `search_source` from here.
-
-Chapter 24, "Patterns from Production", retrofits this module with the
-memory horizon (Chapter 13's pattern) it had been missing:
-`research_ns`/`recall_finding`/`remember_finding` are `profile_ns`
-(`atlas/memory.py`) and the `recall`/`remember` nodes (`atlas/graph.py`)
-repointed at research findings instead of a customer profile. Findings are
-the map-reduce's dicts, and a run with an error finding is never cached, so
-a source that was down once is looked up again next time rather than
-served as unavailable for 30 days. An entry is keyed by the query AND the
-sorted sources (`findings_key`), in its own "findings-cache" namespace.
-The call site is `atlas/run.py`'s `run_research`: given a store, a
-customer and a query, it recalls before the fan-out and remembers after a
-fresh run.
 """
 
-import json
 import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from contextvars import copy_context
-from datetime import datetime, timedelta, timezone
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
 
@@ -132,10 +117,8 @@ from langgraph.errors import NodeError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.store.base import BaseStore
 from langgraph.types import Command, Overwrite, RetryPolicy, Send
 
-from atlas.memory import SAFE_ID
 from atlas.middleware import call_limit
 from atlas.security import WITHHELD, screen_untrusted
 from atlas.tools import search_kb, text_of, web_search_tool
@@ -446,67 +429,3 @@ research_builder.add_edge("research_worker", "meet")  # waits for every worker
 research_builder.add_edge("meet", END)
 
 research_graph = research_builder.compile()
-
-
-# --- Chapter 24: the memory horizon this extension was missing -------------
-#
-# Chapter 13's pattern (profile_ns in atlas/memory.py, the recall/remember
-# nodes in atlas/graph.py), repointed at research findings instead of a
-# customer profile - see "The refactor: giving the research extension a
-# memory horizon". atlas/run.py's run_research calls both functions.
-
-DEFAULT_TTL_DAYS = 30
-
-
-def research_ns(customer_id: str) -> tuple[str, ...]:
-    """Cached findings for one customer. The label "findings-cache" shares
-    no prefix with any other namespace under ("customer", id). PostgresStore
-    before langgraph-checkpoint-postgres 3.1.1 matched a search prefix as
-    `LIKE '<dot-joined>%'`, so there a label that began "research" would turn
-    up in a search of Chapter 18's deep-agent namespace ("customer", id,
-    "research"). Plus `profile_ns`'s SAFE_ID check: an id that could widen a
-    match is refused."""
-    if not SAFE_ID.fullmatch(customer_id):
-        raise ValueError(f"unsafe customer id: {customer_id!r}")
-    return ("customer", customer_id, "findings-cache")
-
-
-def findings_key(query: str, sources: list[str]) -> str:
-    """One cache entry per question asked of one set of sources: the same
-    query against other sources is a different answer. Sorted, so the
-    order a caller lists them in does not matter; JSON, so no query text
-    can forge another entry's key."""
-    return json.dumps([query, sorted(sources)])
-
-
-def recall_finding(
-    store: BaseStore, customer_id: str, query: str, sources: list[str]
-) -> list[dict] | None:
-    """Chapter 13's recall, pointed at research findings instead of a
-    profile. Returns None on a miss OR a stale hit - both mean re-derive."""
-    item = store.get(research_ns(customer_id), findings_key(query, sources))
-    if item is None:
-        return None
-    recorded_at = datetime.fromisoformat(item.value["recorded_at"])
-    if datetime.now(timezone.utc) - recorded_at > timedelta(days=DEFAULT_TTL_DAYS):
-        return None
-    return item.value["findings"]
-
-
-def remember_finding(
-    store: BaseStore,
-    customer_id: str,
-    query: str,
-    sources: list[str],
-    findings: list[dict],
-) -> bool:
-    """Cache a run's findings, unless any of them is an error: a source that
-    was down once is retried next time, not served as down for 30 days."""
-    if any("error" in finding for finding in findings):
-        return False
-    store.put(
-        research_ns(customer_id),
-        findings_key(query, sources),
-        {"findings": findings, "recorded_at": datetime.now(timezone.utc).isoformat()},
-    )
-    return True

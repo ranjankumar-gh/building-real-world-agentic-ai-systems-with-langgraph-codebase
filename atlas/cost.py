@@ -23,11 +23,12 @@ writes."""
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage
 from langchain_core.messages.utils import count_tokens_approximately
-from langgraph.store.base import BaseStore, Item
+from langgraph.store.base import BaseStore
 
 from atlas.containment import arevoke, revoke
 from atlas.security import graph_store
@@ -60,13 +61,25 @@ def spend_ns(customer_id: str | None, day: str) -> tuple[str, ...]:
 
 def spent(store: BaseStore, customer_id: str | None, day: str | None = None) -> float:
     """The bill of one day. Its rows have the conversation, for the price of a case."""
-    ns, found, read, page = spend_ns(customer_id, day or today()), {}, 0, None
+    return add_up(store, spend_ns(customer_id, day or today()), "dollars")
+
+
+def add_up(store: BaseStore, ns: tuple[str, ...], what: str) -> float:
+    found, read, page = {}, 0, None
     while page is None or len(page) == PAGE:  # a call that's written now moves the rest
         page = store.search(ns, limit=PAGE, offset=read)
         read += len(page)
-        found |= {r.key: r.value["dollars"] for r in page if r.namespace == ns}
+        found |= {r.key: r.value[what] for r in page if r.namespace == ns}
     return sum(found.values())
 
+
+async def aadd_up(store: BaseStore, ns: tuple[str, ...], what: str) -> float:
+    found, read, page = {}, 0, None
+    while page is None or len(page) == PAGE:
+        page = await store.asearch(ns, limit=PAGE, offset=read)
+        read += len(page)
+        found |= {r.key: r.value[what] for r in page if r.namespace == ns}
+    return sum(found.values())
 
 
 def current_period(now: datetime | None = None) -> str:
@@ -104,13 +117,10 @@ class TenantBudgetGuard(AgentMiddleware):
     """A CUMULATIVE, per-tenant ceiling - Ch12's budget bounds one call;
     this bounds the sum of all of them, this month."""
 
-    # SOFT ceiling, deliberately. The get/put below is a read-modify-write and
-    # `BaseStore` has no compare-and-swap (Ch13's own warning), so concurrent
-    # calls for one tenant lose increments silently - and that is exactly the
-    # runaway-spend case the cap exists for. Good enough as a cost guardrail;
-    # not good enough for a cap you have to defend to a customer. For that,
-    # put the counter somewhere increments are atomic (Redis INCR, or a row
-    # updated in a transaction). See Ch23's callout.
+    # Each call has a row of its own, written before the rows are added up, as in
+    # atlas/guard.py. It used to be one number that was read, added to, and written back,
+    # so of two calls at the same moment, only one was counted (Chapter 24). It's still an
+    # estimate: of what a call sends, and not of the reply.
 
     def __init__(
         self, store: BaseStore | None = None, revoke_on_breach: bool = False
@@ -123,13 +133,6 @@ class TenantBudgetGuard(AgentMiddleware):
         # for it - see "Stopping a run that is already doing damage".
         self.revoke_on_breach = revoke_on_breach
 
-    def _spend(self, request: ModelRequest, item: Item | None) -> tuple[bool, int]:
-        """(over the cap?, the new running total) for this call."""
-        spent = item.value["tokens"] if item else 0
-        if spent >= MONTHLY_TOKEN_CAP:
-            return True, spent
-        return False, spent + count_tokens_approximately(request.messages)  # <3>
-
     def wrap_model_call(
         self,
         request: ModelRequest,
@@ -137,13 +140,14 @@ class TenantBudgetGuard(AgentMiddleware):
     ) -> ModelResponse:
         customer_id: str = request.runtime.context.customer_id
         store = graph_store(request.runtime, self.store)
-        ns = budget_ns(customer_id, current_period())
-        over, total = self._spend(request, store.get(ns, "spent"))
-        if over:
+        ns, key = budget_ns(customer_id, current_period()), uuid4().hex
+        tokens = count_tokens_approximately(request.messages)  # <3>
+        store.put(ns, key, {"tokens": tokens}, index=False)  # first the row, then the sum
+        if add_up(store, ns, "tokens") - tokens >= MONTHLY_TOKEN_CAP:
+            store.delete(ns, key)
             if self.revoke_on_breach:  # <1>
                 revoke(store, customer_id, reason="monthly token cap exceeded")
             return degrade(request)  # <2>
-        store.put(ns, "spent", {"tokens": total})
         return handler(request)
 
     async def awrap_model_call(
@@ -153,13 +157,14 @@ class TenantBudgetGuard(AgentMiddleware):
     ) -> ModelResponse:
         customer_id: str = request.runtime.context.customer_id
         store = graph_store(request.runtime, self.store)
-        ns = budget_ns(customer_id, current_period())
-        over, total = self._spend(request, await store.aget(ns, "spent"))
-        if over:
+        ns, key = budget_ns(customer_id, current_period()), uuid4().hex
+        tokens = count_tokens_approximately(request.messages)
+        await store.aput(ns, key, {"tokens": tokens}, index=False)
+        if await aadd_up(store, ns, "tokens") - tokens >= MONTHLY_TOKEN_CAP:
+            await store.adelete(ns, key)
             if self.revoke_on_breach:
                 await arevoke(store, customer_id, reason="monthly token cap exceeded")
             return degrade(request)
-        await store.aput(ns, "spent", {"tokens": total})
         return await handler(request)
 
 

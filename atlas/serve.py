@@ -35,6 +35,7 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
 - `forget` erases one customer. It takes all three of her places first, so nothing of
   hers can be running while it deletes, or start before it's done. Reading for notes
   takes one of them, too.
+- `sweep` deletes what's past its end, once a day (Chapter 24, `atlas/ends.py`).
 - `lost` is for before a release: which conversations can the new version not read?
 
 What this doesn't do. It isn't a web server, and it believes any `customer_id` and any
@@ -43,7 +44,7 @@ record from its first save, so a program that's killed in the moment before that
 the message. A claim is lost if its connection breaks while the program lives on, and
 then two copies can work on one conversation. The names of Chapter 10 are what stops a second payment. Each claim holds a
 connection of its own, and fails silently through a pooler that lends one connection to
-several programs, such as PgBouncer in transaction mode. The rows of `Tries` are never deleted.
+several programs, such as PgBouncer in transaction mode.
 """
 
 import logging
@@ -51,7 +52,7 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from random import Random
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -68,6 +69,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from atlas.alerts import longest_wait, report, waiting
 from atlas.containment import is_revoked
+from atlas.ends import old_chats, old_rows, take_out, without_an_end
 from atlas.erasure import ErasureReport, erase_customer
 from atlas.graph import attempt
 from atlas.graph_approved import decide, hear
@@ -340,6 +342,10 @@ class Copy:
         lines = [report({WAIT: longest_wait(self.atlas)})]
         if stuck := given_up(self.atlas.store, Tries(self.atlas.store)):
             lines.append(f"Couldn't be read for notes: {', '.join(stuck)}.")
+        if aside := [row.key for row in self.atlas.store.search(("set_aside",), limit=100)]:
+            lines.append(f"Set aside, so nothing of theirs ends: {', '.join(aside)}.")
+        if kinds := without_an_end(self.atlas.store):
+            lines.append(f"Nobody has said how long to keep: {', '.join(kinds)}.")
         self.send("\n".join(lines))
 
     @contextmanager
@@ -359,6 +365,23 @@ class Copy:
         places left for herself, and `forget` waits until the reading is over."""
         read_quiet(self.atlas, tries=tries, place=self.place)
 
+    def sweep(self) -> None:
+        """Delete what's past its end (`atlas/ends.py`), one customer at a time. Twice is
+        harmless: the second time, there's nothing left."""
+        now, errors = datetime.fromtimestamp(self.now(), UTC), []
+        for look in (old_rows, old_chats):
+            try:
+                found = look(self.atlas, now)
+            except Exception as exc:  # the rows can go when a conversation can't be read
+                errors.append(exc)
+                continue
+            for customer_id, things in found.items():
+                with self.claim() as take:
+                    if all(take(place) for place in places(customer_id)):  # else tomorrow
+                        errors += take_out(self.atlas, customer_id, things, now)
+        if errors:
+            raise ExceptionGroup("not everything that's over is deleted", errors)
+
     def judge(self) -> None:
         with guarded(self.atlas.store, None):  # nobody's bill, and everybody's stop
             run_quality_monitor()
@@ -370,6 +393,7 @@ class Copy:
             ("pick up", MINUTE, self.pick_up),
             ("read", 5 * MINUTE, lambda: self.read(tries)),
             ("report", DAY, self.daily),
+            ("sweep", DAY, self.sweep),
         ]
         if ls.utils.tracing_is_enabled():  # it reads traces, and it's paid by the call
             jobs.append(("judge", 15 * MINUTE, self.judge))

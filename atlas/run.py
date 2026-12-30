@@ -43,29 +43,19 @@ halfway, `resume_research` runs only the lookups that hadn't finished, provided 
 saves outlived the program. These are in memory, so they don't. A lookup that fails
 doesn't stop the run: its error is a finding. `research_graph` has no saver of its own,
 for `langgraph.json` and its other importers.
-
-Chapter 24, "Patterns from Production", gives `run_research` the memory
-horizon the research extension was missing. Given a `store`, a
-`customer_id` and a `query`, it calls `atlas/research.py`'s
-`recall_finding` before the fan-out and returns the cached findings on a
-fresh hit for the same query against the same sources, without starting a
-run; after a fresh run it calls
-`remember_finding`, which declines to cache a run with an error finding.
-Without all three, it runs exactly as Chapter 17 built it.
 """
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphDrained
 from langgraph.runtime import RunControl
-from langgraph.store.base import BaseStore
 from langgraph.types import Command, StateSnapshot
 
 from atlas.graph import attempt, graph
 from atlas.graph_approved import hear
 from atlas.memory import contact_wishes, save_wishes
 from atlas.reflect import add_job
-from atlas.research import recall_finding, remember_finding, research_builder
+from atlas.research import research_builder
 
 
 def run_two_turns(thread_id: str) -> dict:
@@ -180,29 +170,12 @@ def _research_config(thread_id: str, max_concurrency: int) -> RunnableConfig:
     }
 
 
-def run_research(
-    sources: list[str],
-    thread_id: str,
-    max_concurrency: int = 8,
-    *,
-    store: BaseStore | None = None,
-    customer_id: str | None = None,
-    query: str | None = None,
-) -> dict:
+def run_research(sources: list[str], thread_id: str, max_concurrency: int = 8) -> dict:
     """Run the research fan-out, at most `max_concurrency` workers at once; the
     rest queue and fill in as slots free. Each run starts with no findings, also
-    on a thread that has had one. Chapter 24: with a store, a customer and a
-    query, a fresh cached answer skips the run."""
-    cached = store is not None and customer_id is not None and query is not None
-    if cached:
-        findings = recall_finding(store, customer_id, query, sources)
-        if findings is not None:
-            return {"sources": sources, "findings": findings, "missing": []}
+    on a thread that has had one, and looks everything up again."""
     config = _research_config(thread_id, max_concurrency)
-    result = research_runner.invoke({"sources": sources}, config)
-    if cached:
-        remember_finding(store, customer_id, query, sources, result["findings"])
-    return result
+    return research_runner.invoke({"sources": sources}, config)
 
 
 def resume_research(thread_id: str, max_concurrency: int = 8) -> dict:

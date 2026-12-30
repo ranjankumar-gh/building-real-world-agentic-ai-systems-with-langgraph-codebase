@@ -8,8 +8,9 @@ uses) plus a dummy `ModelRequest` (the `test_context.py` convention) is
 enough to exercise it directly."""
 
 import asyncio
-
+import time
 from datetime import datetime, timezone
+from threading import Thread
 
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -19,6 +20,7 @@ from langgraph.store.memory import InMemoryStore
 from atlas.cost import (
     MONTHLY_TOKEN_CAP,
     TenantBudgetGuard,
+    add_up,
     budget_ns,
     current_period,
     degrade,
@@ -79,8 +81,7 @@ def test_guard_lets_a_fresh_tenant_through_and_records_spend():
     result = guard.wrap_model_call(request, lambda r: "handled")
 
     assert result == "handled"
-    item = store.get(budget_ns("C-1", current_period()), "spent")
-    assert item.value["tokens"] > 0
+    assert add_up(store, budget_ns("C-1", current_period()), "tokens") > 0
 
 
 def test_guard_accumulates_spend_across_multiple_calls():
@@ -92,15 +93,35 @@ def test_guard_accumulates_spend_across_multiple_calls():
             _request("C-1", [HumanMessage("what is the refund window")]), lambda r: "handled"
         )
 
-    item = store.get(budget_ns("C-1", current_period()), "spent")
-    assert item.value["tokens"] > 0
+    three = add_up(store, budget_ns("C-1", current_period()), "tokens")
     # three calls costs strictly more than one
     single_store = InMemoryStore()
     TenantBudgetGuard(single_store).wrap_model_call(
         _request("C-1", [HumanMessage("what is the refund window")]), lambda r: "handled"
     )
-    single = single_store.get(budget_ns("C-1", current_period()), "spent").value["tokens"]
-    assert item.value["tokens"] == single * 3
+    single = add_up(single_store, budget_ns("C-1", current_period()), "tokens")
+    assert three == single * 3 > 0
+
+
+def test_two_calls_at_the_same_moment_are_both_counted():
+    """Chapter 23's lesson about the day's bill, for the month's count next to it."""
+
+    class Slow(InMemoryStore):
+        def get(self, *args, **kwargs):
+            found = super().get(*args, **kwargs)
+            time.sleep(0.1)  # so that both would read before either writes
+            return found
+
+    store = Slow()
+    guard, request = TenantBudgetGuard(store), _request("C-1", [HumanMessage("Hi")])
+    calls = [Thread(target=guard.wrap_model_call, args=(request, str)) for _ in range(2)]
+    guard.wrap_model_call(request, str)
+    one = add_up(store, budget_ns("C-1", current_period()), "tokens")
+    for each in calls:
+        each.start()
+    for each in calls:
+        each.join()
+    assert add_up(store, budget_ns("C-1", current_period()), "tokens") == 3 * one
 
 
 def test_guard_degrades_once_the_cumulative_cap_is_hit_without_calling_the_model():
@@ -217,7 +238,7 @@ def test_the_async_twin_charges_the_graphs_store_the_same_amount():
 
     ns = budget_ns("C-1", current_period())
     assert result == "handled"
-    assert async_store.get(ns, "spent").value == sync_store.get(ns, "spent").value
+    assert add_up(async_store, ns, "tokens") == add_up(sync_store, ns, "tokens") > 0
 
 
 def test_the_async_twin_degrades_and_revokes_over_the_cap():

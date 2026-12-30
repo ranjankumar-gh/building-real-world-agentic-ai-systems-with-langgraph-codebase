@@ -72,8 +72,12 @@ def search_kb(query: str) -> str:
 
     Use this for any factual product question before answering the user.
     Returns the article text, or a clear 'no match' message."""
+    from atlas.research import SECONDS, NoAnswer, in_time  # it imports this module
+
     try:
-        article = _find_article(query)
+        article = in_time(SECONDS, _find_article, query)
+    except NoAnswer as exc:  # a search that hangs would hold her conversation
+        raise KnowledgeBaseUnavailable("The knowledge base didn't answer.") from exc
     except Exception as exc:  # httpx and requests both hang the response on it
         if getattr(getattr(exc, "response", None), "status_code", None) == 429:
             raise KnowledgeBaseBusy("The knowledge base is busy.") from exc

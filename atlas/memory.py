@@ -193,12 +193,12 @@ def contact_wishes(text: str) -> dict[str, str]:
     return found
 
 
-def still_good(item: Item) -> bool:
+def still_good(item: Item, now: datetime | None = None) -> bool:
     """A note from atlas/reflect.py counts from the day it was said. It may have been
     written later, and a write moves `updated_at`."""
     limit, said_on = KEEP_FOR.get(item.key), item.value.get("said_on")
     since = datetime.fromisoformat(said_on) if said_on else item.updated_at
-    return limit is None or datetime.now(UTC) - since <= limit
+    return limit is None or (now or datetime.now(UTC)) - since <= limit
 
 
 def save_wishes(

@@ -25,19 +25,9 @@ Chapter 20, "Observability and Debugging with LangSmith", adds `name=` to
 `doc_research` builds - see "Naming the fleet: attribution across the
 supervisor topology" - and finally supplies `doc_research` as code (Chapter
 16 deferred it to prose only). `doc_research`'s own scoped agent is faked
-the same way `web_research`'s already is, so no live model call happens.
-
-Chapter 24, "Patterns from Production", adds the memory-horizon retrofit:
-`research_ns`/`recall_finding`/`remember_finding`, Chapter 13's
-`profile_ns` and `recall`/`remember` pattern repointed at research findings.
-No live call and no external service - `store.put`/`store.get` against a
-real `InMemoryStore`, same convention as tests/test_memory.py. The call
-site, `atlas/run.py`'s `run_research`, is tested in tests/test_run.py."""
+the same way `web_research`'s already is, so no live model call happens."""
 
 import inspect
-import os
-import time
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
 
@@ -50,12 +40,10 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Send
 
 from atlas import research as research_module
 from atlas.research import (
-    DEFAULT_TTL_DAYS,
     MAX_HANDOFFS,
     SourceRateLimited,
     SourceUnavailable,
@@ -64,12 +52,8 @@ from atlas.research import (
     doc_research,
     fan_out,
     make_handoff,
-    recall_finding,
-    remember_finding,
     report,
     research_graph,
-    findings_key,
-    research_ns,
     research_worker,
     route_from_specialist,
     search_source,
@@ -697,190 +681,6 @@ def test_research_graph_honors_max_concurrency_in_the_invoke_config():
     )
 
     assert len(result["findings"]) == 2
-
-
-# --- Chapter 24: the memory horizon this extension was missing -------------
-
-
-def test_research_ns_scopes_by_customer_id():
-    """Same privacy-boundary shape as atlas/memory.py's profile_ns, pointed
-    at a "findings-cache" namespace instead of "profile"."""
-    assert research_ns("cust-1") == ("customer", "cust-1", "findings-cache")
-    assert research_ns("cust-1") != research_ns("cust-2")
-
-
-def test_research_ns_does_not_share_the_deep_agent_namespace():
-    """Chapter 18's deep agent writes files under ("customer", id,
-    "research"); cached findings get their own label."""
-    assert research_ns("cust-1") != ("customer", "cust-1", "research")
-
-
-def test_no_other_namespace_prefix_matches_the_findings_cache():
-    """On a store that searches a namespace prefix as `LIKE '<dot-joined>%'`
-    (PostgresStore before langgraph-checkpoint-postgres 3.1.1), a label is
-    only private if no other label under ("customer", id) is a string prefix
-    of it, or has it as one."""
-    from atlas.cost import budget_ns
-    from atlas.memory import profile_ns
-
-    def dotted(ns: tuple[str, ...]) -> str:
-        return ".".join(ns)
-
-    cache = dotted(research_ns("cust-1"))
-    others = [
-        profile_ns("cust-1"),
-        budget_ns("cust-1", "2026-10"),
-        ("customer", "cust-1", "research"),  # Chapter 18's deep agent
-        ("customer", "cust-1", "langmem"),  # LangMem, atlas/memory.py
-    ]
-    for other in map(dotted, others):
-        assert not cache.startswith(other) and not other.startswith(cache)
-    assert "_" not in research_ns("cust-1")[2]  # "_" is a LIKE wildcard
-
-
-def test_findings_key_is_the_query_and_the_sorted_sources():
-    one = findings_key("policies?", ["web/b", "docs/a"])
-
-    assert one == findings_key("policies?", ["docs/a", "web/b"])
-    assert one != findings_key("policies?", ["docs/a"])
-    assert one != findings_key("other?", ["docs/a", "web/b"])
-
-
-@pytest.mark.parametrize("bad", ["", "cust.1", "cust%", "cust_1", "a/b"])
-def test_research_ns_refuses_an_id_that_could_widen_a_match(bad):
-    with pytest.raises(ValueError):
-        research_ns(bad)
-
-
-def test_recall_finding_returns_none_on_a_genuine_miss():
-    store = InMemoryStore()
-
-    assert recall_finding(store, "cust-1", "return policy?", SOURCES) is None
-
-
-FOUND = [{"source": "docs.internal/refund-policy", "result": "30-day window."}]
-SOURCES = ["docs.internal/refund-policy"]
-
-
-def test_remember_finding_then_recall_finding_round_trips():
-    """The write/read pair: a fresh remember_finding is recallable
-    immediately - no TTL has elapsed yet. Findings are the map-reduce's
-    dicts, stored and returned as they are."""
-    store = InMemoryStore()
-
-    assert remember_finding(store, "cust-1", "return policy?", SOURCES, FOUND) is True
-
-    assert recall_finding(store, "cust-1", "return policy?", SOURCES) == FOUND
-
-
-def test_remember_finding_never_caches_a_run_with_an_error_finding():
-    """A source that was down once must be looked up again next time, not
-    served as unavailable for 30 days."""
-    store = InMemoryStore()
-    findings = [*FOUND, {"source": "web/gone", "error": "source unreachable"}]
-
-    remembered = remember_finding(store, "cust-1", "return policy?", SOURCES, findings)
-    assert remembered is False
-
-    assert recall_finding(store, "cust-1", "return policy?", SOURCES) is None
-
-
-def test_recall_finding_is_scoped_per_customer():
-    store = InMemoryStore()
-    remember_finding(store, "cust-1", "return policy?", SOURCES, FOUND)
-
-    assert recall_finding(store, "cust-2", "return policy?", SOURCES) is None
-
-
-def test_recall_finding_is_scoped_per_source_set():
-    """The same question asked of other sources is another answer: a hit
-    must never return findings the named sources did not produce."""
-    store = InMemoryStore()
-    remember_finding(store, "cust-1", "return policy?", SOURCES, FOUND)
-
-    assert recall_finding(store, "cust-1", "return policy?", ["web/other"]) is None
-
-
-def test_recall_finding_treats_a_stale_hit_as_a_miss():
-    """A hit older than DEFAULT_TTL_DAYS is treated exactly like a miss -
-    both mean re-derive, per the chapter's recall_finding docstring."""
-    store = InMemoryStore()
-    stale = datetime.now(timezone.utc) - timedelta(days=DEFAULT_TTL_DAYS + 1)
-    store.put(
-        research_ns("cust-1"),
-        findings_key("return policy?", SOURCES),
-        {"findings": FOUND, "recorded_at": stale.isoformat()},
-    )
-
-    assert recall_finding(store, "cust-1", "return policy?", SOURCES) is None
-
-
-# --- Why recall_finding does its own expiry check, rather than leaning on
-# --- the store's TTLConfig. These pin the two facts that decision rests on.
-
-requires_postgres = pytest.mark.skipif(
-    not os.environ.get("ATLAS_POSTGRES_TEST_DSN"),
-    reason="requires a live Postgres connection (ATLAS_POSTGRES_TEST_DSN)",
-)
-
-
-def test_the_dev_store_refuses_ttl_outright():
-    """Reason one. LangGraph ships TTL support, and InMemoryStore does not
-    have it: passing a ttl raises rather than being quietly ignored. Every
-    test above, and Atlas's whole dev path, runs on this store."""
-    store = InMemoryStore()
-
-    with pytest.raises(NotImplementedError, match="TTL is not supported"):
-        store.put(research_ns("cust-1"), "return policy?", {"findings": []}, ttl=1.0)
-
-
-@requires_postgres
-def test_store_ttl_deletes_on_sweep_rather_than_hiding_on_read():
-    """Reason two, and the more surprising one. On a store that DOES support
-    TTL, an expired item is still returned by get() until a sweep deletes
-    it. TTLConfig reclaims storage; it does not filter reads.
-
-    So the store's TTL and recall_finding's timestamp check are not two ways
-    to do one job. Between sweeps, TTL alone would still hand back a stale
-    finding. The read-time check is what makes staleness impossible to
-    observe, which is the guarantee the chapter's recall_finding promises.
-    """
-    from langgraph.store.base import TTLConfig
-    from langgraph.store.postgres import PostgresStore
-
-    dsn = os.environ["ATLAS_POSTGRES_TEST_DSN"]
-    ttl_minutes = 0.02  # 1.2 seconds; TTL is expressed in minutes
-
-    with PostgresStore.from_conn_string(
-        dsn, ttl=TTLConfig(default_ttl=ttl_minutes, refresh_on_read=False)
-    ) as store:
-        store.setup()
-        assert store.supports_ttl is True
-
-        store.put(research_ns("cust-ttl"), "return policy?", {"findings": ["x"]})
-        assert store.get(research_ns("cust-ttl"), "return policy?") is not None
-
-        time.sleep(ttl_minutes * 60 + 1.5)
-
-        # Expired by the clock, and still served. This is the fact that
-        # justifies recall_finding checking recorded_at itself.
-        assert store.get(research_ns("cust-ttl"), "return policy?") is not None
-
-        store.sweep_ttl()  # what the background sweeper thread does on a timer
-
-        assert store.get(research_ns("cust-ttl"), "return policy?") is None
-
-
-def test_recall_finding_returns_a_hit_just_inside_the_ttl_window():
-    store = InMemoryStore()
-    fresh = datetime.now(timezone.utc) - timedelta(days=DEFAULT_TTL_DAYS - 1)
-    store.put(
-        research_ns("cust-1"),
-        findings_key("return policy?", SOURCES),
-        {"findings": FOUND, "recorded_at": fresh.isoformat()},
-    )
-
-    assert recall_finding(store, "cust-1", "return policy?", SOURCES) == FOUND
 
 
 # --- Chapter 23: the report is screened before the coordinator reads it ----

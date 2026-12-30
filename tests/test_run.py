@@ -18,11 +18,7 @@ Chapter 14's `take_message` is tested in tests/test_reflect.py.
 Chapter 17, "Subgraphs, Parallelism, and Map-Reduce", adds `run_research` -
 "Bound the fan-out": `max_concurrency` is set on the invoke config, not the
 graph, so the same `research_graph` can be called with a different bound
-per call.
-
-Chapter 24, "Patterns from Production", wires the memory horizon into
-`run_research`: recall before the fan-out, remember after a fresh run, and
-never cache a run with an error finding."""
+per call."""
 
 import os
 
@@ -329,107 +325,6 @@ def test_run_research_defaults_max_concurrency_to_eight():
     result = run_research(["docs.internal/refund-policy"], thread_id="research-8")
 
     assert result["findings"][0]["source"] == "docs.internal/refund-policy"
-
-
-# --- Chapter 24: the memory horizon, wired into run_research --------------
-
-
-def _count_lookups(monkeypatch) -> dict[str, int]:
-    from atlas import research as research_module
-
-    real = research_module.search_source
-    calls: dict[str, int] = {}
-
-    def counting(source: str) -> str:
-        calls[source] = calls.get(source, 0) + 1
-        return real(source)
-
-    monkeypatch.setattr(research_module, "search_source", counting)
-    return calls
-
-
-def test_a_repeat_three_weeks_later_is_answered_from_the_store(monkeypatch):
-    """The chapter's opening, fixed: the first request's entry is aged by
-    three weeks, inside the 30-day window, and the repeat costs a store read."""
-    from datetime import datetime, timedelta, timezone
-
-    from langgraph.store.memory import InMemoryStore
-
-    from atlas.research import findings_key, research_ns
-
-    calls = _count_lookups(monkeypatch)
-    store = InMemoryStore()
-    sources = ["docs.internal/refund-policy", "docs.internal/sla"]
-    ask = {"store": store, "customer_id": "cust-7", "query": "return policies?"}
-
-    first = run_research(sources, thread_id="research-first", **ask)
-    ns, key = research_ns("cust-7"), findings_key("return policies?", sources)
-    aged = dict(store.get(ns, key).value)
-    three_weeks_ago = datetime.now(timezone.utc) - timedelta(weeks=3)
-    aged["recorded_at"] = three_weeks_ago.isoformat()
-    store.put(ns, key, aged)
-    second = run_research(sources, thread_id="research-repeat", **ask)
-
-    assert calls == {"docs.internal/refund-policy": 1, "docs.internal/sla": 1}
-    assert second["findings"] == first["findings"]
-
-
-def test_a_run_with_a_dead_source_is_not_cached(monkeypatch):
-    from langgraph.store.memory import InMemoryStore
-
-    calls = _count_lookups(monkeypatch)
-    store = InMemoryStore()
-    sources = ["docs.internal/refund-policy", "web/not-seeded"]
-    ask = {"store": store, "customer_id": "cust-7", "query": "return policies?"}
-
-    run_research(sources, thread_id="research-err-1", **ask)
-    second = run_research(sources, thread_id="research-err-2", **ask)
-
-    assert calls["web/not-seeded"] == 2  # looked up again, not served as down
-    assert any("error" in f for f in second["findings"])
-
-
-def test_run_research_without_a_store_runs_every_time(monkeypatch):
-    """No store, customer and query: exactly Chapter 17's behavior."""
-    calls = _count_lookups(monkeypatch)
-
-    run_research(["docs.internal/sla"], thread_id="research-plain-1", query="q")
-    run_research(["docs.internal/sla"], thread_id="research-plain-2", query="q")
-
-    assert calls == {"docs.internal/sla": 2}
-
-
-def test_cached_findings_are_scoped_to_the_customer(monkeypatch):
-    from langgraph.store.memory import InMemoryStore
-
-    calls = _count_lookups(monkeypatch)
-    store = InMemoryStore()
-    sources = ["docs.internal/sla"]
-
-    run_research(sources, "research-c1", store=store, customer_id="cust-1", query="q")
-    run_research(sources, "research-c2", store=store, customer_id="cust-2", query="q")
-
-    assert calls == {"docs.internal/sla": 2}
-
-
-def test_the_same_query_against_other_sources_is_not_a_cache_hit(monkeypatch):
-    """A hit is keyed by the query and the sorted sources, so its findings
-    always come from the sources it names."""
-    from langgraph.store.memory import InMemoryStore
-
-    calls = _count_lookups(monkeypatch)
-    store = InMemoryStore()
-    ask = {"store": store, "customer_id": "cust-7", "query": "policies?"}
-
-    run_research(["docs.internal/sla"], thread_id="research-s1", **ask)
-    refund = ["docs.internal/refund-policy"]
-    other = run_research(refund, thread_id="research-s2", **ask)
-    again = run_research(refund, thread_id="research-s3", **ask)
-
-    assert calls == {"docs.internal/sla": 1, "docs.internal/refund-policy": 1}
-    assert {f["source"] for f in other["findings"]} == set(refund)
-    found = {"sources": refund, "findings": other["findings"]}
-    assert again == {**found, "missing": []}
 
 
 def test_the_chapter_10_inputs_run_end_to_end_through_the_refund(monkeypatch):
