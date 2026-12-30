@@ -40,6 +40,7 @@ MONTHLY_TOKEN_CAP = 2_000_000
 ASKED, REPLIED, REREAD, STORED = 2.00, 10.00, 0.20, 2.50
 REPLY = 2_000  # tokens we expect at most in a reply, the thinking included
 DAILY_LIMIT = 1.00  # dollars for one customer: pick yours
+PAGE = 1000  # rows that are read at once
 
 
 def price(asked: int, replied: int, reread: int = 0, stored: int = 0) -> float:
@@ -59,10 +60,12 @@ def spend_ns(customer_id: str | None, day: str) -> tuple[str, ...]:
 
 def spent(store: BaseStore, customer_id: str | None, day: str | None = None) -> float:
     """The bill of one day. Its rows have the conversation, for the price of a case."""
-    ns, found = spend_ns(customer_id, day or today()), []
-    while page := store.search(ns, limit=1000, offset=len(found)):
-        found += page
-    return sum(row.value["dollars"] for row in found if row.namespace == ns)
+    ns, found, read, page = spend_ns(customer_id, day or today()), {}, 0, None
+    while page is None or len(page) == PAGE:  # a call that's written now moves the rest
+        page = store.search(ns, limit=PAGE, offset=read)
+        read += len(page)
+        found |= {r.key: r.value["dollars"] for r in page if r.namespace == ns}
+    return sum(found.values())
 
 
 

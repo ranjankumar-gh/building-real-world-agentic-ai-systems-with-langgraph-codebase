@@ -22,6 +22,8 @@ from atlas.cost import (
     budget_ns,
     current_period,
     degrade,
+    spend_ns,
+    spent,
 )
 from atlas.containment import is_revoked
 from atlas.security import AtlasContext
@@ -234,3 +236,26 @@ def test_the_async_twin_degrades_and_revokes_over_the_cap():
 
     assert isinstance(result, ModelResponse)
     assert is_revoked(store, "C-1") is True
+
+
+def test_a_call_thats_written_during_the_sum_counts_nothing_twice(monkeypatch):
+    """The newest row comes first, so one more row moves all the others on."""
+
+    class Busy(InMemoryStore):
+        def search(self, ns, *, limit, offset):
+            found = super().search(ns, limit=1000)
+            page = sorted(found, key=lambda r: r.key, reverse=True)[offset:][:limit]
+            self.put(ns, f"{len(found):03}", {"dollars": 0.10}, index=False)
+            return page
+
+    monkeypatch.setattr("atlas.cost.PAGE", 2)
+    store, ns = Busy(), spend_ns("C-7", "2027-01-01")
+    for n in range(4):
+        store.put(ns, f"{n:03}", {"dollars": 0.10}, index=False)
+    assert round(spent(store, "C-7", "2027-01-01"), 2) == 0.40
+
+    monkeypatch.setattr("atlas.cost.PAGE", 1000)  # one short page is all there is
+    store = Busy()
+    store.put(ns, "000", {"dollars": 0.10}, index=False)
+    assert round(spent(store, "C-7", "2027-01-01"), 2) == 0.10
+    assert len(store.search(ns, limit=9, offset=0)) == 2  # it was asked only once

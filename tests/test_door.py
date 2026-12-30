@@ -664,8 +664,13 @@ def test_the_database_can_refuse_to_change_the_daybook(door, saves):
     app = f"atlas_test_{os.getpid()}"  # roles belong to the whole server: not yours
     here.stop(AGENT, "C-7")
     with psycopg.connect(DSN, autocommit=True) as owner_of_the_table:
-        owner_of_the_table.execute(f"CREATE ROLE {app} LOGIN")
         script = lock.read_text(encoding="utf-8").replace("atlas_app", app)
+        with pytest.raises(psycopg.errors.RaiseException, match="nothing is locked"):
+            owner_of_the_table.execute(script)  # nobody has made the user yet
+        owner_of_the_table.execute("ROLLBACK")
+        on = "SELECT 1 FROM pg_trigger WHERE tgname = 'daybook'"
+        assert owner_of_the_table.execute(on).fetchone() is None
+        owner_of_the_table.execute(f"CREATE ROLE {app} LOGIN")
         owner_of_the_table.execute(script)
         owner_of_the_table.execute(f"SET ROLE {app}")
         owner_of_the_table.execute("SELECT 1 FROM store")

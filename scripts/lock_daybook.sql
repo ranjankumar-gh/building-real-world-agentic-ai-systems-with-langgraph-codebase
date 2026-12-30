@@ -5,10 +5,17 @@
 -- Atlas has to connect as another user, one that owns nothing. Make it first, once:
 --     CREATE ROLE atlas_app LOGIN PASSWORD '...';
 -- Below it gets exactly what Atlas needs. "GRANT ALL" would be too much, because it
--- includes TRUNCATE and TRIGGER.
+-- includes TRUNCATE and TRIGGER. Without that user, the script stops and changes nothing.
 --
 -- What's left: this user can still add a false line. And the owner of the tables, or
 -- whoever runs the server, can take the lock off again.
+BEGIN;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'atlas_app') THEN
+        RAISE EXCEPTION 'nothing is locked yet: create the user atlas_app first';
+    END IF;
+END $$;
 CREATE OR REPLACE FUNCTION daybook_only_grows() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'TRUNCATE'  -- it would empty the daybook along with everything else
@@ -44,3 +51,4 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+COMMIT;
