@@ -7,7 +7,7 @@ tables they clear."""
 import os
 import subprocess
 import sys
-from threading import Thread
+from threading import Thread, Timer
 from time import sleep
 
 import pytest
@@ -47,6 +47,22 @@ def run(*args: str) -> tuple[int, str]:
     program = go(*args)
     out = program.communicate(timeout=120)[0]
     return program.returncode, out.strip()
+
+
+def later(db, minutes: float) -> None:
+    """Time passes: everything that's saved gets older."""
+    past = minutes * 60
+    db.execute(
+        """UPDATE jobs SET since = since - make_interval(secs => %s),
+        tried = tried - make_interval(secs => %s)""",
+        [past, past],
+    )
+    db.execute("UPDATE tries SET tried = tried - make_interval(secs => %s)", [past])
+    db.execute(
+        """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', to_jsonb(
+        (checkpoint->>'ts')::timestamptz - make_interval(secs => %s)))""",
+        [past],
+    )
 
 
 def calls(db, what: str) -> int:
@@ -92,6 +108,7 @@ def test_a_no_pays_nothing(db, way):
 @both
 def test_killed_while_the_model_reads(db, way):
     assert run(way, "start", "t1", "reading")[0] == KILLED
+    later(db, 7)
     run(way, "pick_up", "-")
     assert calls(db, "read") == 2  # that step is done again
     assert run(way, "yes", "t1") == (0, "True")
@@ -102,6 +119,7 @@ def test_killed_while_the_model_reads(db, way):
 def test_killed_after_the_payment(db, way):
     run(way, "start", "t1")
     assert run(way, "yes", "t1", "paid")[0] == KILLED
+    later(db, 7)
     run(way, "pick_up", "-")
     assert (calls(db, "pay"), paid(db)) == (2, 20)  # asked twice, paid once
     assert calls(db, "read") == 1
@@ -130,6 +148,7 @@ def test_she_writes_again_while_it_waits(db, way):
 def test_two_programs_pick_up_at_once(db, way):
     run(way, "start", "t1")
     run(way, "yes", "t1", "paid")
+    later(db, 7)
     two = [go(way, "pick_up", "-", "slow") for _ in range(2)]
     assert [program.wait(timeout=120) for program in two] == [0, 0]
     assert paid(db) == 20
@@ -161,11 +180,11 @@ class Way:
         if self.steps:
             steps = {k: v for k, v in self.steps[0].items() if k != but}
             return self.it.pick_up(self.db, steps)
-        steps = tuple(step for step in ("read", "pay") if step != but)
+        steps = tuple(step for step in job_graph.STEPS if step != but)
         return self.it.pick_up(*self.job, self.db, steps)
 
-    def standing_still(self, days=3):
-        return self.it.standing_still(*self.job, self.db, days)
+    def standing_still(self):
+        return self.it.standing_still(*self.job, self.db)
 
 
 @pytest.fixture
@@ -228,19 +247,44 @@ def test_the_winner_waits_for_its_own_row(db, saver, caplog):
     assert record(db, "plain", "t1")["reply"] == "$20 is on its way."
 
 
+def test_the_clock_does_what_it_has_counted(db, saver, monkeypatch):
+    """Somebody else looks at the row between the count and the step. The try is
+    counted, so the clock waits for a moment and does it."""
+    job = Way("plain", db, saver)
+    db.execute("INSERT INTO jobs VALUES ('t1', 'pay', '{\"wants\": {}}')")
+    with psycopg.connect(DSN, autocommit=True) as other:
+        other.execute("BEGIN")
+        begins, looks = db.transaction, []
+
+        def somebody_looks():
+            if not looks:
+                other.execute("SELECT 1 FROM jobs WHERE id = 't1' FOR UPDATE")
+                looks.append(Timer(0.5, lambda: other.execute("COMMIT")))
+                looks[0].start()
+            return begins()
+
+        monkeypatch.setattr(db, "transaction", somebody_looks)
+        job.pick_up()
+        looks[0].join(20)
+    assert record(db, "plain", "t1")["reply"] == "$20 is on its way."
+
+
 @both
-def test_a_step_that_always_fails_is_tried_three_times(db, saver, way):
+@pytest.mark.parametrize("step", ["read", "pay"])
+def test_a_step_that_always_fails_is_tried_three_times(db, saver, way, step):
     tried = []
 
-    def read(words):
-        tried.append(words)
+    def fails(*args):
+        tried.append(args)
         raise RuntimeError("no")
 
-    job = Way(way, db, saver, read=read)
+    job = Way(way, db, saver, **{step: fails})
     with pytest.raises(RuntimeError):
         job.start("t1")
+        job.answer("t1")
     assert job.standing_still() == []
     for _ in range(5):
+        later(db, 40)
         job.pick_up()
     assert len(tried) == 3
     assert job.standing_still() == ["t1"]
@@ -250,6 +294,7 @@ def test_a_step_that_always_fails_is_tried_three_times(db, saver, way):
 def test_a_program_that_dies_each_time_is_counted_too(db, saver, way):
     assert run(way, "start", "t1", "reading")[0] == KILLED
     for _ in range(4):
+        later(db, 40)
         run(way, "pick_up", "-", "reading")
     assert calls(db, "read") == 3
     assert Way(way, db, saver).standing_still() == ["t1"]
@@ -266,6 +311,7 @@ def test_an_answer_that_postgres_cant_store_counts_as_a_try(db, saver):
     with pytest.raises(psycopg.Error):
         job.start("t1")
     for _ in range(5):
+        later(db, 40)
         job.pick_up()
     assert len(tried) == 3
     assert job.standing_still() == ["t1"]
@@ -278,7 +324,8 @@ def test_a_job_that_nobody_has_answered_is_named(db, saver, way):
     job.start("t2")
     job.answer("t2", yes=False)
     assert job.standing_still() == []
-    assert job.standing_still(days=0) == ["t1"]
+    later(db, 13 * 60)
+    assert job.standing_still() == ["t1"]
 
 
 @both
@@ -295,9 +342,151 @@ def test_the_clock_can_leave_a_payment_alone(db, saver, way):
     with pytest.raises(ConnectionError):
         job.answer("t1")
     for _ in range(3):
+        later(db, 40)
         job.pick_up(but="pay")
     assert len(asked) == 1
-    assert job.standing_still(days=0) == ["t1"]
+    later(db, 12 * 60)
+    assert job.standing_still() == ["t1"]
+
+
+@both
+def test_a_payment_isnt_repeated_when_its_name_may_be_forgotten(db, way, saver):
+    """The program dies right after the payment, and nothing looks for two days. The
+    service has forgotten the name, and would pay again."""
+    run(way, "start", "t1")
+    assert run(way, "yes", "t1", "paid")[0] == KILLED
+    db.execute("DELETE FROM paid")
+    later(db, 2 * 24 * 60)
+    run(way, "pick_up", "-")
+    assert (calls(db, "pay"), paid(db)) == (1, 0)
+    assert Way(way, db, saver).standing_still() == ["t1"]
+
+
+@both
+@pytest.mark.parametrize("hours, tried, named", [(11.9, 2, []), (12.1, 1, ["t1"])])
+def test_each_job_belongs_to_the_clock_or_to_a_person(
+    db, saver, way, hours, tried, named
+):
+    asked = []
+
+    def pay(name, wants):
+        asked.append(name)
+        if len(asked) == 1:
+            raise ConnectionError
+        return "$20 is on its way."
+
+    job = Way(way, db, saver, pay=pay)
+    job.start("t1")
+    with pytest.raises(ConnectionError):
+        job.answer("t1")
+    later(db, hours * 60)
+    assert job.standing_still() == named
+    job.pick_up()
+    assert len(asked) == tried
+
+
+@both
+def test_a_yes_after_four_days_still_pays(db, saver, way):
+    job = Way(way, db, saver)
+    job.start("t1")
+    later(db, 4 * 24 * 60)
+    assert job.standing_still() == ["t1"]
+    assert job.answer("t1")
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+    assert job.standing_still() == []
+
+
+@both
+@pytest.mark.parametrize("down, tries", [(5, [0, 6]), (30, [0, 6, 42])])
+def test_an_outage_doesnt_use_up_all_tries(db, saver, way, down, tries):
+    """The model is down for so many minutes. The clock looks every minute."""
+    tried, minute = [], 0
+
+    def read(words):
+        tried.append(minute)
+        if minute <= down:
+            raise ConnectionError("the model is down")
+        return {"amount": 20}
+
+    job = Way(way, db, saver, read=read)
+    with pytest.raises(ConnectionError):
+        job.start("t1")
+    for minute in range(1, 50):
+        later(db, 1)
+        job.pick_up()
+    assert tried == tries  # minutes
+    assert job.standing_still() == []
+    assert job.answer("t1")
+
+
+@both
+def test_a_fresh_yes_goes_on_at_the_next_look(db, saver, way, monkeypatch):
+    """The program dies when the message or the yes is saved, and nothing was tried."""
+
+    def dies(*args):
+        raise KeyboardInterrupt
+
+    job = Way(way, db, saver)
+    for act in (job.start, job.answer):
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(job.it, "work", dies)
+            act("t1")
+        job.pick_up()
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+
+
+@both
+def test_a_person_lets_a_job_go_on(db, saver, way):
+    """With the two lines at the top of each file."""
+    down = [True]
+
+    def pay(name, wants):
+        if down:
+            raise ConnectionError
+        return "$20 is on its way."
+
+    job = Way(way, db, saver, pay=pay)
+    job.start("t1")
+    with pytest.raises(ConnectionError):
+        job.answer("t1")
+    for _ in range(4):
+        later(db, 5 * 60)
+        job.pick_up()
+    down.clear()
+    job.pick_up()
+    assert job.standing_still() == ["t1"]
+    if way == "plain":
+        db.execute("UPDATE jobs SET tries = 0, since = now() WHERE id = 't1'")
+    else:
+        db.execute("DELETE FROM tries WHERE id = 't1'")
+        job.job[0].update_state(job_graph.on("t1"), None)
+    assert job.standing_still() == []
+    job.pick_up()
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+
+
+@both
+def test_a_person_ends_a_job_that_was_paid(db, saver, way):
+    asked = []
+
+    def pay(name, wants):
+        asked.append(name)
+        raise ConnectionError
+
+    job = Way(way, db, saver, pay=pay)
+    job.start("t1")
+    with pytest.raises(ConnectionError):
+        job.answer("t1")
+    if way == "plain":
+        ends = """UPDATE jobs SET place = 'done',
+            record = record || '{"reply": "It is paid."}' WHERE id = 't1'"""
+        db.execute(ends)
+    else:
+        paid = {"reply": "It is paid."}
+        job.job[0].update_state(job_graph.on("t1"), paid, as_node="pay")
+    later(db, 13 * 60)
+    job.pick_up()
+    assert (len(asked), job.standing_still()) == (1, [])
 
 
 # --- LangGraph with nothing added ------------------------------------------------
@@ -367,6 +556,7 @@ def test_three_lookups_at_once(db, way, looked_up):
     """Killed during the third. LangGraph kept the two that were done."""
     program = "three_lookups_program"
     assert go(way, "die", program=program).wait(timeout=120) == KILLED
+    later(db, 7)
     assert go(way, program=program).wait(timeout=120) == 0
     assert db.execute("SELECT count(*) FROM calls").fetchone()[0] == looked_up
 
@@ -392,12 +582,14 @@ def test_the_place_where_it_waits_gets_a_new_name(db, way, monkeypatch):
         db.execute("UPDATE jobs SET place = 'approve'")  # what the other release wrote
         assert not job_plain.answer(db, "t1", True, "Kim", steps)
         job_plain.pick_up(db, steps)
-        assert job_plain.standing_still(db, days=0) == ["t1"]
+        later(db, 13 * 60)
+        assert job_plain.standing_still(db) == ["t1"]
     else:
         monkeypatch.setattr(job_graph, "StateGraph", Renamed)
         with PostgresSaver.from_conn_string(DSN) as saver:
             graph = job_graph.build(lambda w: {}, lambda n, w: "paid", saver)
             assert not job_graph.answer(graph, db, "t1", True, "Kim")
             job_graph.pick_up(graph, db)
-            assert job_graph.standing_still(graph, db, days=0) == ["t1"]
+            later(db, 13 * 60)
+            assert job_graph.standing_still(graph, db) == ["t1"]
     assert "reply" not in record(db, way, "t1")

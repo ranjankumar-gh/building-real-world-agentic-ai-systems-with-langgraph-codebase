@@ -4,8 +4,19 @@
 waits for days and goes on in another program. The rest is what I had to add before it
 stood the same bad days as the list: a claim, so that two answers can't both count
 (Chapter 22), a refusal of a second message, which would drop the question (Chapter 11),
-a search for the jobs that a dead program left (Chapter 10), a count of tries, and the
-names of the jobs that stand still.
+a search for the jobs that a dead program left (Chapter 10), a count of tries with a wait
+that grows, an age at which the clock leaves a job alone, and the names of the jobs that
+stand still. A message and an answer are saved before the first try, as in the list.
+
+What to do with a job that `standing_still` names: if the next step is "pay", ask the
+payment service first whether the money has gone. If it has, this ends the job:
+
+    graph.update_state(on("the job"), {"reply": "It is paid."}, as_node="pay")
+
+If it hasn't, these two let the clock go on. The second saves the job with a new time:
+
+    DELETE FROM tries WHERE id = 'the job'
+    graph.update_state(on("the job"), None)
 
 The limits in `atlas/job_plain.py` hold here, too, except that a step's result doesn't
 have to be JSON, and that no transaction stays open while a step runs."""
@@ -14,14 +25,13 @@ import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import TypedDict
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, StateSnapshot, interrupt
 from psycopg import Connection
 
 
@@ -64,20 +74,23 @@ def build(
     return graph.compile(checkpointer=saver)
 
 
-def begin(graph: CompiledStateGraph, name: str, words: str) -> dict:
-    return graph.invoke({"words": words}, on(name), durability="sync")
+def begin(graph: CompiledStateGraph, name: str, words: str, **more) -> dict:
+    return graph.invoke({"words": words}, on(name), durability="sync", **more)
 
 
-def resume(graph: CompiledStateGraph, name: str, yes: bool, by: str) -> dict:
+def resume(graph: CompiledStateGraph, name: str, yes: bool, by: str, **more) -> dict:
     said = Command(resume={"yes": yes, "by": by})
-    return graph.invoke(said, on(name), durability="sync")
+    return graph.invoke(said, on(name), durability="sync", **more)
 
 
 # --- What the library doesn't do by itself ---------------------------------------
 
 log = logging.getLogger(__name__)
 LIMIT = 3  # tries, and then a person has to look
-TRIES = "CREATE TABLE IF NOT EXISTS tries (id text PRIMARY KEY, n int NOT NULL)"
+OLD = timedelta(hours=12)  # the clock leaves these to a person
+STEPS = (START, "read", "pay")
+TRIES = """CREATE TABLE IF NOT EXISTS tries (
+    id text PRIMARY KEY, n int NOT NULL, tried timestamptz NOT NULL)"""
 
 
 @contextmanager
@@ -96,12 +109,23 @@ def claim(db: Connection, name: str, wait: bool = True) -> Iterator[bool]:
             db.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", [name])
 
 
-def counted(db: Connection, name: str, go: Callable[[], dict]) -> None:
-    """Count the try before it starts, so that a dead program's try counts, too."""
-    count = """INSERT INTO tries VALUES (%s, 1) ON CONFLICT (id)
-        DO UPDATE SET n = tries.n + 1 WHERE tries.n < %s"""
+def too_old(saved: StateSnapshot) -> bool:
+    return datetime.fromisoformat(saved.created_at) < datetime.now(UTC) - OLD
+
+
+def work(
+    graph: CompiledStateGraph, db: Connection, name: str, steps: tuple[str, ...] = STEPS
+) -> None:
+    """Go on with this job. The try is counted before it starts, so that a dead
+    program's try counts, too."""
+    count = """INSERT INTO tries VALUES (%s, 1, now()) ON CONFLICT (id)
+        DO UPDATE SET n = tries.n + 1, tried = now() WHERE tries.n < %s
+        AND tries.tried < now() - 6 ^ tries.n * interval '1 minute'"""
+    saved = graph.get_state(on(name))
+    if not set(saved.next) & set(steps) or too_old(saved):
+        return
     if db.execute(count, [name, LIMIT]).rowcount:
-        go()
+        graph.invoke(None, on(name), durability="sync")
         db.execute("DELETE FROM tries WHERE id = %s", [name])
 
 
@@ -110,7 +134,8 @@ def start(graph: CompiledStateGraph, db: Connection, name: str, words: str) -> b
     with claim(db, name):
         if graph.get_state(on(name)).created_at:
             return False
-        counted(db, name, lambda: begin(graph, name, words))
+        begin(graph, name, words, interrupt_before=["read"])
+        work(graph, db, name)
         return True
 
 
@@ -121,36 +146,33 @@ def answer(
     with claim(db, name):
         if not graph.get_state(on(name)).interrupts:
             return False
-        counted(db, name, lambda: resume(graph, name, yes, by))
+        resume(graph, name, yes, by, interrupt_before=["pay"])
+        work(graph, db, name)
         return True
 
 
 def pick_up(
-    graph: CompiledStateGraph, db: Connection, steps: tuple[str, ...] = ("read", "pay")
+    graph: CompiledStateGraph, db: Connection, steps: tuple[str, ...] = STEPS
 ) -> None:
     """Have a clock call this every minute. It goes on with what a dead program left,
     and passes by what somebody is working on."""
     for (name,) in db.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall():
         try:
             with claim(db, name, wait=False) as ours:
-                if ours and set(graph.get_state(on(name)).next) & set(steps):
-                    go = partial(graph.invoke, None, on(name), durability="sync")
-                    counted(db, name, go)
+                if ours:
+                    work(graph, db, name, steps)
         except Exception:  # one bad job mustn't stop the others
             log.exception("%s stays where it was", name)
 
 
-def standing_still(
-    graph: CompiledStateGraph, db: Connection, days: float = 3
-) -> list[str]:
-    """Jobs for a person: failed three times, or not moved for days, whatever the
-    reason. After a look, delete the row in `tries`, and a failed one goes on."""
+def standing_still(graph: CompiledStateGraph, db: Connection) -> list[str]:
+    """Jobs for a person: failed three times, or not moved for 12 hours, whatever the
+    reason. The clock leaves alone the ones that are named here, and only those."""
     rows = """SELECT DISTINCT thread_id, coalesce(n, 0) FROM checkpoints
         LEFT JOIN tries ON id = thread_id"""
-    found, old = [], datetime.now(UTC) - timedelta(days=days)
+    found = []
     for name, tries in db.execute(rows).fetchall():
         saved = graph.get_state(on(name))
-        moved = datetime.fromisoformat(saved.created_at)
-        if "reply" not in saved.values and (tries >= LIMIT or moved < old):
+        if "reply" not in saved.values and (tries >= LIMIT or too_old(saved)):
             found.append(name)
     return found
