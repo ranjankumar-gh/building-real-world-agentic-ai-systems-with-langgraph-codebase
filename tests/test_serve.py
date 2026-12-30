@@ -245,7 +245,7 @@ def test_the_tries_are_counted_across_programs(copy):
     first.p.wait(30)
     for _ in range(3):
         time.sleep(0.5)
-        half_an_hour_later()
+        an_hour_later()
         next_one = copy(says=["DIE"])
         next_one.tell("pick_up")
         next_one.p.wait(30)
@@ -255,9 +255,9 @@ def test_the_tries_are_counted_across_programs(copy):
     assert "passing you to a person" in last.end(chat)
 
 
-def half_an_hour_later() -> None:
+def an_hour_later() -> None:
     rows(
-        "UPDATE store SET updated_at = updated_at - interval '30 minutes'"
+        "UPDATE store SET updated_at = updated_at - interval '1 hour'"
         " WHERE prefix = 'tries' RETURNING 1"
     )
 
@@ -278,9 +278,38 @@ def test_a_run_that_kills_its_copy_doesnt_hold_up_the_others(copy):
     b.do("pick_up")
     assert b.end(two) == "Here you are."
     assert b.end(one) == NOT_DONE  # tried a moment ago, so its next try can wait
-    half_an_hour_later()
+    an_hour_later()
     b.do("pick_up")
     assert b.end(one) == "And you."
+
+
+def test_her_messages_dont_hurry_the_next_try(copy):
+    a, b = copy(says=["DIE"]), copy(says=["DIE"])
+    chat = a.do("message", None, ME, "Hello", TICKET)
+    a.p.wait(30)
+    time.sleep(0.5)
+    b.tell("message", chat, ME, "Hello?", None)  # this starts the first try
+    b.p.wait(30)
+    time.sleep(0.5)
+    c = copy(says=["Here you are."])
+    for _ in range(3):
+        assert c.do("message", chat, ME, "Hello?", None) == "Busy"
+    assert c.end(chat) == NOT_DONE
+    an_hour_later()
+    assert c.do("message", chat, ME, "Hello?", None) == "Busy"
+    assert c.end(chat) == "Here you are."
+
+
+def test_runs_that_died_together_dont_come_back_together():
+    store = InMemoryStore()
+    tries = Tries(store)
+    for run in "abcdefgh":
+        tries[run] = 1
+    begun = store.get(("tries",), "a").updated_at.timestamp()
+    assert all(tries.too_soon(run, begun + 299) for run in "abcdefgh")
+    assert not any(tries.too_soon(run, begun + 601) for run in "abcdefgh")
+    at_7 = {tries.too_soon(run, begun + 60 * 7) for run in "abcdefgh"}
+    assert at_7 == {True, False}
 
 
 def grow_old(hours: float) -> None:

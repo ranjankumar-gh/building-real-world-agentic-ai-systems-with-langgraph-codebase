@@ -22,8 +22,8 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
   one that doesn't, mark it first. A job that fails three times in a row, or kills three
   copies, is told to a person and rests for an hour. The mark is the time at which the
   stretch began, so it stays true when a release changes how often the job runs.
-- `pick_up` waits longer before each new try of a run (Chapter 4), so one that kills its
-  copy doesn't take the others down with it a minute later.
+- a run waits longer before each new try (Chapter 4), so one that kills its copy doesn't
+  take the others down with it a minute later. Her messages don't hurry it: they're `Busy`.
 - traces are always masked (Chapter 20), also when somebody turned them on by setting a
   variable. The judge of Chapter 21 runs only when there are traces, and its number stays
   out of the report until a person has checked it.
@@ -47,6 +47,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+from random import Random
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
@@ -101,12 +102,14 @@ class Tries:
         self.store.put(("tries",), save, {"n": n}, index=False)
 
     def too_soon(self, save: str, now: float) -> bool:
-        """5 minutes after the first try, and 25 after the second. The third is the last,
-        so after that there's nothing to wait for."""
+        """At least 5 minutes after the first try, and 25 after the second, and up to
+        twice as long, so that runs that died together don't come back together. The
+        third is the last, so after that there's nothing to wait for."""
         row = self.store.get(("tries",), save)
         if not row or row.value["n"] > 2:
             return False
-        return now < row.updated_at.timestamp() + MINUTE * 5 ** row.value["n"]
+        wait = MINUTE * 5 ** row.value["n"] * Random(save).uniform(1, 2)
+        return now < row.updated_at.timestamp() + wait
 
 
 class Copy:
@@ -162,6 +165,10 @@ class Copy:
                 raise Busy(chat)
             # Nobody else has the claim, so an unfinished run is a dead one.
             dead = bool(chat) and self.stands(chat) == "unfinished"
+            if dead and work:  # her message doesn't hurry the next try
+                save = self.atlas.get_state(on(chat)).config["configurable"]
+                if Tries(self.atlas.store).too_soon(save["checkpoint_id"], now):
+                    raise Busy(chat)
             if not (dead or work):
                 held.close()
                 return chat
