@@ -35,7 +35,8 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
 - `forget` erases one customer. It takes all three of her places first, so nothing of
   hers can be running while it deletes, or start before it's done. Reading for notes
   takes one of them, too.
-- `sweep` deletes what's past its end, once a day (Chapter 24, `atlas/ends.py`).
+- `sweep` deletes what's past its end, once a day, as soon as a lead has allowed it
+  (Chapter 24, `atlas/ends.py`). `hold` keeps everything of one customer.
 - `lost` is for before a release: which conversations can the new version not read?
 
 What this doesn't do. It isn't a web server, and it believes any `customer_id` and any
@@ -52,7 +53,7 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from random import Random
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -67,9 +68,10 @@ from langgraph.store.base import BaseStore
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from atlas import ends
 from atlas.alerts import longest_wait, report, waiting
-from atlas.containment import is_revoked
-from atlas.ends import old_chats, old_rows, take_out, without_an_end
+from atlas.audit import open_requests
+from atlas.containment import is_revoked, stopped
 from atlas.erasure import ErasureReport, erase_customer
 from atlas.graph import attempt
 from atlas.graph_approved import decide, hear
@@ -98,7 +100,7 @@ OPEN = ("paused", "unfinished")
 
 class NotSettled(Exception):
     """She has conversations that wait for a person, or that stopped halfway. Finish
-    those first: one may be about her money."""
+    those first: one may be about her money. Or a lead has put a hold on her data."""
 
 
 class NotHere(Exception):
@@ -285,6 +287,8 @@ class Copy:
         with self.claim() as take:
             if not all(take(place) for place in places(customer_id)):
                 raise Busy(customer_id)
+            if ends.on_hold(self.atlas.store, customer_id):  # nobody can put one on now
+                raise NotSettled("on hold")
             chats, unread = conversations(self.atlas, customer_id)
             if still := [chat for chat in chats if self.stands(chat) in OPEN]:
                 raise NotSettled(still)
@@ -295,6 +299,15 @@ class Copy:
             if unread:  # hers are gone, and a person has to look at that save
                 raise unread
             return report
+
+    def hold(self, customer_id: str, look_again: date) -> None:
+        """Delete nothing of hers, and look again on that day. It takes all three of her
+        places for a moment, so no deletion is halfway through. `Busy` means that nothing
+        was put on hold: call it again."""
+        with self.claim() as take:
+            if not all(take(place) for place in places(customer_id)):
+                raise Busy(customer_id)
+            ends.hold(self.atlas.store, customer_id, look_again)
 
     # --- What nobody has to ask for ---------------------------------------------
 
@@ -338,15 +351,55 @@ class Copy:
             return True
 
     def daily(self) -> None:
-        """The report of Chapter 20, and what the clock has given up on."""
-        lines = [report({WAIT: longest_wait(self.atlas)})]
-        if stuck := given_up(self.atlas.store, Tries(self.atlas.store)):
-            lines.append(f"Couldn't be read for notes: {', '.join(stuck)}.")
-        if aside := [row.key for row in self.atlas.store.search(("set_aside",), limit=100)]:
-            lines.append(f"Set aside, so nothing of theirs ends: {', '.join(aside)}.")
-        if kinds := without_an_end(self.atlas.store):
-            lines.append(f"Nobody has said how long to keep: {', '.join(kinds)}.")
+        """The report of Chapter 20, and what waits for a person. If one part of it can't
+        be worked out, it says so, and the others are sent."""
+        lines = []
+        for part in (self.numbers, self.not_read, self.not_served, self.not_deleted):
+            try:
+                lines += part()
+            except Exception:
+                log.exception("a part of the daily report failed: %s", part.__name__)
+                lines.append(f"This part of the report failed: {part.__name__}.")
         self.send("\n".join(lines))
+
+    def numbers(self) -> list[str]:
+        return [report({WAIT: longest_wait(self.atlas)})]
+
+    def not_read(self) -> list[str]:
+        stuck = given_up(self.atlas.store, Tries(self.atlas.store))
+        return [f"Couldn't be read for notes: {', '.join(stuck)}."] if stuck else []
+
+    def not_served(self) -> list[str]:
+        """Each of them is owed a person (Chapter 23)."""
+        store, lines = self.atlas.store, []
+        if who := stopped(store):
+            lines.append(f"Stopped: {', '.join(who)}.")
+        if asked := open_requests(store):
+            who = [f"{name} (since {day})" for name, day in asked.items()]
+            lines.append(f"Asked to be forgotten, and still here: {', '.join(who)}.")
+        return lines
+
+    def not_deleted(self) -> list[str]:
+        """What's on hold, what has no end, and what waits for a lead's yes."""
+        store, lines = self.atlas.store, []
+        now = datetime.fromtimestamp(self.now(), UTC)
+        held = ends.holds(store)
+        if held:
+            lines.append(f"On hold, so nothing is deleted: {', '.join(sorted(held))}.")
+        if due := sorted(who for who, day in held.items() if day <= now.date()):
+            lines.append(f"Is the hold still needed? Look again at: {', '.join(due)}.")
+        if kinds := ends.without_an_end(store):
+            lines.append(f"Nobody has said how long to keep: {', '.join(kinds)}.")
+        if not ends.may_clean(store):
+            found, _ = ends.old_things(self.atlas, now, self.quiet_chats(now))
+            free = [who for who in found if not ends.is_kept(store, who)]
+            old = ends.by_kind(thing for who in free for thing in found[who])
+            counts = [f"{name} {n}" for name, n in old.items()]
+            lines.append(
+                "The cleaning is off until a lead allows it. "
+                f"Past its end: {', '.join(counts) or 'nothing'}."
+            )
+        return lines
 
     @contextmanager
     def place(self, customer_id: str) -> Iterator[bool]:
@@ -365,22 +418,29 @@ class Copy:
         places left for herself, and `forget` waits until the reading is over."""
         read_quiet(self.atlas, tries=tries, place=self.place)
 
+    def quiet_chats(self, now: datetime) -> list[str]:
+        """Conversations whose last save is past the end. The database looks only at the
+        dates, so a save that can't be read doesn't hide the others."""
+        days = ends.ENDS["conversation"]
+        if isinstance(days, str):  # there's a reason to keep them all
+            return []
+        ask = """SELECT thread_id FROM checkpoints GROUP BY thread_id
+            HAVING max((checkpoint->>'ts')::timestamptz) < %s ORDER BY thread_id"""
+        with self.claims.connection() as db:
+            return [row[0] for row in db.execute(ask, [now - timedelta(days=days)])]
+
     def sweep(self) -> None:
         """Delete what's past its end (`atlas/ends.py`), one customer at a time. Twice is
         harmless: the second time, there's nothing left."""
-        now, errors = datetime.fromtimestamp(self.now(), UTC), []
-        for look in (old_rows, old_chats):
-            try:
-                found = look(self.atlas, now)
-            except Exception as exc:  # the rows can go when a conversation can't be read
-                errors.append(exc)
-                continue
-            for customer_id, things in found.items():
-                with self.claim() as take:
-                    if all(take(place) for place in places(customer_id)):  # else tomorrow
-                        errors += take_out(self.atlas, customer_id, things, now)
-        if errors:
-            raise ExceptionGroup("not everything that's over is deleted", errors)
+        now = datetime.fromtimestamp(self.now(), UTC)
+        found, wrong = ends.old_things(self.atlas, now, self.quiet_chats(now))
+        for customer_id, things in found.items():
+            with self.claim() as take:
+                if all(take(place) for place in places(customer_id)):  # else tomorrow
+                    wrong |= ends.take_out(self.atlas, customer_id, things, now)
+        if wrong:
+            what = [f"{name} ({type(exc).__name__})" for name, exc in wrong.items()]
+            self.send(f"Couldn't be read or deleted: {', '.join(what)}.")
 
     def judge(self) -> None:
         with guarded(self.atlas.store, None):  # nobody's bill, and everybody's stop

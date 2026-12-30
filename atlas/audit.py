@@ -117,6 +117,27 @@ def lines(store: BaseStore, customer_id: str | None) -> list[dict[str, Any]]:
     return [item.value for item in sorted(own, key=when)]
 
 
+ASKED, ERASED, STAYS = "asked to be forgotten", "erased", "wants to stay after all"
+
+
+def open_requests(store: BaseStore) -> dict[str, str]:
+    """Who asked to be forgotten and is still here, and since which day."""
+    asks, page = [], None
+    while page is None or len(page) == 1000:
+        page = store.search(
+            ("audit",), filter={"event": ASKED}, limit=1000, offset=len(asks)
+        )
+        asks += page
+    since = {}
+    for customer_id in sorted({ask.namespace[1] for ask in asks}):
+        for line in lines(store, customer_id):
+            if line.get("event") == ASKED:
+                since.setdefault(customer_id, line["at"][:10])
+            elif line.get("event") in (ERASED, STAYS):
+                since.pop(customer_id, None)
+    return since
+
+
 class AuditGate(AgentMiddleware):
     """Records every tool call in Atlas's OWN store rather than a trace that can be
     sampled/redacted: a change gets a line before it's made and one after, and a

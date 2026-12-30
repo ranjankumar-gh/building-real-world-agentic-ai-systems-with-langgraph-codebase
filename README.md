@@ -106,10 +106,13 @@ without one - they are not required for the rest of the suite to pass.
   `"auth": {"path": "./atlas/auth.py:auth"}` to `langgraph.json` when you deploy. The tokens in
   `DEV_IDENTITIES` are made up, and `verify_token` is what a real login replaces.
 - **Chapter 24, Patterns from Production.** `atlas/ends.py` says how long each kind of thing is
-  kept, or why it has no end, and `Copy.sweep` deletes what's over, once a day. The days are guesses:
-  set your own, and print what `old_rows` and `old_chats` return before you let it delete anything.
-  `Door.keep` sets a customer aside, so that nothing of hers is deleted until a lead takes that back.
-  A kind of row that isn't in `ENDS` is in the daily report. The search of the help pages gives up
+  kept, or why it has no end, and `Copy.sweep` deletes what's over, once a day. It's off until a
+  lead has called `Door.allow_cleaning`. Until then, the daily report counts what would go. The days
+  are guesses: set your own first, because a yes is only good for the days that were set then.
+  `Door.hold` keeps everything of one customer until `Door.end_hold`. The daily report asks about
+  the hold when its day has come, and it names who's stopped, who has asked to be forgotten and is
+  still here, and what has no end. After you've put back a backup, turn the cleaning off, and take the
+  holds and the stops from the daybook, before you start Atlas. The search of the help pages gives up
   after ten seconds. The monthly count of tokens has a row for each call. The store that `run_research`
   could keep its findings in is gone. `tests/test_ends.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the
   tables there, and is skipped without it.

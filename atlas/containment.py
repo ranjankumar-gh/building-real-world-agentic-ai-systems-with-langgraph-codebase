@@ -55,6 +55,18 @@ def give_back(store: BaseStore, subject: str) -> None:
     store.delete(revocation_ns(subject), "revocation")
 
 
+def stopped(store: BaseStore) -> list[str]:
+    """Who's stopped now. "everybody" is one of them."""
+    found, page = [], None
+    while page is None or len(page) == 1000:
+        page = store.list_namespaces(
+            prefix=("containment",), limit=1000, offset=len(found)
+        )
+        found += page
+    who = {ns[1] for ns in found if store.get(ns, "revocation")}
+    return ["everybody"] * (EVERYBODY in who) + sorted(who - {EVERYBODY})
+
+
 def is_old(store: BaseStore, customer_id: str | None, approval_key: str) -> bool:
     """Was she, or everybody, stopped and allowed again after this yes? Both times are
     the database's, so it doesn't matter whose clock is wrong."""

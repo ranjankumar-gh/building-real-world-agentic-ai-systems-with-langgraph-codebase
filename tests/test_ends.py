@@ -4,6 +4,7 @@ the tests move every date in the database back.
 
 import re
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import psycopg
@@ -17,7 +18,7 @@ from atlas.cost import budget_ns, spend_ns
 from atlas.door import NotAllowed
 from atlas.ends import ENDS, without_an_end
 from atlas.graph import retrieve
-from atlas.live import NotTheirs
+from atlas.live import Busy, NotTheirs
 from atlas.memory import load_wishes, profile_ns
 from atlas.resolve import changes_ns
 from atlas.serve import NotSettled, Tries, on, places
@@ -30,15 +31,40 @@ from tests.test_door import (  # noqa: F401  (fixtures)
     YES,
     asked_for_money,
     call,
-    door,
     end,
     saves,
     two_customers,
 )
+from tests.test_door import door as closed_door  # noqa: F401
 from tests.versions import CHANGES
 
 pytestmark = pytest.mark.skipif(not DSN, reason="needs a live Postgres")
 HOLD = call("set_ticket_status", ticket_id="T-1001", status="pending")
+SOON, PAST = date(2999, 1, 1), date(2020, 1, 1)
+
+
+@pytest.fixture
+def door(closed_door):  # noqa: F811
+    """A lead has read the list and has allowed the cleaning."""
+
+    def build(*says, **more):
+        here = closed_door(*says, **more)
+        here.allow_cleaning(LEAD)
+        return here
+
+    return build
+
+
+def daily(here) -> str:
+    said: list = []
+    here.copy.send = said.append
+    here.copy.daily()
+    return said[0]
+
+
+def chats(here) -> set[str]:
+    with psycopg.connect(DSN) as db:
+        return {row[0] for row in db.execute("SELECT DISTINCT thread_id FROM checkpoints")}
 
 
 def later(days: int) -> None:
@@ -77,13 +103,13 @@ def test_a_year_later_only_what_has_a_reason_is_left(door):
     here = door(HOLD, "It's on hold.")
     chat = a_full_house(here)
     everything = {"conversation", "changes", "profile", "to_read", "research", "tries"}
-    assert everything | {"spend", "budget", "audit", "clock"} == kinds(here)
+    assert everything | {"spend", "budget", "audit", "clock", "cleaning"} == kinds(here)
     later(29)
     here.copy.sweep()
     assert everything <= kinds(here)  # nothing's over yet
     later(340)
     here.copy.sweep()
-    assert kinds(here) == {"profile", "audit", "clock"}
+    assert kinds(here) == {"profile", "audit", "clock", "cleaning"}
     assert load_wishes(here.store, "C-7") == {"contact_call": "Don't call me"}
     assert here.store.get(profile_ns("C-7"), "last_issue") is None
     assert len(lines(here.store, "C-7")) >= 4  # the proof
@@ -150,55 +176,217 @@ def test_what_was_written_since_the_look_stays(door, monkeypatch):
     here = door("Hello.", "Hello again.")
     chat = here.message(ADA, "Hi")
     end(here, ADA, chat)
-    ns, look = profile_ns("C-7"), ends.old_chats
+    ns, look = profile_ns("C-7"), ends.old_things
     here.store.put(ns, "last_issue", {"value": "old", "ticket": None})
     later(400)
 
-    def then_she_writes(atlas, now):
-        found = look(atlas, now)
+    def then_she_writes(*args):
+        found = look(*args)
         end(here, ADA, here.message(ADA, "Me again", chat))
-        return found
-
-    def rows_too(atlas, now):
-        found = ends.old_rows(atlas, now)
         here.store.put(ns, "last_issue", {"value": "new", "ticket": None})
         return found
 
-    monkeypatch.setattr("atlas.serve.old_chats", then_she_writes)
-    monkeypatch.setattr("atlas.serve.old_rows", rows_too)
+    monkeypatch.setattr(ends, "old_things", then_she_writes)
     here.copy.sweep()
     assert here.store.get(ns, "last_issue").value["value"] == "new"
     assert end(here, ADA, chat) == "Hello again."
 
 
-@pytest.mark.parametrize("why", ["set aside", "stopped", "everybody stopped"])
+@pytest.mark.parametrize("why", ["on hold", "stopped", "everybody stopped"])
 def test_a_person_can_say_not_now(door, why):
     here = door("Hello.")
     chat = here.message(ADA, "Hi")
     end(here, ADA, chat)
     later(400)
     with pytest.raises(NotAllowed):
-        here.keep(AGENT, "C-7")
-    if why == "set aside":
-        here.keep(LEAD, "C-7")
+        here.hold(AGENT, "C-7", SOON)
+    if why == "on hold":
+        here.hold(LEAD, "C-7", SOON)
         with pytest.raises(NotSettled):
             here.forget(LEAD, "C-7")
     else:
         here.stop(AGENT, "C-7" if why == "stopped" else None)
     here.copy.sweep()
-    said: list = []
-    here.copy.send = said.append
-    here.copy.daily()
-    assert ("nothing of theirs ends: C-7." in said[0]) == (why == "set aside")
+    said = daily(here)
+    assert ("On hold, so nothing is deleted: C-7." in said) == (why == "on hold")
+    assert ("Stopped: C-7." in said) == (why == "stopped")
+    assert ("Stopped: everybody." in said) == (why == "everybody stopped")
     assert end(here, ADA, chat) == "Hello."
-    if why == "set aside":
-        here.keep(LEAD, "C-7", on=False)
+    if why == "on hold":
+        here.end_hold(LEAD, "C-7")
         said = [line["event"] for line in lines(here.store, "C-7")]
-        assert said == ["set aside", "not set aside any more"]
+        assert said == ["wants a hold", "on hold", "asked to be forgotten", "hold ended"]
     else:
         here.go_on(LEAD, "C-7" if why == "stopped" else None)
     here.copy.sweep()
     assert "conversation" not in kinds(here)
+
+
+def test_nothing_is_deleted_before_a_lead_has_allowed_it(closed_door, monkeypatch):
+    here = closed_door("Hello.", "Hello.")
+    for one in (ADA, BEN):
+        end(here, one, here.message(one, "Hi"))
+    later(400)
+    here.hold(LEAD, "C-8", SOON)
+    here.copy.sweep()
+    assert len(chats(here)) == 2
+    for token in (ADA, AGENT):
+        with pytest.raises(NotAllowed):
+            here.allow_cleaning(token)
+    said = daily(here)
+    assert "The cleaning is off until a lead allows it." in said
+    assert "Past its end: budget 1, conversation 1, spend 1, to_read 1." in said
+    here.allow_cleaning(LEAD)
+    assert "The cleaning" not in daily(here)
+    monkeypatch.setitem(ENDS, "conversation", 9)  # a yes to 90 isn't a yes to 9
+    here.copy.sweep()
+    assert len(chats(here)) == 2 and "The cleaning is off" in daily(here)
+    monkeypatch.setitem(ENDS, "conversation", 90)
+    here.allow_cleaning(AGENT, on=False)  # any colleague may
+    here.copy.sweep()
+    assert len(chats(here)) == 2
+    here.allow_cleaning(LEAD)
+    here.copy.sweep()
+    assert len(chats(here)) == 1
+    said = [line["event"] for line in lines(here.store, None)]
+    assert said[:3] == ["allowed the cleaning", "stopped the cleaning", "allowed the cleaning"]
+
+
+def test_what_was_deleted_is_in_the_daybook_as_numbers(door):
+    here = door("Hello.")
+    end(here, ADA, here.message(ADA, "My name is Ada Smith"))
+    later(400)
+    here.copy.sweep()
+    [line] = lines(here.store, "C-7")
+    counts = {"budget": 1, "conversation": 1, "spend": 1, "to_read": 1}
+    assert line.pop("at") and line == {
+        "event": "cleaned", "by": "the clock", "deleted": counts
+    }
+    here.copy.sweep()
+    assert len(lines(here.store, "C-7")) == 1
+
+
+@pytest.mark.parametrize("who", ["the clock", "forget"])
+def test_a_hold_waits_for_a_deletion_that_has_begun(door, monkeypatch, who):
+    """It says `Busy`, and never "on hold" while something of hers is deleted."""
+    here = door("Hello.", "Hello.")
+    for _ in range(2):
+        end(here, ADA, here.message(ADA, "Hi"))
+    later(400)
+    saver, came = here.copy.atlas.checkpointer, []
+    real = saver.delete_thread
+
+    def meanwhile(chat):
+        with pytest.raises(Busy):
+            here.hold(LEAD, "C-7", SOON)
+        came.append(chat)
+        real(chat)
+
+    monkeypatch.setattr(saver, "delete_thread", meanwhile)
+    here.copy.sweep() if who == "the clock" else here.forget(LEAD, "C-7")
+    assert len(came) == 2 and not ends.on_hold(here.store, "C-7")
+    here.hold(LEAD, "C-7", SOON)  # and now it can
+
+
+def test_a_hold_that_comes_right_before_the_erasure_counts(door, monkeypatch):
+    here = door("Hello.")
+    chat = here.message(ADA, "Hi")
+    end(here, ADA, chat)
+    real = here.copy.forget
+
+    def a_lead_was_faster(customer_id):
+        here.hold(LEAD, "C-7", SOON)
+        return real(customer_id)
+
+    monkeypatch.setattr(here.copy, "forget", a_lead_was_faster)
+    with pytest.raises(NotSettled):
+        here.forget(LEAD, "C-7")
+    assert chats(here) == {chat}
+
+
+def test_a_hold_finds_a_conversation_whose_last_save_has_no_name(door):
+    here = door("Hello.")
+    chat = here.message(ADA, "Hi")
+    end(here, ADA, chat)
+    reply(here.copy.atlas, on(chat), "It's done.")
+    later(400)
+    here.hold(LEAD, "C-7", SOON)
+    here.copy.sweep()
+    assert chats(here) == {chat}
+
+
+def test_two_names_on_one_conversation_are_for_a_person(door):
+    here, said = door("Hello."), []
+    chat = here.message(ADA, "Hi")
+    end(here, ADA, chat)
+    ticket = {"id": "T-2002", "amount": 80.0, "customer_id": "C-8"}
+    here.copy.atlas.update_state(on(chat), {"ticket": ticket}, as_node="remember")
+    later(400)
+    here.copy.send = said.append
+    here.copy.sweep()
+    assert chats(here) == {chat} and chat in said[0]
+
+
+def test_a_hold_has_a_day_and_does_not_end_by_itself(door):
+    here = door("Hello.")
+    end(here, ADA, here.message(ADA, "Hi"))
+    later(400)
+    here.hold(LEAD, "C-7", SOON)
+    assert "still needed" not in daily(here)
+    here.hold(LEAD, "C-7", datetime(2020, 1, 1, 9))  # a time of day does no harm
+    assert "Is the hold still needed? Look again at: C-7." in daily(here)
+    here.copy.sweep()
+    assert len(chats(here)) == 1
+    for wrong in ("soon", None):
+        with pytest.raises(AttributeError):
+            here.hold(LEAD, "C-7", wrong)
+    assert ends.holds(here.store) == {"C-7": PAST}
+
+
+def test_a_refused_request_stays_in_the_report(door):
+    here = door("Hello.")
+    end(here, ADA, here.message(ADA, "Hi"))
+    here.hold(LEAD, "C-7", SOON)
+    today = date.today()
+    assert "forgotten" not in daily(here)
+    with pytest.raises(NotSettled):
+        here.forget(LEAD, "C-7")
+    asked = f"Asked to be forgotten, and still here: C-7 (since {today}"[:-2]
+    assert asked in daily(here)
+    with pytest.raises(NotAllowed):
+        here.stays(AGENT, "C-7")
+    here.stays(LEAD, "C-7")
+    assert "forgotten" not in daily(here)
+    with here.copy.claim() as take, pytest.raises(Busy):
+        assert take(places("C-7")[0])
+        here.forget(LEAD, "C-7")  # a run of hers is going
+    assert asked in daily(here)
+    here.end_hold(LEAD, "C-7")
+    here.forget(LEAD, "C-7")
+    assert "forgotten" not in daily(here)
+
+
+def test_nobody_is_left_out_of_the_report(door):
+    here = door()
+    for n in range(120):
+        ends.hold(here.store, f"H-{n}", SOON)
+        here.store.put(("containment", f"S-{n}"), "revocation", {"reason": "x"})
+    here.store.put(("containment", "S-free"), "allowed", {})
+    said = daily(here)
+    assert all(f"H-{n}" in said and f"S-{n}" in said for n in range(120))
+    assert "S-free" not in said
+
+
+def test_a_part_of_the_report_that_fails_does_not_keep_the_others(door, monkeypatch):
+    here = door()
+    here.stop(AGENT, "C-7")
+
+    def broken(atlas):
+        raise ValueError("a save from a version that's gone")
+
+    monkeypatch.setattr("atlas.serve.longest_wait", broken)
+    said = daily(here)
+    assert "This part of the report failed: numbers." in said and "Stopped: C-7." in said
 
 
 def test_one_that_cannot_be_deleted_does_not_keep_the_others(door, monkeypatch):
@@ -216,26 +404,34 @@ def test_one_that_cannot_be_deleted_does_not_keep_the_others(door, monkeypatch):
         real(chat)
 
     monkeypatch.setattr(saver, "delete_thread", fails_once)
-    with pytest.raises(ExceptionGroup):
-        here.copy.sweep()
-    left = {s.config["configurable"]["thread_id"] for s in saver.list(None)}
-    assert left == set(first)
+    said: list = []
+    here.copy.send = said.append
     here.copy.sweep()
-    assert kinds(here) <= {"audit"}
+    assert chats(here) == set(first)
+    assert said == [f"Couldn't be read or deleted: conversation {first[0]} (OSError)."]
+    here.copy.sweep()
+    assert not chats(here) and len(said) == 1
 
 
-def test_a_save_that_cannot_be_read_does_not_keep_the_rows(door, monkeypatch):
-    here = door()
-    here.store.put(spend_ns("C-7", "2025-01-01"), "a", {"dollars": 0.1})
+def test_one_that_cannot_be_read_does_not_keep_the_others(door):
+    """A save, a note that's dated without a time zone, and a change without its chat."""
+    here, said = door("Hello.", "Hello."), []
+    broken, fine = (here.message(one, "Hi") for one in (ADA, BEN))
+    end(here, ADA, broken), end(here, BEN, fine)
+    note = {"value": "x", "said_on": "2025-01-01T00:00:00"}
+    here.store.put(profile_ns("C-7"), "last_issue", note)
+    here.store.put(("customer", "C-7", "changes"), "a", {"change": "x"})
+    here.store.put(spend_ns("C-8", "2025-01-01"), "a", {"dollars": 0.1})
     later(400)
-
-    def broken(*args, **kwargs):
-        raise ValueError("a save from a version that's gone")
-
-    monkeypatch.setattr(here.copy.atlas.checkpointer, "list", broken)
-    with pytest.raises(ExceptionGroup):
-        here.copy.sweep()
-    assert here.store.search(("customer",)) == []
+    with psycopg.connect(DSN, autocommit=True) as db:
+        bad = "UPDATE checkpoint_blobs SET blob = %s, type = 'msgpack' WHERE thread_id = %s"
+        db.execute(bad, [b"\xc1", broken])
+    here.copy.send = said.append
+    here.copy.sweep()
+    assert chats(here) == {broken}
+    assert here.store.search(("customer", "C-8")) == []
+    for name in (f"conversation {broken}", "C-7/profile: last_issue", "C-7/changes: a"):
+        assert name in said[0]
 
 
 def test_the_neighbor_keeps_hers(door):
@@ -246,7 +442,7 @@ def test_the_neighbor_keeps_hers(door):
     for chat in (old, "another"):
         row = {"thread": chat, "change": "x", "result": "y", "at": "2026"}
         here.store.put(changes_ns("C-7"), f"{chat}:c1", row)
-    later(400)
+        later(400 if chat == old else 0)
     here.store.put(changes_ns("C-71"), f"{old}:c1", {"thread": old})
     here.store.put(budget_ns("C-71", "2026-12"), "spent", {"tokens": 5})
     here.copy.sweep()
@@ -257,17 +453,55 @@ def test_the_neighbor_keeps_hers(door):
 
 
 def test_a_kind_that_nobody_gave_an_end_is_in_the_daily_report(door):
-    here, said = door(), []
-    here.copy.send = said.append
-    here.copy.daily()
-    assert "how long to keep" not in said[0]
+    here = door()
+    here.store.put(profile_ns("C-7"), "contact_call", {"value": "Don't call me"})
+    assert "how long to keep" not in daily(here)
     here.store.put(("customer", "C-7", "birthday"), "a", {"value": "May 5"})
+    here.store.put(("customer", "C-7"), "a", {"value": "no third part"})
     here.store.put(("weather",), "a", {"value": "rain"})
-    here.copy.daily()
-    assert said[1].endswith("Nobody has said how long to keep: birthday, weather.")
+    here.store.put(profile_ns("C-7"), "address", {"value": "9 Oak Road"})
+    names = "birthday, customer, the note 'address', weather"
+    assert f"Nobody has said how long to keep: {names}." in daily(here)
     later(4000)
     here.copy.sweep()  # and it isn't deleted by a guess
-    assert without_an_end(here.store) == ["birthday", "weather"]
+    assert ", ".join(without_an_end(here.store)) == names
+
+
+def test_the_changes_of_a_conversation_that_is_gone_go_too(door):
+    here = door("Hello.")
+    chat = here.message(ADA, "Hi")
+    end(here, ADA, chat)
+    promise = {"messages": [AIMessage("I'm passing this to a person.")]}
+    here.copy.atlas.update_state(on(chat), promise, as_node="remember")
+    for thread in ("gone", chat):
+        here.store.put(changes_ns("C-7"), f"{thread}:c1", {"thread": thread})
+    later(80)
+    here.copy.sweep()
+    assert len(here.store.search(changes_ns("C-7"))) == 2
+    later(20)
+    here.copy.sweep()
+    assert [r.key for r in here.store.search(changes_ns("C-7"))] == [f"{chat}:c1"]
+
+
+def test_a_reason_for_conversations_keeps_them_and_nothing_breaks(door, monkeypatch):
+    here = door("Hello.")
+    chat = here.message(ADA, "Hi")
+    end(here, ADA, chat)
+    later(4000)
+    monkeypatch.setitem(ENDS, "conversation", "the law wants ten years")
+    here.allow_cleaning(LEAD)
+    here.copy.sweep()
+    assert chats(here) == {chat} and "spend" not in kinds(here)
+    assert not ends.has_ended(here.copy.atlas, chat, datetime.now() + timedelta(1))
+
+
+@pytest.mark.parametrize("days", [0, -1, True, None, "", " ", 1.5])
+def test_days_that_would_delete_todays_things_are_refused(days):
+    ends.check(ENDS)
+    with pytest.raises(ValueError):
+        ends.check({**ENDS, "spend": days})
+    with pytest.raises(ValueError):
+        ends.check({k: v for k, v in ENDS.items() if k != "conversation"})
 
 
 def test_every_kind_in_the_code_has_an_end_or_a_reason():
@@ -279,7 +513,6 @@ def test_every_kind_in_the_code_has_an_end_or_a_reason():
     found |= set(re.findall(r'(?:put|get)\(\("(\w+)",\)', code))
     assert {"changes", "spend", "audit", "tries", "sla_watch", "langmem"} <= found
     assert found <= set(ENDS)
-    assert all(isinstance(days, str) or days > 0 for days in ENDS.values())
 
 
 # --- A search that never answers ------------------------------------------------------

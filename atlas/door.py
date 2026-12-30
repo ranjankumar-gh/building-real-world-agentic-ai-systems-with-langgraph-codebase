@@ -9,7 +9,8 @@ and never a number or a name of their own:
   before its time is up, and a real login can.
 - the owner and the amount of a ticket come from the ticket system, and never from the
   request.
-- only a lead approves, starts again, and erases. Any colleague may stop. The name that's
+- only a lead approves, starts again, erases, puts a hold on a customer's data, and
+  allows the daily cleaning. Any colleague may stop. The name that's
   written down is the one on the pass, whatever the answer says.
 - which rules an answer has to meet depends on the question that's saved, and never on
   what the answer looks like. For a refund, it has to bring back what the person was
@@ -32,15 +33,16 @@ import logging
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
+from datetime import date
 from time import time
 
-from atlas.audit import EVERYBODY, REFUSED, write_line
+from atlas import ends
+from atlas.audit import ASKED, ERASED, EVERYBODY, REFUSED, STAYS, write_line
 from atlas.containment import give_back, revoke
-from atlas.ends import is_set_aside, set_aside, take_back
 from atlas.erasure import ErasureReport
 from atlas.live import NotTheirs, owner, watch
 from atlas.memory import SAFE_ID
-from atlas.serve import Copy, NotSettled, on
+from atlas.serve import Copy, on
 
 log = logging.getLogger(__name__)
 STAFF = {"support_agent", "support_lead"}
@@ -143,25 +145,44 @@ class Door:
 
     def forget(self, token: str, customer_id: str) -> ErasureReport:
         """Keep a list of the numbers outside this database, for the day when you put
-        back a backup. This one would be as old as the backup."""
+        back a backup. This one would be as old as the backup. If this is refused, the
+        request stays in the daily report until she's erased, or until `stays`."""
         who = self.let_in(token, LEAD)
-        if subject(customer_id) == EVERYBODY:
-            raise ValueError("one customer at a time")
-        if is_set_aside(self.store, customer_id):  # one lead's yes, and another's no
-            raise NotSettled("set aside")
-        self.write(customer_id, "erasure began", who)
+        one(customer_id)
+        self.write(customer_id, ASKED, who)
         report = self.copy.forget(customer_id)
-        self.write(customer_id, "erased", who)
+        self.write(customer_id, ERASED, who)
         return report
 
-    def keep(self, token: str, customer_id: str, on: bool = True) -> None:
-        """Nothing of hers is deleted, by the clock or by `forget`, until a lead takes
-        this back with `on=False` (Chapter 24)."""
+    def stays(self, token: str, customer_id: str) -> None:
+        """She doesn't want to be forgotten any more."""
         who = self.let_in(token, LEAD)
-        if subject(customer_id) == EVERYBODY:
-            raise ValueError("one customer at a time")
-        self.write(customer_id, "set aside" if on else "not set aside any more", who)
-        (set_aside if on else take_back)(self.store, customer_id)
+        one(customer_id)
+        self.write(customer_id, STAYS, who)
+
+    def hold(self, token: str, customer_id: str, look_again: date) -> None:
+        """Nothing of hers is deleted, by the clock or by `forget`, until `end_hold`. On
+        that day, the daily report asks whether it's still needed (Chapter 24)."""
+        who = self.let_in(token, LEAD)
+        one(customer_id)
+        look_again = date(look_again.year, look_again.month, look_again.day)
+        day = look_again.isoformat()
+        self.write(customer_id, "wants a hold", who, look_again=day)
+        self.copy.hold(customer_id, look_again)
+        self.write(customer_id, "on hold", who, look_again=day)
+
+    def end_hold(self, token: str, customer_id: str) -> None:
+        who = self.let_in(token, LEAD)
+        one(customer_id)
+        self.write(customer_id, "hold ended", who)
+        ends.end_hold(self.store, customer_id)
+
+    def allow_cleaning(self, token: str, on: bool = True) -> None:
+        """Until a lead has said yes, the clock deletes nothing (`atlas/ends.py`). The
+        daily report counts what would go. Any colleague may turn it off again."""
+        who = self.let_in(token, LEAD if on else STAFF)
+        self.write(None, "allowed the cleaning" if on else "stopped the cleaning", who)
+        (ends.allow if on else ends.disallow)(self.store)
 
     def write(self, customer_id: str | None, event: str, who: Pass, **facts) -> None:
         write_line(self.store, customer_id, event, who.name, **facts)
@@ -172,6 +193,11 @@ def subject(customer_id: str | None) -> str:
     if customer_id is not None and not SAFE_ID.fullmatch(customer_id):
         raise ValueError(f"unsafe customer id: {customer_id!r}")
     return EVERYBODY if customer_id is None else customer_id
+
+
+def one(customer_id: str) -> None:
+    if subject(customer_id) == EVERYBODY:
+        raise ValueError("one customer at a time")
 
 
 def kinds(said: dict) -> str:

@@ -1,9 +1,9 @@
 """Chapter 24, "Patterns from Production" - when does each thing end, and who takes it out?
 
 Chapter 9 asks how long a conversation is kept, and Chapter 13 asks it about a note. The
-answers were in the text, and nothing in Atlas ever deleted anything because it was old.
+answers were in the text, and nothing in Atlas deleted anything because it was old.
 `ENDS` has an answer for each kind of thing that Atlas keeps: a number of days, or the
-reason why there's none. A kind that isn't in it gets a line in the daily report.
+reason why there's none. `check` refuses anything else when this file is loaded.
 
 - A row ends so many days after it was last written. A note about a customer has a day of
   its own (`still_good` in `atlas/memory.py`), and so far it was only hidden.
@@ -11,33 +11,56 @@ reason why there's none. A kind that isn't in it gets a line in the daily report
   an answer: a question to a person, a run that stopped, or a promise (`why_waiting`).
   A refund that waits for a step with another name looks finished (Chapter 22), and it's
   kept all the same, because her own message is still the last one.
-- Nothing is taken out for a customer who's stopped, or while everybody is (Chapter 23), or
-  whom a lead has set aside, for a dispute, say.
+- The changes that Atlas made in a conversation go with it. If one is left over from a
+  conversation that's gone, it goes when the conversation would have.
+- What nobody has given an end is never deleted. It's named in the daily report.
 
-`Copy.sweep` (`atlas/serve.py`) does the work once a day. For each customer, it first takes
-all of her places, as an erasure does. So none of her runs is going, and nothing is written
-between the look and the deletion. If one is going, she's left for tomorrow.
+Four things keep the cleaning away, and `take_out` asks about all of them again right
+before it deletes:
 
-Before you switch this on for a database that has been filling up, print what `old_rows` and
-`old_chats` return, and read it. They delete nothing.
+- Nobody has allowed it yet. It's off until a lead says yes (`Door.allow_cleaning`), and
+  the daily report counts what's past its end. The yes is for the days that were in the
+  code then. Change one, and Atlas asks again.
+- The customer is stopped, or everybody is (Chapter 23).
+- The customer is on hold: a lead needs what Atlas has about her, for a dispute, say
+  (`Door.hold`). A hold has a day to look again. It doesn't end by itself.
+- One of her runs is going. `Copy.sweep` (`atlas/serve.py`) first takes all of her places,
+  as an erasure does. If it can't, she's left for tomorrow.
 
-What this doesn't do. Backups and traces have ends of their own. A customer who writes in a
-conversation that has ended is refused, as if it had never existed, and has to start a new
-one. `old_chats` reads every save there is, as `waiting` does. The days are guesses: yours come
-from whoever answers for the data.
+Whatever is deleted leaves one line in the daybook, with how many of each kind. It's
+written after the deletion, so a program that's killed in between leaves none.
+
+What this doesn't do:
+
+- After you've put back a backup, the yes in it counts, and a hold that's younger than the
+  backup is gone. Before you start any copy, call `Door.allow_cleaning(token, on=False)`,
+  take the holds from the daily duplicate of the daybook, and only then allow it again.
+- A conversation that wasn't started through `atlas/live.py`, and that has no ticket, has
+  nobody's name on it. So no hold protects it.
+- There's one hold for each customer. A second one takes the place of the first.
+- Backups and traces have to get ends of their own.
+- A customer who writes in a conversation that has ended is refused, as if it had never
+  existed, and has to start a new one.
+- The age of a row is by the clock of the database. The age of a conversation is by the
+  clock of the copy that saved it, so if that's a year behind, a new one looks old.
+- It takes a while. On my computer, 1,000 old conversations of 48 saves took half a minute
+  to delete, and the clock of that copy waits. When none was old, it took under a second.
+- The days are guesses. Yours come from whoever answers for the data.
 """
 
-from collections import defaultdict
-from datetime import datetime, timedelta
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
 
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore, Item
 
 from atlas.alerts import why_waiting
+from atlas.audit import write_line
 from atlas.containment import is_revoked
 from atlas.erasure import _every, _own_items
-from atlas.live import LIVE, owner
-from atlas.memory import still_good
+from atlas.live import LIVE
+from atlas.memory import ASK_FIRST, CHANNELS, KEEP_FOR, still_good
 
 ENDS: dict[str, int | str] = {  # days since the last write, or why there's no such day
     "conversation": 90,
@@ -51,85 +74,147 @@ ENDS: dict[str, int | str] = {  # days since the last write, or why there's no s
     "budget": 365,
     "audit": "these lines are the proof (Chapter 23)",
     "containment": "only a person takes back a stop",
-    "set_aside": "only a person takes it back",
+    "hold": "only a person ends it",
+    "cleaning": "the yes to these days",
     "clock": "one row for each job, and it's written over",
     "sla_watch": "Chapter 27: a ticket that's gone from here is flagged again",
 }
+FOR_GOOD = {*CHANNELS, ASK_FIRST}  # her wishes: notes without an end, on purpose
+
+
+def check(ends: dict[str, int | str]) -> None:
+    """A 0 would delete what was written a second ago."""
+    if "conversation" not in ends:
+        raise ValueError("nobody has said how long to keep a conversation")
+    for name, days in ends.items():
+        if isinstance(days, str) and days.strip():
+            continue
+        if type(days) is not int or days < 1:
+            raise ValueError(f"{name}: a number of days from 1 up, or a reason")
+
+
+check(ENDS)
 
 
 def kind(namespace: tuple[str, ...]) -> str:
-    return namespace[2] if namespace[0] == "customer" else namespace[0]
+    hers = namespace[0] == "customer" and len(namespace) > 2
+    return namespace[2] if hers else namespace[0]
 
 
 def whose(namespace: tuple[str, ...]) -> str:
-    return namespace[1] if namespace[0] == "customer" else ""
+    return namespace[1] if namespace[0] == "customer" and len(namespace) > 1 else ""
 
 
-def is_over(what: Item, now: datetime) -> bool:
-    if kind(what.namespace) == "profile":
+def on(chat: str) -> dict:
+    return {"configurable": {"thread_id": chat}}
+
+
+def past(name: str, last: datetime, now: datetime) -> bool:
+    days = ENDS.get(name)
+    return isinstance(days, int) and now - last > timedelta(days=days)
+
+
+def is_over(atlas: CompiledStateGraph, what: Item, now: datetime) -> bool:
+    name = kind(what.namespace)
+    if name == "profile":
         return not still_good(what, now)
-    days = ENDS.get(kind(what.namespace))
-    return isinstance(days, int) and now - what.updated_at > timedelta(days=days)
+    if name == "changes":  # what's left of a conversation that's gone
+        old = past("conversation", what.updated_at, now)
+        return old and atlas.checkpointer.get_tuple(on(what.value["thread"])) is None
+    return past(name, what.updated_at, now)
 
 
 def has_ended(atlas: CompiledStateGraph, chat: str, now: datetime) -> bool:
-    saved = atlas.get_state({"configurable": {"thread_id": chat}})
+    saved = atlas.get_state(on(chat))
     if not saved.created_at or why_waiting(saved):
         return False
-    age = now - datetime.fromisoformat(saved.created_at)
-    return age > timedelta(days=ENDS["conversation"])
+    return past("conversation", datetime.fromisoformat(saved.created_at), now)
+
+
+def name_on(atlas: CompiledStateGraph, chat: str) -> str:
+    """The customer's number, from any of its saves: the last one may have none."""
+    names = set()
+    for save in atlas.checkpointer.list(on(chat)):
+        ticket = save.checkpoint["channel_values"].get("ticket") or {}
+        names |= {save.metadata.get("customer_id"), ticket.get("customer_id")}
+    names -= {None, ""}
+    if len(names) > 1:  # which of them may be on hold? A person has to look
+        raise ValueError("two customers are named in this conversation")
+    return names.pop() if names else ""
 
 
 Things = dict[str, list[Item | str]]  # by customer: rows, and names of conversations
+Wrong = dict[str, Exception]  # by name: what couldn't be read, or deleted
 
 
-def old_rows(atlas: CompiledStateGraph, now: datetime) -> Things:
-    store, found = atlas.store, defaultdict(list)
+def old_things(
+    atlas: CompiledStateGraph, now: datetime, chats: Iterable[str]
+) -> tuple[Things, Wrong]:
+    """What's past its end. It deletes nothing, and one bad thing doesn't hide the rest."""
+    store, found, wrong = atlas.store, defaultdict(list), {}
     for ns in _every(lambda n: store.list_namespaces(limit=1000, offset=n)):
-        if isinstance(ENDS.get(kind(ns)), int) or kind(ns) == "profile":
+        if isinstance(ENDS.get(kind(ns)), int) or kind(ns) in ("profile", "changes"):
             for row in _own_items(store, ns):
-                if is_over(row, now):
-                    found[whose(ns)].append(row)
-    return found
+                try:
+                    if is_over(atlas, row, now):
+                        found[whose(ns)].append(row)
+                except Exception as exc:
+                    wrong[called(row)] = exc
+    for chat in chats:
+        try:
+            if has_ended(atlas, chat, now):
+                found[name_on(atlas, chat)].append(chat)
+        except Exception as exc:
+            wrong[called(chat)] = exc
+    return found, wrong
 
 
-def old_chats(atlas: CompiledStateGraph, now: datetime) -> Things:
-    """One save that can't be read ends this look, and `Copy.sweep` tells a person."""
-    found = defaultdict(list)
-    saves = atlas.checkpointer.list(None)
-    for chat in {save.config["configurable"]["thread_id"] for save in saves}:
-        if has_ended(atlas, chat, now):
-            saved = atlas.get_state({"configurable": {"thread_id": chat}})
-            found[owner(saved) or ""].append(chat)
-    return found
+def called(thing: Item | str) -> str:
+    if isinstance(thing, str):
+        return f"conversation {thing}"
+    return f"{'/'.join(thing.namespace)}: {thing.key}"
+
+
+def by_kind(things: Iterable[Item | str]) -> dict[str, int]:
+    names = ["conversation" if isinstance(t, str) else kind(t.namespace) for t in things]
+    return dict(sorted(Counter(names).items()))
+
+
+def is_kept(store: BaseStore, customer_id: str) -> bool:
+    return is_revoked(store, customer_id) or on_hold(store, customer_id)
 
 
 def take_out(
     atlas: CompiledStateGraph, customer_id: str, things: list[Item | str], now: datetime
-) -> list[Exception]:
+) -> Wrong:
     """Look at each once more, and delete it. The caller holds all of her places. One
     that can't be deleted doesn't keep the others."""
-    store, errors = atlas.store, []
-    if is_revoked(store, customer_id) or is_set_aside(store, customer_id):
-        return []
+    store, gone, wrong = atlas.store, [], {}
+    if not may_clean(store) or is_kept(store, customer_id):
+        return {}
     for thing in things:
         try:
             if isinstance(thing, str):
                 if has_ended(atlas, thing, now):
                     end_conversation(atlas, customer_id, thing)
+                    gone.append(thing)
             else:
                 row = store.get(thing.namespace, thing.key)
-                if row and is_over(row, now):
+                if row and is_over(atlas, row, now):
                     store.delete(row.namespace, row.key)
+                    gone.append(row)
         except Exception as exc:
-            errors.append(exc)
-    return errors
+            wrong[called(thing)] = exc
+    if gone:
+        counts = by_kind(gone)
+        write_line(store, customer_id or None, "cleaned", "the clock", deleted=counts)
+    return wrong
 
 
 def end_conversation(atlas: CompiledStateGraph, customer_id: str, chat: str) -> None:
     """Its list of changes first: if this is cut off, the conversation brings us back."""
     for row in _own_items(atlas.store, ("customer", customer_id or "unknown", "changes")):
-        if row.value["thread"] == chat:
+        if row.value.get("thread") == chat:
             atlas.store.delete(row.namespace, row.key)
     atlas.checkpointer.delete_thread(chat)
     LIVE.pop(chat, None)
@@ -137,21 +222,55 @@ def end_conversation(atlas: CompiledStateGraph, customer_id: str, chat: str) -> 
 
 def without_an_end(store: BaseStore) -> list[str]:
     """Kinds of things that are kept, and nobody has said for how long."""
-    kept = _every(lambda n: store.list_namespaces(max_depth=3, limit=1000, offset=n))
-    return sorted({kind(ns) for ns in kept} - set(ENDS))
+    names = set()
+    for ns in _every(lambda n: store.list_namespaces(limit=1000, offset=n)):
+        if kind(ns) not in ENDS:
+            names.add(kind(ns))
+        elif kind(ns) == "profile":
+            keys = {row.key for row in _own_items(store, ns)} - set(KEEP_FOR) - FOR_GOOD
+            names |= {f"the note {key!r}" for key in keys}
+    return sorted(names)
 
 
-# --- Not now: somebody may need this ---------------------------------------------
+# --- May it clean? A lead's yes ------------------------------------------------------
 
 
-def is_set_aside(store: BaseStore, customer_id: str) -> bool:
-    return bool(customer_id) and store.get(("set_aside",), customer_id) is not None
+def the_days() -> dict[str, int | str]:
+    return ENDS | {f"profile/{key}": limit.days for key, limit in KEEP_FOR.items()}
 
 
-def set_aside(store: BaseStore, customer_id: str) -> None:
-    """Nothing of hers ends until somebody takes this back."""
-    store.put(("set_aside",), customer_id, {}, index=False)
+def allow(store: BaseStore) -> None:
+    store.put(("cleaning",), "allowed", {"days": the_days()}, index=False)
 
 
-def take_back(store: BaseStore, customer_id: str) -> None:
-    store.delete(("set_aside",), customer_id)
+def disallow(store: BaseStore) -> None:
+    store.delete(("cleaning",), "allowed")
+
+
+def may_clean(store: BaseStore) -> bool:
+    """A yes to 90 days isn't a yes to 9."""
+    row = store.get(("cleaning",), "allowed")
+    return row is not None and row.value["days"] == the_days()
+
+
+# --- Not now: somebody needs this ----------------------------------------------------
+
+
+def on_hold(store: BaseStore, customer_id: str) -> bool:
+    return bool(customer_id) and store.get(("hold",), customer_id) is not None
+
+
+def hold(store: BaseStore, customer_id: str, look_again: date) -> None:
+    """Nothing of hers is deleted until a person ends it. The caller has all of her
+    places, so no deletion is halfway through."""
+    row = {"look_again": look_again.isoformat()}
+    store.put(("hold",), customer_id, row, index=False)
+
+
+def end_hold(store: BaseStore, customer_id: str) -> None:
+    store.delete(("hold",), customer_id)
+
+
+def holds(store: BaseStore) -> dict[str, date]:
+    rows = _own_items(store, ("hold",))
+    return {row.key: date.fromisoformat(row.value["look_again"]) for row in rows}

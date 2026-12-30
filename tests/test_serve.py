@@ -649,7 +649,7 @@ def test_a_conversation_that_cant_be_read_is_told_to_a_person(pool, monkeypatch)
     job = atlas.store.search(("customer", ME, "to_read"))[0]
     assert Tries(atlas.store)[job.value["id"]] == 3
     here.daily()
-    assert sent[0].endswith(f"Couldn't be read for notes: {chat}.")
+    assert f"Couldn't be read for notes: {chat}." in sent[0].splitlines()
 
 
 def test_the_judge_runs_only_when_there_are_traces(pool, monkeypatch):

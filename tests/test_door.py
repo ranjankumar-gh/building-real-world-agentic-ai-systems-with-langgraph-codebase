@@ -776,7 +776,7 @@ def test_nothing_of_hers_is_left_and_all_of_his_is(door, saves):
     assert {ns for ns in left if "C-7" in ns} == {audit_ns("C-7")}
     assert len(report.threads_deleted) == 1
     events = [r.get("event", r.get("tool")) for r in lines(here.store, "C-7")]
-    assert events == ["lookup_ticket", "erasure began", "erased"]
+    assert events == ["lookup_ticket", "asked to be forgotten", "erased"]
     assert here.forget(LEAD, "C-7").items_deleted == 0  # once more does no harm
 
 
@@ -921,7 +921,7 @@ def test_one_that_cant_be_deleted_doesnt_keep_the_others_and_it_can_run_again(do
         here.forget(LEAD, "C-7")
     assert len(asked) == 4
     assert serve.conversations(here.copy.atlas, "C-7")[0] == asked[:1]
-    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "erasure began"
+    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "asked to be forgotten"
     assert places_with(saves, "Ada Smith") != []
     monkeypatch.setattr(PostgresSaver, "delete_thread", real)
     here.forget(LEAD, "C-7")
@@ -937,7 +937,7 @@ def test_a_broken_save_of_somebody_else_doesnt_keep_hers(door, saves):
     with pytest.raises(ValueError, match="invalid type"):
         here.forget(LEAD, "C-7")
     assert places_with(saves, "Ada", "Elm Street") == []
-    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "erasure began"
+    assert [r.get("event") for r in lines(here.store, "C-7")][-1] == "asked to be forgotten"
 
 
 def test_somebody_with_nothing_to_erase(door):
