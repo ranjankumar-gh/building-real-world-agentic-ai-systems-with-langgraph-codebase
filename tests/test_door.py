@@ -653,12 +653,13 @@ def test_the_database_can_refuse_to_change_the_daybook(door, saves):
     """scripts/lock_daybook.sql, for whoever has only the program's password."""
     here = door("Hello.", "Hello.")
     lock = Path(__file__).parents[1] / "scripts" / "lock_daybook.sql"
+    app = f"atlas_test_{os.getpid()}"  # roles belong to the whole server: not yours
     here.stop(AGENT, "C-7")
     with psycopg.connect(DSN, autocommit=True) as owner_of_the_table:
-        owner_of_the_table.execute("DROP ROLE IF EXISTS atlas_app")
-        owner_of_the_table.execute("CREATE ROLE atlas_app LOGIN")
-        owner_of_the_table.execute(lock.read_text(encoding="utf-8"))
-        owner_of_the_table.execute("SET ROLE atlas_app")
+        owner_of_the_table.execute(f"CREATE ROLE {app} LOGIN")
+        script = lock.read_text(encoding="utf-8").replace("atlas_app", app)
+        owner_of_the_table.execute(script)
+        owner_of_the_table.execute(f"SET ROLE {app}")
         owner_of_the_table.execute("SELECT 1 FROM store")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             owner_of_the_table.execute("TRUNCATE store CASCADE")
@@ -681,10 +682,10 @@ def test_the_database_can_refuse_to_change_the_daybook(door, saves):
         here.store.delete(first.namespace, first.key)
     end(here, ADA, here.message(ADA, "Hi"))
     here.forget(LEAD, "C-7")  # and an erasure doesn't need to touch it
-    as_atlas = {**KEEP, "options": "-c role=atlas_app"}  # and it needs no more rights
+    as_atlas = {**KEEP, "options": f"-c role={app}"}  # and it needs no more rights
     with ConnectionPool(DSN, kwargs=as_atlas, max_size=5, open=True) as pool:
         with pool.connection() as db:
-            assert db.execute("SELECT current_user AS u").fetchone()["u"] == "atlas_app"
+            assert db.execute("SELECT current_user AS u").fetchone()["u"] == app
         kept = {"checkpointer": PostgresSaver(pool), "store": PostgresStore(pool)}
         less = Door(
             Copy(here.copy.atlas.copy(update=kept), here.copy.claims, str),
@@ -697,8 +698,8 @@ def test_the_database_can_refuse_to_change_the_daybook(door, saves):
     with saves.connection() as db:
         db.execute("DROP TRIGGER daybook ON store")
         db.execute("DROP TRIGGER daybook_whole ON store")
-        db.execute("DROP OWNED BY atlas_app")
-        db.execute("DROP ROLE atlas_app")
+        db.execute(f"DROP OWNED BY {app}")
+        db.execute(f"DROP ROLE {app}")
 
 
 # --- "Please forget me" ----------------------------------------------------------------
