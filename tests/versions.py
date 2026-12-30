@@ -22,6 +22,7 @@ def renamed(atlas: Any, keep_old: bool = False) -> Any:
     b.nodes[NEW_GATE] = b.nodes[GATE] if keep_old else b.nodes.pop(GATE)
     for branch in b.branches["triage"].values():
         branch.ends["refund"] = NEW_GATE
+    b.nodes["refund"].ends = ("escalate", NEW_GATE)  # it can send an old yes back there
     return compiled(atlas, b)
 
 
