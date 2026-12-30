@@ -1,451 +1,421 @@
-"""Chapter 27, "Capstone" - atlas/sla_watch.py, the SLA Watch vertical.
+"""Chapter 27, "Capstone" - SLA Watch: a word to customers who have waited too long.
 
-See "Building SLA Watch by reuse, not rebuild". SLA Watch is a new small
-vertical, proactive monitoring rather than a refund-flow variant, built from
-infrastructure this book already shipped: Chapter 7's narrow `@tool`
-discipline (`atlas/tools.py`'s `list_at_risk_tickets`/`send_checkin`),
-Chapter 9's checkpointer (a pending approval can sit suspended for hours),
-Chapter 11's raw `interrupt()` primitive (the hand-written-node path, not
-`HumanInTheLoopMiddleware`, whose `edited_action` schema is scoped to one
-tool call's arguments), Chapter 13's `BaseStore` reached through
-`runtime.store`, and Chapter 23's served approver and append-only audit rows.
+Once an hour, it looks for customers who have waited longer than a day, and asks a lead
+for each of them: may I write to her? After a yes, one fixed message goes out. There's
+no model in it, and nothing in it chooses its own next step, so it isn't an agent.
 
-`SLAWatchState` has three channels and no reducer beyond Chapter 5's default
-last-value channel: `at_risk` (scan_tickets' output), `drafts`
-(draft_checkins' output) and `decisions` (approval_gate's checked decision
-per draft).
+`Watch` is Atlas's own `Copy` (Chapter 22) with one more job on its clock, and
+`WatchDoor` is Atlas's `Door` (Chapter 23) with two more ways in. What's reused: the
+claim, the clock and its three tries, the daily report, the login, the daybook, the stop,
+her wishes (Chapter 13), `forget`, and the cleaning (Chapter 24). What's new:
 
-`flagged_ns` is a new namespace on the same store. "Has this ticket already
-been flagged" is a new fact, not a new persistence layer. The flag is a
-claim taken at draft time: it names the thread that holds it and when it
-was taken, and it lapses after `CLAIM_TTL`, so a run that dies, is
-cancelled, or is never resumed cannot keep a ticket out of every later
-scan. Anything short of a send releases it, and a run releases only its
-own claim.
+- a graph with two steps, `ask` and `write`. It keeps the question and the answer. Its
+  saves are in a schema of their own, because Atlas's clock would take every conversation
+  in its tables for one of Atlas's, carry it on, and delete it;
+- the table `check_ins`, one row for each question. The database allows one open row for
+  a customer, and `tried` can be set only once, right before the message goes out.
 
-`compose_checkin` is a short, deterministic template, not a model call:
-SLA Watch never needs a model to say why a ticket is being checked on, so it
-has no model cost to budget.
+So a message is tried once, whoever asks twice: two answers at the same moment, a clock
+that carries on what a dead program left, or an old save that's run again. The price is
+that a program that dies in the middle leaves a message about which nobody knows. The
+daily report names it. Look in the mail service, and then call `settle`.
 
-The gate fails closed. The resume must carry one decision per draft, each
-`{"type": "approve" | "edit" | "reject", "ticket_id": str,
-"edited_message": str}`, where `ticket_id` echoes the draft the reviewer was
-shown. An unknown type, a missing decision, a resume of the wrong length, a
-decision that echoes another ticket, or an edited message that fails
-`checkin_refusal` becomes a "refused" decision. On the served build the
-approver is the authenticated identity (`atlas/graph.py`'s
-`served_approver`), so only `APPROVER_ROLES` may approve a check-in, the
-same roles that approve a refund. Every checked decision, refusals
-included, is appended to the customer's audit namespace with
-`atlas/audit.py`'s `record_approval` (event "checkin"), and the decision in
-state carries that row's key.
+Right before the message, `why_not` looks again: has somebody stopped Atlas for her, does
+she want no email, has anything on the tickets changed since the lead saw them? If one of
+these can't be read, nothing is sent, and the clock tries again until the yes is a day
+old. A question goes when its facts change, or after three days, and the next look asks
+anew if she's still waiting. An answer that isn't True or False leaves it open.
 
-`send_checkins` does not trust the decisions in state. State is writable
-from outside a run (the threads state API, or a write made `as_node` the
-gate), so a decision there proves nothing about who approved it. The send
-reads the gate's own row, as Chapter 23's refund does, and sends only when
-the row is a check-in approval on this thread, for this ticket and
-customer, for exactly this message (by its SHA-256), signed on the served
-build by the approver resuming the run, and only when no "checkin_send"
-row already records a send for the ticket. Each
-attempted send is a "checkin_send" row: sent, replayed, or why not.
+What this doesn't do:
 
-A scan that finds nothing at risk ends there (Chapter 6's routing): no
-empty approval request every hour.
+- If you put back a backup, a message that went out after it can go out again. Its name
+  starts over, too, so the mail service won't help. Before you start any copy, call
+  `Door.stop`, and compare the open questions with what the mail service has sent.
+- The mail service, or the mail itself, can deliver one message twice.
+- In the moment between the last look and the message, a ticket can still be closed.
+- A day is 24 hours, on Sundays too, and all of this is in UTC. What "waits for us" means
+  is up to your ticket system (`atlas/desk.py`).
+- Customers whom it may not write to are in the daily report, and need a person.
+- After `forget`, she's asked about again if the ticket system still has her waiting.
+- The clock and the daily report are Atlas's. If its last copy is down, nobody hears
+  about it from here. A report that doesn't come is the sign.
 
-`build_sla_watch_graph` compiles the in-process graph on `InMemorySaver`
-plus `InMemoryStore`, so the tests drive a real interrupt/resume cycle.
-`build_served_sla_watch` compiles the same topology with neither, for
-`langgraph.json`: the Agent Server supplies both, and `langgraph dev`
-refuses a graph that brings its own. Both are compiled with
-`name="sla-watch"`, which names the root run of every scan in the trace
-(Chapter 20); without it a run traces as `LangGraph`. `atlas/auth.py` lets
-only an approver start an sla-watch run or cron."""
+Run `set_up` once for each release, like the other tables. If you change a step's name,
+a question that waits for the old one is asked again.
+"""
 
-import hashlib
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, TypedDict
+import logging
+from collections import defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, TypedDict
 
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.pregel import Pregel
-from langgraph.runtime import Runtime
-from langgraph.store.base import BaseStore
-from langgraph.store.memory import InMemoryStore
-from langgraph.types import interrupt
+import psycopg
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
-from atlas.audit import audit_ns, record_approval
-from atlas.auth import role_of
-from atlas.graph import served_approver
-from atlas.security import APPROVER_ROLES
-from atlas.tools import list_at_risk_tickets, send_checkin
+from atlas import ends
+from atlas.audit import EVERYBODY, write_line
+from atlas.containment import is_revoked, revocation_ns
+from atlas.desk import Desk, Waiting
+from atlas.door import LEAD, Door
+from atlas.erasure import ErasureReport
+from atlas.live import Busy
+from atlas.memory import ASK_FIRST, NEVER, load_wishes, profile_ns
+from atlas.serve import DAY, HOUR, Copy, on, open_copy
 
-MAX_CHECKIN_CHARS = 600
-CLAIM_TTL = timedelta(hours=24)
+log = logging.getLogger(__name__)
 
+LATE = DAY  # ask about a customer who has waited longer than this
+QUIET = 7 * DAY  # after a message or a no, leave her and the lead alone for so long
+QUESTION, YES = 3 * DAY, DAY  # how long a question is good for, and a yes
+AT_MOST = 20  # open questions, so that somebody reads them
 
-class SLAWatchState(TypedDict):
-    at_risk: list[dict]     # tickets past the threshold, from scan_tickets
-    drafts: list[dict]      # {"ticket_id", "customer_id", "message"}, one per ticket
-    decisions: list[dict]   # the checked decision per draft, from approval_gate
+SCHEMA = "sla_watch"
+TABLE = """
+CREATE TABLE IF NOT EXISTS sla_watch.check_ins (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    customer text NOT NULL,
+    tickets jsonb NOT NULL,  -- as the lead sees them
+    asked float8 NOT NULL,   -- all times are in seconds since 1970, by `Copy.now`
+    tried float8,            -- set once, right before the message goes out
+    came_of text, ended float8);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open
+    ON sla_watch.check_ins (customer) WHERE came_of IS NULL"""
 
 
-def flagged_ns() -> tuple:
-    return ("sla_watch", "flagged")
+class CheckIn(TypedDict, total=False):
+    id: int
+    customer: str
+    tickets: list[Waiting]
+    said: dict[str, Any]  # yes, by, at, and why if the clock said no
 
 
-def thread_of(runtime: Runtime) -> str:
-    """The thread this run is on ("" when a test hands a bare Runtime)."""
-    info = runtime.execution_info
-    return (info.thread_id if info else None) or ""
+def text(tickets: list[Waiting]) -> str:
+    """The whole message. It's true whenever it goes out, and it promises nothing."""
+    which = ", ".join(ticket["id"] for ticket in tickets)
+    sorry = "We're sorry that it's taking so long."
+    return f"Hello. We still owe you an answer on {which}. {sorry}"
 
 
-def compose_checkin(ticket: dict) -> str:
-    """Draft a short, neutral check-in for one at-risk ticket. A template,
-    not a model call: SLA Watch has nothing to explain that needs one."""
-    return (
-        f"Hi, we're still working on ticket {ticket['ticket_id']} and wanted "
-        "to check in - thank you for your patience. We'll follow up again soon."
-    )
+def named(number: int) -> str:
+    return f"check-in-{number}"
 
 
-def claim_holds(claim: dict | None, now: datetime) -> bool:
-    """Whether a flag still keeps its ticket out of the scan. A send holds
-    for good; a draft's claim only until CLAIM_TTL has passed."""
-    if not claim:
-        return False
-    if claim.get("status") == "sent":
-        return True
-    try:
-        claimed_at = datetime.fromisoformat(claim["claimed_at"])
-    except (KeyError, TypeError, ValueError):
-        return False  # no owner time: it suppresses nothing
-    return claim.get("status") == "drafted" and now - claimed_at < CLAIM_TTL
+class Watch(Copy):
+    def __init__(
+        self,
+        copy: Copy,
+        desk: Desk,
+        saver: BaseCheckpointSaver,
+        send: Callable[[str], Any] | None = None,
+    ) -> None:
+        super().__init__(copy.atlas, copy.claims, send or copy.send)
+        self.desk, self.store = desk, copy.atlas.store
+        graph = StateGraph(CheckIn)
+        graph.add_node("ask", self.ask)
+        graph.add_node("write", self.write)
+        graph.add_edge(START, "ask")
+        graph.add_edge("ask", "write")
+        self.graph = graph.compile(checkpointer=saver)
 
+    def sql(self, ask: str, *values: Any) -> list[dict]:
+        """One statement, saved before anything else happens."""
+        with self.claims.connection() as db, db.cursor(row_factory=dict_row) as rows:
+            rows.execute(ask, values)
+            return rows.fetchall() if rows.description else []
 
-def scan_tickets(state: SLAWatchState, runtime: Runtime) -> dict:
-    candidates = list_at_risk_tickets.invoke({"threshold_hours": 24})
-    now = datetime.now(UTC)
-    unflagged = []
-    for ticket in candidates:
-        flag = runtime.store.get(flagged_ns(), ticket["ticket_id"])
-        if not claim_holds(flag.value if flag else None, now):   # <1>
-            unflagged.append(ticket)
-    return {"at_risk": unflagged}
+    @contextmanager
+    def only_one(self, customer: str) -> Iterator[bool]:
+        """One program at a time for each customer."""
+        with self.claim() as take:
+            yield take(f"check-in:{customer}")
 
+    # --- The two steps -----------------------------------------------------------
 
-def anything_at_risk(state: SLAWatchState) -> Literal["draft_checkins", "__end__"]:
-    return "draft_checkins" if state["at_risk"] else END   # <2>
+    def ask(self, job: CheckIn) -> dict:
+        asked = {"write": text(job["tickets"]), "to": job["customer"]}
+        return {"said": interrupt({**asked, "tickets": job["tickets"]})}
 
-
-def draft_checkins(state: SLAWatchState, runtime: Runtime) -> dict:
-    """Draft a check-in per at-risk ticket, and claim the ticket as we go.
-
-    The flag is written here, not after sending. An approval gate can sit
-    for hours (Chapter 11) and the scan runs hourly, so flagging only on
-    send would leave a parked ticket unflagged and the next scan would draft
-    it again. The flag is a claim for the duration of the decision."""
-    drafts = [
-        {
-            "ticket_id": t["ticket_id"],
-            "customer_id": t.get("customer_id"),
-            "message": compose_checkin(t),
-        }
-        for t in state["at_risk"]
-    ]
-    claim = {
-        "status": "drafted",
-        "thread_id": thread_of(runtime),
-        "claimed_at": datetime.now(UTC).isoformat(),
-    }
-    for draft in drafts:
-        flag = runtime.store.get(flagged_ns(), draft["ticket_id"])
-        if flag is None or flag.value.get("status") != "sent":   # <3>
-            runtime.store.put(flagged_ns(), draft["ticket_id"], claim)
-    return {"drafts": drafts}
-
-
-def release_claim(runtime: Runtime, ticket_id: str) -> None:
-    """Drop this run's own draft claim. Another thread's claim, or a sent
-    flag, is not this run's to release."""
-    flag = runtime.store.get(flagged_ns(), ticket_id)
-    if flag and flag.value.get("status") == "drafted" and (
-        flag.value.get("thread_id") == thread_of(runtime)
-    ):
-        runtime.store.delete(flagged_ns(), ticket_id)
-
-
-# 1. Checking `runtime.store.get(flagged_ns(), ...)` before adding a ticket
-#    to this run's batch is Chapter 13's memory horizon, applied to a new
-#    fact: "has this ticket already been flagged" must outlive a single run.
-#    A draft's claim lapses after CLAIM_TTL, so a dead or abandoned run
-#    delays a ticket's check-in by a day at most.
-# 2. With nothing at risk the run ends here, rather than pausing with an
-#    empty approval request every hour.
-# 3. The claim names its thread and its time, so `release_claim` touches
-#    only its own and `claim_holds` can tell a live claim from a stale one.
-#    A run that scanned before another run sent never claims over the
-#    "sent" flag, so its reject cannot release the record of that send.
-
-
-def checkin_refusal(ticket_id: str, message: Any) -> str | None:
-    """Why an edited check-in may not go out, or None. The draft is a fixed
-    template; an edit is the only text a human wrote, so it is checked."""
-    if not isinstance(message, str) or not message.strip():
-        return "refused: the edited message is empty"
-    if len(message) > MAX_CHECKIN_CHARS:
-        return f"refused: the edited message is over {MAX_CHECKIN_CHARS} characters"
-    if ticket_id not in message:
-        return f"refused: the edited message does not name {ticket_id}"
-    return None
-
-
-def checked_decision(draft: dict, decision: Any) -> dict:
-    """One draft's decision, validated: the message to send, or why not."""
-    if not isinstance(decision, dict):
-        return {"type": "refused", "reason": "refused: no decision for this draft"}
-    by = decision.get("by")  # in process: Chapter 11's unverified `by`
-    if decision.get("ticket_id") != draft["ticket_id"]:   # <1>
-        refusal = f"refused: the decision does not echo {draft['ticket_id']}"
-        return {"type": "refused", "reason": refusal, "by": by}
-    kind = decision.get("type")
-    if kind == "approve":
-        return {"type": "approve", "message": draft["message"], "by": by}
-    if kind == "edit":
-        message = decision.get("edited_message")
-        refusal = checkin_refusal(draft["ticket_id"], message)   # <2>
-        if refusal is None:
-            return {"type": "edit", "message": message, "by": by}
-        return {"type": "refused", "reason": refusal, "by": by}
-    if kind == "reject":
-        return {"type": "reject", "by": by}
-    refusal = f"refused: unknown decision {kind!r}"   # <3>
-    return {"type": "refused", "reason": refusal, "by": by}
-
-
-def per_draft(resume: Any, n_drafts: int) -> list[Any]:
-    """The resume as one decision per draft, or None for every draft when
-    it is not a list of exactly that many: a short or shifted list could
-    pair an approval with the wrong ticket."""
-    if isinstance(resume, list) and len(resume) == n_drafts:
-        return resume
-    return [None] * n_drafts   # <4>
-
-
-# 1. The decision names the ticket the reviewer was shown. On resume the
-#    gate re-runs against the drafts in state NOW; if they changed while
-#    the run was paused, the echo no longer matches and nothing binds.
-# 2. An edit is the only text a human wrote, so it is re-validated.
-# 3. Only the three known types do anything; a typo is refused.
-# 4. A missing decision is refused rather than left to strand its ticket.
-
-
-def message_digest(message: Any) -> str | None:
-    """SHA-256 of the exact text a decision would send."""
-    if not isinstance(message, str):
-        return None
-    return hashlib.sha256(message.encode("utf-8")).hexdigest()
-
-
-def checkin_key(ticket_id: str, message: str) -> str:
-    """One logical check-in: this ticket, this exact text (Chapter 10)."""
-    return f"checkin:{ticket_id}:{message_digest(message)[:16]}"
-
-
-def make_checkin_gate(served: bool) -> Callable[[SLAWatchState, Runtime], dict]:
-    """Chapter 11's interrupt, with Chapter 23's approver and audit row."""
-
-    def approval_gate(state: SLAWatchState, runtime: Runtime) -> dict:
-        drafts = state["drafts"]
-        resume = interrupt({"action": "sla_checkins", "drafts": drafts})
-        by, refusal = served_approver(runtime) if served else (None, None)  # <1>
-        if refusal and by:  # proved, but not an approver
-            refusal = f"refused: {by} may not approve check-ins"
-        decisions = []
-        for draft, decision in zip(drafts, per_draft(resume, len(drafts))):
-            checked = checked_decision(draft, decision)
-            if served:
-                checked = {**checked, "by": by}
-            if refusal is not None:
-                checked = {"type": "refused", "reason": refusal, "by": by}
-            key = record_checkin(runtime, draft, checked)  # <2>
-            decisions.append({**checked, "audit_key": key})
-        return {"decisions": decisions}
-
-    return approval_gate
-
-
-def record_checkin(runtime: Runtime, draft: dict, checked: dict) -> str | None:
-    """Append one checked decision to the customer's audit namespace and
-    return the row's key (None when the graph has no store)."""
-    if runtime.store is None:
-        return None
-    info = runtime.execution_info
-    user = runtime.server_info.user if runtime.server_info else None
-    message = checked.get("message")
-    sends = checked["type"] in ("approve", "edit")
-    return record_approval(
-        runtime.store,
-        draft.get("customer_id"),
-        thread_of(runtime),
-        info.checkpoint_id if info else "",
-        {
-            "decision": checked["type"],
-            "ticket_id": draft["ticket_id"],
-            "customer_id": draft.get("customer_id"),
-            "message": message,
-            "message_sha256": message_digest(message) if sends else None,
-            "key": checkin_key(draft["ticket_id"], message) if sends else None,
-            "refused": checked.get("reason"),
-            "by": checked.get("by"),
-            "role": role_of(user),
-            "at": datetime.now(UTC).isoformat(),
-        },
-        event="checkin",
-    )
-
-
-approval_gate = make_checkin_gate(served=False)
-
-
-def checkin_on_record(
-    store: BaseStore, customer_id: str | None, key: str | None
-) -> dict | None:
-    """The check-in row the gate wrote under `key`, or None."""
-    if not key:
-        return None
-    item = store.get(audit_ns(customer_id or "unknown"), key)
-    if item is None or item.value.get("event") != "checkin":
-        return None
-    return item.value
-
-
-def send_refusal(
-    row: dict | None, draft: dict, decision: dict, thread_id: str
-) -> str | None:
-    """Why the gate's row does not authorize sending this draft, or None."""
-    message = decision.get("message")
-    if row is None or row.get("thread") != thread_id:
-        return "refused: no check-in approval on record"
-    if row.get("decision") not in ("approve", "edit") or row.get("refused"):
-        return "refused: the check-in on record was not approved"
-    if (row.get("ticket_id"), row.get("customer_id")) != (
-        draft["ticket_id"],
-        draft.get("customer_id"),
-    ):
-        return "refused: the approval is for a different ticket"
-    if row.get("message_sha256") != message_digest(message):
-        return "refused: the message is not the one approved"
-    return None
-
-
-def make_send_checkins(served: bool) -> Callable[[SLAWatchState, Runtime], dict]:
-    """Send what the gate's own audit rows approve, and nothing else."""
-
-    def send_checkins(state: SLAWatchState, runtime: Runtime) -> dict:
-        thread_id = thread_of(runtime)
-        identity, refusal = served_approver(runtime) if served else (None, None)
-        if refusal and identity:
-            refusal = f"refused: {identity} may not send check-ins"
-        for draft, decision in zip(state["drafts"], state["decisions"]):
-            if decision.get("type") not in ("approve", "edit"):
-                release_claim(runtime, draft["ticket_id"])   # <1>
-                continue
-            key = decision.get("audit_key")
-            row = checkin_on_record(runtime.store, draft.get("customer_id"), key)
-            why = refusal or send_refusal(row, draft, decision, thread_id)  # <2>
-            if why is None and served and (
-                row.get("role") not in APPROVER_ROLES or row.get("by") != identity
-            ):
-                why = "refused: the approval on record is not this approver's"
-            outcome = why or deliver(runtime, draft, row, key)   # <3>
-            if why is not None:
-                release_claim(runtime, draft["ticket_id"])
-            record_approval(
-                runtime.store,
-                draft.get("customer_id"),
-                thread_id,
-                runtime.execution_info.checkpoint_id if runtime.execution_info else "",
-                {
-                    "ticket_id": draft["ticket_id"],
-                    "customer_id": draft.get("customer_id"),
-                    "approval_key": key,
-                    "outcome": outcome,
-                    "by": identity if served else (row or {}).get("by"),
-                    "at": datetime.now(UTC).isoformat(),
-                },
-                event="checkin_send",
-            )
+    def write(self, job: CheckIn) -> dict:
+        number, said = job["id"], job["said"]
+        if self.row(number).get("tried"):  # somebody tried before, so nobody knows
+            return {}
+        if not said["yes"]:
+            why = said.get("why", "no")
+        elif self.too_old(job["customer"], said["at"]):
+            why = "too late"
+        else:
+            why = self.why_not(job)
+        if why is None:
+            if not self.only_try(number):  # two at once, and the other one was first
+                return {}
+            try:
+                self.desk.write(named(number), job["customer"], text(job["tickets"]))
+            except Exception:  # it may be on its way all the same
+                log.exception("nobody knows whether %s went out", named(number))
+                return {}
+        self.end(number, why or "sent", said["by"])
         return {}
 
-    return send_checkins
+    def only_try(self, number: int) -> bool:
+        mark = """UPDATE sla_watch.check_ins SET tried = %s
+            WHERE id = %s AND tried IS NULL AND came_of IS NULL RETURNING id"""
+        return bool(self.sql(mark, self.now(), number))
+
+    def too_old(self, customer: str, yes: float) -> bool:
+        """A day old, or from before somebody stopped Atlas and let it go on."""
+        subjects = [revocation_ns(who) for who in (EVERYBODY, customer)]
+        marks = [self.store.get(who, "allowed") for who in subjects]
+        since = [mark.updated_at.timestamp() for mark in marks if mark]
+        return self.now() - yes > YES or any(yes <= then for then in since)
+
+    def why_not(self, job: CheckIn) -> str | None:
+        """Why she may not be written to now, whatever the lead has said."""
+        if why := self.keep_away(job["customer"]):
+            return why
+        now = {ticket["id"]: ticket for ticket in self.desk.waiting()}
+        same = all(now.get(ticket["id"]) == ticket for ticket in job["tickets"])
+        return None if same else "changed"
+
+    def keep_away(self, customer: str) -> str | None:
+        if is_revoked(self.store, customer):
+            return "stopped"
+        wish = load_wishes(self.store, customer).get("contact_email", "")
+        if NEVER.search(wish):
+            return "doesn't want email"
+        soft = self.store.get(profile_ns(customer), ASK_FIRST)
+        return "wants to be asked first" if soft else None
+
+    def end(self, number: int, came_of: str, by: str) -> bool:
+        """The first ending counts. The daybook gets numbers, and no words."""
+        done = """UPDATE sla_watch.check_ins SET came_of = %s, ended = %s
+            WHERE id = %s AND came_of IS NULL RETURNING customer"""
+        for row in (rows := self.sql(done, came_of, self.now(), number)):
+            line = {"check_in": number, "came_of": came_of}
+            write_line(self.store, row["customer"], "check-in came to", by, **line)
+        return bool(rows)
+
+    # --- Once an hour ------------------------------------------------------------
+
+    def tick(self) -> None:
+        super().tick()
+        for job in [("check-ins", HOUR, self.look), ("old check-ins", DAY, self.tidy)]:
+            try:
+                if not self.leaving:
+                    self.on_time(*job)
+            except Exception:
+                log.exception("the clock's job %r failed", job[0])
+
+    def look(self) -> None:
+        """Twice is harmless. One bad row doesn't stop the others, and `on_time` tells a
+        person if it fails three times."""
+        late, asked, failed = self.late(), [], []
+        for customer in dict.fromkeys([row["customer"] for row in self.open()] + [*late]):
+            try:
+                with self.only_one(customer) as ours:
+                    if not ours:
+                        continue  # somebody is answering, or another copy is here
+                    self.go_on(customer)
+                    if customer in late and self.may_ask(customer):
+                        asked += self.put(customer, late[customer])
+                        self.go_on(customer)
+            except Exception as why:
+                log.exception("%s's check-in", customer)
+                failed.append(type(why).__name__)
+        if asked:
+            self.send(f"May I write to {', '.join(asked)}? {len(asked)} new questions.")
+        if failed:
+            raise RuntimeError(f"{len(failed)} check-ins failed: {failed}")
+
+    def late(self) -> dict[str, list[Waiting]]:
+        """By customer, all of her late tickets. The longest wait comes first."""
+        since, found = self.now() - LATE, defaultdict(list)
+        for ticket in sorted(self.desk.waiting(), key=lambda t: t["since"]):
+            if ticket["since"] < since:
+                found[ticket["customer"]].append(ticket)
+        return found
+
+    def may_ask(self, customer: str) -> bool:
+        if self.open(customer):
+            return False
+        lately = """SELECT 1 FROM sla_watch.check_ins WHERE customer = %s
+            AND came_of IN ('sent', 'no') AND ended > %s"""
+        quiet = self.sql(lately, customer, self.now() - QUIET)
+        full = len(self.open()) >= AT_MOST
+        return not quiet and not full and self.keep_away(customer) is None
+
+    def put(self, customer: str, tickets: list[Waiting]) -> list[str]:
+        """A new question, unless one is open. The database sees to that."""
+        new = """INSERT INTO sla_watch.check_ins (customer, tickets, asked)
+            VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING customer"""
+        rows = self.sql(new, customer, Jsonb(tickets), self.now())
+        return [row["customer"] for row in rows]
+
+    def go_on(self, customer: str) -> None:
+        """Ask her open question, take it back, or finish what a dead program left."""
+        for row in self.open(customer):
+            job: CheckIn = {key: row[key] for key in ("id", "customer", "tickets")}
+            config = on(named(row["id"]))
+            saved = self.graph.get_state(config)
+            if not saved.created_at:
+                self.graph.invoke(job, config, durability="sync")
+            elif saved.interrupts:
+                old = self.now() - row["asked"] > QUESTION
+                if why := "no answer" if old else self.why_not(job):
+                    self.resume(row["id"], yes=False, by="the clock", why=why)
+            elif saved.next or saved.tasks:
+                self.graph.invoke(None, config, durability="sync")
+            elif not row["tried"]:  # a release has renamed the step that it waited for
+                self.end(row["id"], "lost", "the clock")
+
+    def resume(self, number: int, **said: Any) -> None:
+        said["at"] = self.now()
+        config = on(named(number))
+        self.graph.invoke(Command(resume=said), config, durability="sync")
+
+    # --- What a lead says ----------------------------------------------------------
+
+    def open(self, customer: str | None = None) -> list[dict]:
+        rows = """SELECT * FROM sla_watch.check_ins WHERE came_of IS NULL
+            AND (%s::text IS NULL OR customer = %s) ORDER BY asked, id"""
+        return self.sql(rows, customer, customer)
+
+    def row(self, number: int) -> dict:
+        rows = self.sql("SELECT * FROM sla_watch.check_ins WHERE id = %s", number)
+        return rows[0] if rows else {}
+
+    def answered(self, number: int, yes: bool, by: str) -> str:
+        """The first answer counts. It says what came of it."""
+        with self.only_one(self.row(number).get("customer", "")) as ours:
+            if not ours:
+                raise Busy(named(number))  # try again in a moment
+            if not self.graph.get_state(on(named(number))).interrupts:
+                return "not waiting"
+            try:
+                self.resume(number, yes=yes, by=by)
+            except Exception:  # the yes is saved, and the clock goes on with it
+                log.exception("%s stays where it was", named(number))
+            return self.row(number).get("came_of") or "not done yet, or nobody knows"
+
+    # --- What a person has to hear, and what has to go -----------------------------
+
+    def not_served(self) -> list[str]:
+        """More lines for Atlas's daily report, also on a good day."""
+        return [*super().not_served(), *self.on_my_list()]
+
+    def on_my_list(self) -> list[str]:
+        rows, now = self.open(), self.now()
+        last = self.store.get(("clock",), "check-ins")
+        looked = f"{(now - last.value['done']) / HOUR:.0f} hours ago" if last else "never"
+        open_ = [row for row in rows if not row["tried"]]
+        lines = [f"Check-ins: last look {looked}, {len(open_)} open questions."]
+        if open_:
+            days = (now - open_[0]["asked"]) / DAY
+            lines.append(f"The oldest has waited {days:.0f} days for a lead.")
+        lines += [
+            f"Nobody knows whether {row['customer']} got check-in {row['id']}."
+            for row in rows
+            if row["tried"]
+        ]
+        late, asked = self.late(), {row["customer"] for row in rows}
+        away = {who: why for who in late if (why := self.keep_away(who))}
+        lines += [f"{who} is waiting, and I can't write: {away[who]}." for who in away]
+        if len(rows) >= AT_MOST:
+            lines.append(f"Not asked yet: {len(late.keys() - asked - away.keys())}.")
+        if not ends.may_clean(self.store) and (old := self.old()):
+            lines.append(f"Check-ins past their end, and not deleted: {len(old)}.")
+        return lines
+
+    def old(self) -> list[dict]:
+        rows = "SELECT * FROM sla_watch.check_ins WHERE ended < %s"
+        found = self.sql(rows, self.now() - ends.ENDS["sla_watch"] * DAY)
+        return [row for row in found if not ends.is_kept(self.store, row["customer"])]
+
+    def tidy(self) -> None:
+        """Only once a lead has allowed the cleaning (Chapter 24)."""
+        for row in self.old() if ends.may_clean(self.store) else []:
+            with self.only_one(row["customer"]) as ours:
+                if ours and not ends.is_kept(self.store, row["customer"]):
+                    self.drop(row["id"])
+
+    def drop(self, number: int) -> None:
+        self.graph.checkpointer.delete_thread(named(number))
+        self.sql("DELETE FROM sla_watch.check_ins WHERE id = %s", number)
+
+    def forget(self, customer_id: str) -> ErasureReport:
+        with self.only_one(customer_id) as ours:
+            if not ours:
+                raise Busy(customer_id)
+            report = super().forget(customer_id)  # refuses if she's on hold
+            hers = "SELECT id FROM sla_watch.check_ins WHERE customer = %s"
+            for row in self.sql(hers, customer_id):
+                self.drop(row["id"])
+            return report
 
 
-def deliver(runtime: Runtime, draft: dict, row: dict, approval_key: str) -> str:
-    """Send the approved text once per ticket, and flag the ticket."""
-    store, ticket_id = runtime.store, draft["ticket_id"]
-    sent_before = store.search(
-        audit_ns(draft.get("customer_id") or "unknown"),
-        filter={"event": "checkin_send", "ticket_id": ticket_id, "outcome": "sent"},
-        limit=1,
-    )
-    if sent_before and sent_before[0].value.get("approval_key") != approval_key:
-        return f"refused: {ticket_id} already had a check-in"   # <4>
-    if not sent_before:
-        send_checkin.invoke(
-            {"key": row["key"], "ticket_id": ticket_id, "message": row["message"]}
-        )   # <5>
-    store.put(
-        flagged_ns(),
-        ticket_id,
-        {"status": "sent", "thread_id": thread_of(runtime)},
-    )
-    return "replayed: already sent" if sent_before else "sent"
+class WatchDoor(Door):
+    """Atlas's door, and two more ways in, for a lead."""
+
+    copy: Watch
+
+    def questions(self, token: str) -> list[dict]:
+        self.let_in(token, LEAD)
+        rows = [row for row in self.copy.open() if not row["tried"]]
+        return [{**row, "write": text(row["tickets"])} for row in rows]
+
+    def may_write(self, token: str, number: int, yes: bool) -> str:
+        who = self.let_in(token, LEAD)
+        row = self.copy.row(number)
+        if not row or row["came_of"] or row["tried"]:
+            return "not waiting"
+        if not isinstance(yes, bool):
+            return "unusable"  # the question stays open
+        self.write(row["customer"], "answered", who, check_in=number, yes=yes)
+        return self.copy.answered(number, yes, who.name)
+
+    def settle(self, token: str, number: int, sent: bool) -> bool:
+        """For a message about which nobody knows, after a look in the mail service. If
+        it wasn't sent, the next look asks again."""
+        who, row = self.let_in(token, LEAD), self.copy.row(number)
+        with self.copy.only_one(row.get("customer", "")) as ours:
+            if not ours or not isinstance(sent, bool) or not row.get("tried"):
+                return False
+            return self.copy.end(number, "sent" if sent else "not sent", who.name)
 
 
-send_checkins = make_send_checkins(served=False)
+def set_up(dsn: str, app: str = "atlas_app") -> None:
+    """Once for each release, by the owner of the tables. `app` is the user as whom Atlas
+    connects (`scripts/lock_daybook.sql`). If you make that one later, run this again."""
+    with psycopg.connect(dsn, autocommit=True) as db:
+        db.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+        db.execute(TABLE)
+        with saves(dsn) as saver:
+            saver.setup()
+        if db.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [app]).fetchone():
+            db.execute(f"GRANT USAGE ON SCHEMA {SCHEMA} TO {app}")
+            rights = "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA"
+            db.execute(f"{rights} {SCHEMA} TO {app}")
 
 
-# 1. A reject, an unknown type, a missing decision, a refused edit or a
-#    refused approver: the gate already wrote the row that says so, and
-#    this run's claim is released so the ticket resurfaces.
-# 2. The decision in state is only where to look. A state write made
-#    `as_node="approval_gate"` can put any message there; it cannot put a
-#    row in the audit namespace, which no caller reaches (atlas/auth.py).
-# 3. Every attempted send leaves a "checkin_send" row, a refusal included,
-#    so a forged decision is on record rather than silent.
-# 4. A check-in already went out on this ticket under another approval:
-#    a lapsed claim re-drafted it, or two runs scanned it before either
-#    drafted. The "sent" flag can be overwritten; the append-only
-#    "checkin_send" row cannot, so that row is what decides.
-# 5. The text sent is the row's, and the key carries its hash, so a replay
-#    after a crash collapses onto the send that already went out.
+@contextmanager
+def saves(dsn: str) -> Iterator[PostgresSaver]:
+    """A saver whose tables are in this schema, and not among Atlas's."""
+    keep = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}
+    keep["options"] = f"-c search_path={SCHEMA}"
+    with ConnectionPool(dsn, kwargs=keep, max_size=10) as pool:
+        yield PostgresSaver(pool)
 
 
-def _builder(served: bool) -> StateGraph:
-    builder = StateGraph(SLAWatchState)
-    builder.add_node("scan_tickets", scan_tickets)
-    builder.add_node("draft_checkins", draft_checkins)
-    builder.add_node("approval_gate", make_checkin_gate(served))
-    builder.add_node("send_checkins", make_send_checkins(served))
-    builder.add_edge(START, "scan_tickets")
-    builder.add_conditional_edges("scan_tickets", anything_at_risk)
-    builder.add_edge("draft_checkins", "approval_gate")
-    builder.add_edge("approval_gate", "send_checkins")
-    builder.add_edge("send_checkins", END)
-    return builder
-
-
-def build_sla_watch_graph(store: BaseStore | None = None) -> Pregel:
-    """The in-process graph, on Chapters 9 and 13's dev/test defaults."""
-    return _builder(served=False).compile(
-        checkpointer=InMemorySaver(),
-        store=store or InMemoryStore(),
-        name="sla-watch",
-    )
-
-
-def build_served_sla_watch() -> Pregel:
-    """For the Agent Server: no checkpointer and no store of its own."""
-    return _builder(served=True).compile(name="sla-watch")
+@contextmanager
+def open_watch(
+    dsn: str, desk: Desk, send: Callable[[str], Any] = log.warning, runs: int = 20
+) -> Iterator[Watch]:
+    """In place of `open_copy`: the finished Atlas, with SLA Watch on its clock."""
+    with open_copy(dsn, runs) as copy, saves(dsn) as saver:
+        yield Watch(copy, desk, saver, send)

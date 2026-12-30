@@ -18,7 +18,6 @@ from atlas.deploy import schedule as schedule_module
 from atlas.deploy.schedule import (
     notify_on_research_complete,
     schedule_quality_monitor,
-    schedule_sla_watch,
 )
 
 requires_live_agent_server = pytest.mark.skipif(
@@ -145,69 +144,6 @@ def test_the_cron_and_webhook_inputs_fit_the_graphs_they_target(monkeypatch):
 
     assert seen == [0.05]
     assert [f["source"] for f in out["findings"]] == ["web"]
-
-
-def test_schedule_sla_watch_targets_the_sla_watch_assistant_hourly(monkeypatch):
-    """Kept, unlike the monitor's cron: a stateless cron run is otherwise
-    temporary (no checkpointer, thread deleted when the run ends), which
-    would throw away every approval SLA Watch pauses for."""
-    fake = _FakeClient("http://localhost:8123")
-    monkeypatch.setattr(schedule_module, "get_client", lambda url: fake)
-
-    result = asyncio.run(schedule_sla_watch())
-
-    assert result == {"cron_id": "cron-1"}
-    assert fake.crons.calls == [
-        {
-            "assistant_id": "sla-watch",
-            "schedule": "0 * * * *",
-            "input": {},
-            "on_run_completed": "keep",
-        }
-    ]
-
-
-def test_the_sla_watch_cron_input_runs_on_the_served_graph():
-    """The cron's `{}` is a valid input for the graph `sla-watch` serves."""
-    from langgraph.checkpoint.memory import InMemorySaver
-    from langgraph.store.memory import InMemoryStore
-
-    from atlas.deploy.server import sla_watch
-    from atlas.tools import _SLA_TICKETS
-
-    graph = sla_watch.copy(
-        update={"checkpointer": InMemorySaver(), "store": InMemoryStore()}
-    )
-    sent_before = len(_SLA_TICKETS.sent)
-    out = graph.invoke({}, {"configurable": {"thread_id": "cron-input"}})
-
-    assert out["__interrupt__"][0].value["drafts"][0]["ticket_id"] == "T-2001"
-    assert len(_SLA_TICKETS.sent) == sent_before  # paused: nothing sent yet
-
-
-def test_the_pinned_sdk_accepts_on_run_completed():
-    import inspect
-
-    from langgraph_sdk.client import CronClient
-
-    assert "on_run_completed" in inspect.signature(CronClient.create).parameters
-
-
-def test_schedule_sla_watch_uses_the_given_url_and_schedule(monkeypatch):
-    seen_urls = []
-    fake = _FakeClient("http://example.internal:8123")
-    monkeypatch.setattr(
-        schedule_module,
-        "get_client",
-        lambda url: seen_urls.append(url) or fake,
-    )
-
-    asyncio.run(
-        schedule_sla_watch(url="http://example.internal:8123", schedule="0 */2 * * *")
-    )
-
-    assert seen_urls == ["http://example.internal:8123"]
-    assert fake.crons.calls[0]["schedule"] == "0 */2 * * *"
 
 
 # --- External-service exception: a live Agent Server -----------------------

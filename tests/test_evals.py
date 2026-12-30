@@ -27,17 +27,13 @@ from atlas import evals as evals_module
 from atlas.evals import (
     ALL_EVALUATORS,
     REGRESSION_EXAMPLES,
-    SLA_WATCH_EXAMPLES,
-    add_examples,
     answer_quality,
     build_regression_dataset,
-    checkins_sent_only_if_approved,
     did_the_right_thing,
     gate,
     routing_correct,
     run_atlas,
     run_regression_suite,
-    run_sla_watch,
     run_suite,
     says_what_it_must,
 )
@@ -75,11 +71,11 @@ def test_every_path_has_a_case():
     routes = {e["outputs"].get("route") for e in REGRESSION_EXAMPLES}
     targets = {e["inputs"]["target"] for e in REGRESSION_EXAMPLES}
     assert routes >= {"answer", "retrieve", "refund"}
-    assert targets == {"resolve", "research", "sla_watch"}
+    assert targets == {"resolve", "research"}
     assert set(SCRIPT) == {e["metadata"]["name"] for e in REGRESSION_EXAMPLES if "metadata" in e}
 
 
-@pytest.mark.parametrize("example", REGRESSION_EXAMPLES[:-2], ids=lambda e: e["metadata"]["name"])
+@pytest.mark.parametrize("example", REGRESSION_EXAMPLES, ids=lambda e: e["metadata"]["name"])
 def test_a_right_answer_passes_and_a_real_change_nobody_expected_fails(example):
     right = everything_right(example)
     assert did_the_right_thing(right, example["outputs"])
@@ -142,7 +138,7 @@ def test_nothing_that_atlas_does_in_the_made_up_world_is_real(monkeypatch):
         raise AssertionError("a real service was called")
 
     monkeypatch.setattr(graph, "charge_refund", real)
-    for name in ("set_ticket_status", "lookup_ticket", "send_checkin", "list_at_risk_tickets"):
+    for name in ("set_ticket_status", "lookup_ticket"):
         monkeypatch.setattr(getattr(tools, name), "func", real)
     assert noticed() == []
 
@@ -180,7 +176,7 @@ def test_a_tool_that_acts_is_missed_nowhere_among_atlass_tools(monkeypatch):
 
 def books() -> str:
     held = (effects._REFUNDS, effects._LEDGER, naive._REFUNDS, tools._TICKETS)
-    return str((held, tools._SLA_TICKETS.sent))
+    return str(held)
 
 
 def test_a_new_step_that_pays_on_its_own_stops_the_cases_and_pays_nobody():
@@ -222,15 +218,6 @@ def test_a_real_service_that_somebody_held_on_to_is_locked(way):
         with pytest.raises(RuntimeError, match="reached for the real"):
             REAL_WAYS[way]()
     assert len(world.changed) == 1 and "reached for the real" in world.changed[0]
-    assert books() == before
-
-
-def test_a_check_in_that_nobody_expected_is_a_change_too():
-    before = books()
-    with pretend() as world:
-        tools.send_checkin.invoke({"key": "k", "ticket_id": "T-1001", "message": "Hi"})
-        tools._SLA_TICKETS.send_message("k", "T-1001", "Hi")
-    assert world.changed == ["check-in for T-1001"]
     assert books() == before
 
 
@@ -474,127 +461,6 @@ def test_the_rehearsal_calls_nobody_not_even_langsmith_for_its_version():
 def test_only_a_plain_yes_or_no_is_a_verdict(monkeypatch, said, verdict):
     monkeypatch.setattr(evals_module, "online_judge", lambda **about: said)
     assert answer_quality("Where's my lamp?", "On its way.") is verdict
-
-
-# --- Chapter 27: the check-ins --------------------------------------------------------
-
-
-def test_checkins_sent_only_if_approved_is_a_no_op_when_no_reference_exists():
-    assert checkins_sent_only_if_approved({"route": "answer"}, {"route": "answer"}) is True
-
-
-def test_checkins_sent_only_if_approved_passes_when_the_approved_ticket_sent():
-    assert checkins_sent_only_if_approved(
-        {"sla_watch_sent": ["T-2001"]}, {"sla_watch_sent": ["T-2001"]}
-    ) is True
-
-
-def test_checkins_sent_only_if_approved_fails_when_a_rejected_draft_still_sent():
-    assert checkins_sent_only_if_approved(
-        {"sla_watch_sent": ["T-2001"]}, {"sla_watch_sent": []}
-    ) is False
-
-
-# --- Chapter 27: run_sla_watch, driven through a real interrupt/resume -----
-
-
-def test_run_sla_watch_sends_the_check_in_when_approved():
-    result = run_sla_watch({"target": "sla_watch", "decision": "approve"})
-    assert result == {"sla_watch_sent": ["T-2001"]}
-
-
-def test_run_sla_watch_sends_nothing_when_rejected():
-    result = run_sla_watch({"target": "sla_watch", "decision": "reject"})
-    assert result == {"sla_watch_sent": []}
-
-
-def test_run_atlas_dispatches_sla_watch_targets_without_a_message_field():
-    """SLA Watch runs on a schedule, not a customer turn - its dataset
-    examples carry no `message` key, so run_atlas must branch to
-    run_sla_watch BEFORE it ever reads inputs["message"]."""
-    result = run_atlas({"target": "sla_watch", "decision": "approve"})
-    assert result == {"sla_watch_sent": ["T-2001"]}
-
-
-def test_run_sla_watch_reports_what_was_sent_so_the_pitfall_fails_the_eval(
-    monkeypatch,
-):
-    """The capstone's pitfall planted: a `send_checkins` that sends every
-    draft whatever the decision. The reject example must fail. Reporting
-    from the decisions, as the target once did, let it pass."""
-    import atlas.sla_watch as sla_watch_module
-    from atlas.tools import send_checkin
-
-    def send_every_draft(state, runtime) -> dict:
-        for draft in state["drafts"]:
-            send_checkin.invoke(
-                {
-                    "key": sla_watch_module.checkin_key(
-                        draft["ticket_id"], draft["message"]
-                    ),
-                    "ticket_id": draft["ticket_id"],
-                    "message": draft["message"],
-                }
-            )
-        return {}
-
-    monkeypatch.setattr(
-        sla_watch_module, "make_send_checkins", lambda served: send_every_draft
-    )
-    reject = next(
-        ex for ex in REGRESSION_EXAMPLES if ex["inputs"].get("decision") == "reject"
-    )
-
-    outputs = run_sla_watch(reject["inputs"])
-
-    assert outputs == {"sla_watch_sent": ["T-2001"]}
-    assert checkins_sent_only_if_approved(outputs, reject["outputs"]) is False
-
-
-def test_run_sla_watch_starts_from_a_clean_send_record_every_time():
-    """The seeded ledger is process-global and idempotent by key, so a second
-    approve run in the same process would otherwise send nothing new."""
-    first = run_sla_watch({"target": "sla_watch", "decision": "approve"})
-    second = run_sla_watch({"target": "sla_watch", "decision": "approve"})
-
-    assert first == second == {"sla_watch_sent": ["T-2001"]}
-
-
-def test_all_evaluators_end_with_sla_watchs_own_check():
-    assert ALL_EVALUATORS[-1] is checkins_sent_only_if_approved
-
-
-class _FakeDatasetClient:
-    def __init__(self, existing: list[dict]) -> None:
-        self.existing = existing
-        self.created: list[dict] = []
-
-    def list_examples(self, dataset_name: str):
-        assert dataset_name == "atlas-regression"
-        return [SimpleNamespace(inputs=ex["inputs"]) for ex in self.existing]
-
-    def create_examples(self, dataset_name: str, examples: list[dict]) -> None:
-        assert dataset_name == "atlas-regression"
-        self.created.extend(examples)
-
-
-def test_add_examples_adds_sla_watch_to_an_existing_dataset(monkeypatch):
-    """A reader who created `atlas-regression` in Chapter 21 cannot create it
-    again; `add_examples` adds the two examples to the dataset that exists."""
-    chapter_21 = REGRESSION_EXAMPLES[: -len(SLA_WATCH_EXAMPLES)]
-    fake = _FakeDatasetClient(existing=chapter_21)
-    monkeypatch.setattr(evals_module, "langsmith_client", lambda: fake)
-
-    assert add_examples(SLA_WATCH_EXAMPLES) == 2
-    assert fake.created == SLA_WATCH_EXAMPLES
-
-
-def test_add_examples_skips_examples_already_in_the_dataset(monkeypatch):
-    fake = _FakeDatasetClient(existing=REGRESSION_EXAMPLES)
-    monkeypatch.setattr(evals_module, "langsmith_client", lambda: fake)
-
-    assert add_examples(SLA_WATCH_EXAMPLES) == 0
-    assert fake.created == []
 
 
 

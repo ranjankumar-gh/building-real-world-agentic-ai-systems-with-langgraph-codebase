@@ -581,7 +581,7 @@ def test_every_kind_in_the_code_has_an_end_or_a_reason():
     found = set(re.findall(r'\("customer", (?:customer_id|"\{customer_id\}"), "(\w+)"', code))
     found |= set(re.findall(r'return \("(\w+)",', code)) - {"customer"}
     found |= set(re.findall(r'(?:put|get)\(\("(\w+)",\)', code))
-    assert {"changes", "spend", "audit", "tries", "sla_watch", "langmem"} <= found
+    assert {"changes", "spend", "audit", "tries", "langmem"} <= found
     assert found <= set(ENDS)
 
 

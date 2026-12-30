@@ -135,6 +135,16 @@ without one - they are not required for the rest of the suite to pass.
   `uv add` and the tests there. LangGraph, LangChain, and LangSmith often have to move together.
   `atlas/deploy/upgrade_check.py` is gone, because it moved one package at a time, and `agentevals`
   is gone from the dependencies, because nothing here used it.
+- **Chapter 27, From a Request to a System You Can Answer For.** `atlas/sla_watch.py` looks once an
+  hour for customers who have waited longer than a day, asks a lead for each of them, and sends one
+  fixed message after a yes. There's no model in it. Open Atlas with `open_watch` in place of
+  `open_copy`, and use `WatchDoor` where `Door` was. `atlas/desk.py` has the two functions that you
+  write for your own tickets and mail. Its tables are made by `scripts/setup_sla_watch.py`, after the
+  other two, in a schema of their own. If you've used `scripts/lock_daybook.sql`, make `atlas_app`
+  before you run it. What it doesn't do is at the top of the module: read that before you put back a
+  backup. `python -m tests.month DSN` is the chapter's made-up month, and it empties the tables in
+  that database. The first edition's version, which ran as a second graph on the Agent Server, is gone,
+  with its tools, its cases in `atlas/evals.py`, and its entry in `langgraph.json`.
 
 ## Reading paths
 

@@ -33,10 +33,8 @@ message, and with it, not once. What the server doesn't do, in `atlas/serve.py` 
 here: it knows no owner of a conversation (`start`), and a message that comes while a
 person is deciding drops the question, where `hear` adds it to the slip.
 
-Chapter 27 adds a fourth served graph, `sla_watch` (`"sla-watch"` in
-`langgraph.json`): `atlas/sla_watch.py`'s SLA Watch, compiled the same way,
-with neither a checkpointer nor a store, and with the served gate, whose
-approver is the run's authenticated identity. Its cron sends `{}`."""
+SLA Watch (Chapter 27) isn't served here. Its clock, its login, and its daybook are those of
+`atlas/serve.py` and `atlas/door.py`, and one door is easier to guard than two."""
 
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
@@ -51,7 +49,6 @@ from atlas.auth import context_for
 from atlas.graph import _make_builder, triage
 from atlas.resolve import _agent_turn, mount_resolve_agent, reference_text
 from atlas.security import AtlasContext
-from atlas.sla_watch import build_served_sla_watch
 from atlas.state import AtlasState
 from atlas.tracing import install_trace_client
 
@@ -123,7 +120,6 @@ def build_monitor_graph() -> Pregel:
 
 resolve = build_served_graph()
 monitor = build_monitor_graph()
-sla_watch = build_served_sla_watch()
 
 # 1. An explicit `context=` replaces whatever the parent run carried, so a
 #    `context` the HTTP caller sent never reaches the gates. `context_for`

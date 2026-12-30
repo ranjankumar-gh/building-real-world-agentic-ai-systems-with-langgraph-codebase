@@ -81,7 +81,7 @@ ENDS: dict[str, int | str] = {  # days since the last write, or why there's no s
     "hold": "only a person ends it",
     "cleaning": "the yes to these days",
     "clock": "one row for each job, and it's written over",
-    "sla_watch": "Chapter 27: a ticket that's gone from here is flagged again",
+    "sla_watch": 90,  # questions and answers about late tickets (Chapter 27)
 }
 FOR_GOOD = {*CHANNELS, ASK_FIRST}  # her wishes: notes without an end, on purpose
 

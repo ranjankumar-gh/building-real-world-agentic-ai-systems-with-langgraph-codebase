@@ -47,7 +47,6 @@ def pretend_shop():
         book.clear()
         book.update(was)
     naive.refund_calls.clear()
-    tools._SLA_TICKETS.reset()
 
 
 def _is_local(host: object) -> bool:

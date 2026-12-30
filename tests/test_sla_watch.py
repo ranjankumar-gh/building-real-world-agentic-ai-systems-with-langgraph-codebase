@@ -1,814 +1,635 @@
-"""Chapter 27, "Capstone" - atlas/sla_watch.py.
+"""Chapter 27: SLA Watch, on a real Postgres, with a pretend desk and a pretend clock.
 
-See "Building SLA Watch by reuse, not rebuild". `scan_tickets`,
-`draft_checkins` and `send_checkins` need no model or LangSmith connection,
-so they are unit-tested directly with a hand-built `Runtime`, the convention
-`tests/test_graph.py` and `tests/test_memory.py` use for Chapter 13's
-store-backed nodes. The gate is exercised through the compiled graph with a
-real `interrupt()`/`Command(resume=...)` cycle, never a monkeypatched
-`interrupt`: a decision that is unknown, missing, echoes another ticket, or
-is an out-of-policy edit sends nothing and releases the claim; an empty
-scan ends without pausing; a claim names its thread and lapses after
-CLAIM_TTL; on the served build the approver is the authenticated identity
-of the run that resumes; every checked decision is an append-only audit
-row; and the send re-verifies that row, so a decision written into state
-from outside the gate sends nothing and is itself recorded."""
+Each test of a guard was seen to fail with that guard taken out."""
 
-from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+import json
+import os
+import subprocess
+import sys
+from datetime import date
+from threading import Barrier, Thread
+from time import time
 
 import pytest
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.runtime import ExecutionInfo, Runtime
-from langgraph.store.memory import InMemoryStore
-from langgraph.types import Command
+from langgraph.store.postgres import PostgresStore
 
-from atlas.audit import audit_ns
-from atlas.sla_watch import (
-    _builder,
-    CLAIM_TTL,
-    build_served_sla_watch,
-    build_sla_watch_graph,
-    checked_decision,
-    checkin_key,
-    checkin_refusal,
-    claim_holds,
-    compose_checkin,
-    draft_checkins,
-    flagged_ns,
-    message_digest,
-    per_draft,
-    record_checkin,
-    scan_tickets,
-    send_checkins,
-)
-from atlas.tools import _SLA_TICKETS
+psycopg = pytest.importorskip("psycopg")
 
-NO_DECISION = {"type": "refused", "reason": "refused: no decision for this draft"}
-T2001 = {"ticket_id": "T-2001", "customer_id": "C-2", "hours_open": 30}
-DRAFT = {"ticket_id": "T-2001", "customer_id": "C-2", "message": "original T-2001"}
-TEMPLATE = compose_checkin({"ticket_id": "T-2001"})
-APPROVE = {"type": "approve", "ticket_id": "T-2001"}
-REJECT = {"type": "reject", "ticket_id": "T-2001"}
+from psycopg.conninfo import make_conninfo
+
+from atlas import ends, serve, sla_watch
+from atlas.audit import lines
+from atlas.desk import PretendDesk
+from atlas.door import NotAllowed, signed
+from atlas.live import Busy
+from atlas.memory import ASK_FIRST, contact_wishes, profile_ns, save_wishes
+from atlas.serve import MINUTE
+from atlas.sla_watch import WatchDoor, open_watch, set_up
+from scripts import setup_sla_watch
+from tests.watch_program import MAILS, SEND
+from tests.watch_world import DAY, HOUR, KEY, NOON, Clocked, ClockedWatch, empty, set_up_all
+from tests.watch_world import ticket, token, world
+
+DSN = os.environ.get("ATLAS_POSTGRES_TEST_DSN", "")
+pytestmark = pytest.mark.skipif(not DSN, reason="needs ATLAS_POSTGRES_TEST_DSN")
+LEE = token()
 
 
-@pytest.fixture(autouse=True)
-def _clean_send_ledger():
-    """`send_checkin` is idempotent by key against a process-global backend,
-    which is what makes it survive a node replay - and what would otherwise
-    let one test's send suppress the next test's identical ticket id."""
-    _SLA_TICKETS.reset()
+@pytest.fixture(scope="module", autouse=True)
+def tables():
+    set_up_all(DSN)
     yield
-    _SLA_TICKETS.reset()
+    empty(DSN)
 
 
-def _config(thread_id: str, user: object | None = None) -> dict:
-    conf: dict = {"thread_id": thread_id, "assistant_id": "sla-watch"}
-    if user is not None:
-        conf["langgraph_auth_user"] = user
-    return {"configurable": conf}
+@pytest.fixture
+def here():
+    empty(DSN)
+    Clocked.time = NOON
+    with world(DSN, [ticket("T-1", "C-2", 30), ticket("T-2", "C-3", 10)]) as made:
+        yield made
 
 
-def _runtime(store: InMemoryStore, thread_id: str = "th-1") -> Runtime:
-    """A hand-built Runtime on a thread, as a node sees it inside a run."""
-    info = ExecutionInfo(
-        checkpoint_id="cp-1", checkpoint_ns="", task_id="task-1", thread_id=thread_id
-    )
-    return Runtime(store=store, execution_info=info)
+def later(seconds: float) -> None:
+    Clocked.time += seconds
 
 
-def _claim(thread_id: str = "th-1", age: timedelta = timedelta(0)) -> dict:
-    at = datetime.now(UTC) - age
-    return {"status": "drafted", "thread_id": thread_id, "claimed_at": at.isoformat()}
+def the_only(door) -> int:
+    [question] = door.questions(LEE)
+    return question["id"]
 
 
-def _sent() -> list[tuple[str, str]]:
-    return [(m["ticket_id"], m["message"]) for m in _SLA_TICKETS.sent]
+# --- The good day, and a no ----------------------------------------------------------
 
 
-def _rows(store: InMemoryStore, customer_id: str = "C-2", event: str = "checkin"):
-    rows = store.search(audit_ns(customer_id), filter={"event": event}, limit=100)
-    return sorted((r.value for r in rows), key=lambda v: v["at"])
+def test_a_yes_sends_one_message(here):
+    watch, door, desk, told = here
+    watch.look()
+    assert desk.sent == []  # nobody has said anything yet
+    assert told == ["May I write to C-2? 1 new questions."]
+    [question] = door.questions(LEE)
+    assert question["tickets"][0]["id"] == "T-1"
+    assert door.may_write(LEE, question["id"], True) == "sent"
+    assert desk.sent == [("C-2", question["write"])]
+    for _ in range(6 * 24):  # C-3 is late, too, after 14 hours
+        later(HOUR)
+        watch.look()
+    assert [who for who, _ in desk.sent] == ["C-2"]
 
 
-def _paused(store: InMemoryStore, thread_id: str) -> tuple[object, dict]:
-    graph = build_sla_watch_graph(store=store)
-    config = _config(thread_id)
-    graph.invoke({}, config)
-    return graph, config
+def test_a_no_sends_nothing_and_lasts_a_week(here):
+    watch, door, desk, _ = here
+    watch.look()
+    assert door.may_write(LEE, the_only(door), False) == "no"
+    desk.close("T-2")
+    later(6 * DAY)
+    watch.look()
+    assert door.questions(LEE) == []
+    later(2 * DAY)
+    watch.look()
+    assert len(door.questions(LEE)) == 1  # she's still waiting
+    assert desk.sent == []
 
 
-def _gated(runtime: Runtime, checked: dict, draft: dict = DRAFT) -> dict:
-    """A decision as the gate leaves it in state: checked, with its row key."""
-    return {**checked, "audit_key": record_checkin(runtime, draft, checked)}
+def test_five_late_tickets_are_one_message(here):
+    watch, door, desk, _ = here
+    for n in range(5):
+        desk.tickets[f"T-5{n}"] = ticket(f"T-5{n}", "C-9", 40 + n)
+    watch.look()
+    [hers] = [q for q in door.questions(LEE) if q["customer"] == "C-9"]
+    door.may_write(LEE, hers["id"], True)
+    [(who, said)] = desk.sent
+    assert who == "C-9" and all(f"T-5{n}" in said for n in range(5))
 
 
-# --- flagged_ns / compose_checkin / checkin_key -----------------------------
-
-
-def test_flagged_ns_is_its_own_namespace_on_the_shared_store():
-    assert flagged_ns() == ("sla_watch", "flagged")
-
-
-def test_compose_checkin_mentions_the_tickets_own_id():
-    assert "T-2001" in compose_checkin({"ticket_id": "T-2001"})
-
-
-def test_the_template_draft_passes_the_edit_policy():
-    """The policy an edit must meet is one the shipped template meets."""
-    assert checkin_refusal("T-2001", TEMPLATE) is None
-
-
-def test_checkin_key_binds_the_ticket_and_the_exact_text():
-    key = checkin_key("T-2001", "hello T-2001")
-
-    assert key == f"checkin:T-2001:{message_digest('hello T-2001')[:16]}"
-    assert key == checkin_key("T-2001", "hello T-2001")  # stable across replays
-    assert key != checkin_key("T-2001", "hello T-2001!")
-    assert key != checkin_key("T-2002", "hello T-2001")
-
-
-# --- scan_tickets: the memory-horizon check, and claims that lapse ----------
-
-
-def test_scan_tickets_surfaces_the_seeded_at_risk_ticket():
-    result = scan_tickets({}, _runtime(InMemoryStore()))
-
-    assert result == {"at_risk": [T2001]}
-
-
-def test_scan_tickets_skips_a_ticket_with_a_live_claim():
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", _claim("someone-elses-thread"))
-
-    assert scan_tickets({}, _runtime(store)) == {"at_risk": []}
-
-
-def test_scan_tickets_skips_a_ticket_already_sent():
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", {"status": "sent", "thread_id": "th-0"})
-
-    assert scan_tickets({}, _runtime(store)) == {"at_risk": []}
+# --- Who may answer, and what an answer can be ----------------------------------------
 
 
 @pytest.mark.parametrize(
-    "claim",
-    [
-        _claim("dead-run", age=CLAIM_TTL + timedelta(minutes=1)),
-        {"status": "drafted"},  # no owner time: suppresses nothing
-        {"status": "drafted", "thread_id": "t", "claimed_at": "not a time"},
-    ],
+    "who", ["", "a guess", token("C-2", "customer"), token("sam", "support_agent")]
 )
-def test_a_stale_or_ownerless_claim_is_released_by_the_next_scan(claim):
-    """A run that died, was cancelled or was never resumed cannot keep the
-    ticket out of every later scan."""
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", claim)
-
-    assert scan_tickets({}, _runtime(store)) == {"at_risk": [T2001]}
-
-
-def test_claim_holds_until_the_ttl_and_a_send_holds_for_good():
-    expired = _claim(age=CLAIM_TTL)
-    now = datetime.now(UTC)  # after the claim is built, so its age is >= the TTL
-
-    assert claim_holds(_claim(age=CLAIM_TTL - timedelta(minutes=1)), now)
-    assert not claim_holds(expired, now)
-    assert claim_holds({"status": "sent"}, now)
-    assert not claim_holds(None, now)
+def test_only_a_lead_answers(here, who):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    for call in (
+        lambda: door.may_write(who, number, True),
+        lambda: door.settle(who, number, True),
+        lambda: door.questions(who),
+    ):
+        with pytest.raises(NotAllowed):
+            call()
+    assert desk.sent == [] and the_only(door) == number
 
 
-def test_a_never_resumed_run_does_not_suppress_the_ticket_past_the_ttl():
-    """The two-identity scenario: one run claims T-2001 and is abandoned at
-    the gate. Within the TTL the next scan skips it; after, it re-drafts."""
-    store = InMemoryStore()
-    _paused(store, "abandoned")
-    graph = build_sla_watch_graph(store=store)
-
-    assert "__interrupt__" not in graph.invoke({}, _config("next-hour"))
-
-    claim = store.get(flagged_ns(), "T-2001").value
-    aged = datetime.now(UTC) - CLAIM_TTL - timedelta(minutes=1)
-    store.put(flagged_ns(), "T-2001", {**claim, "claimed_at": aged.isoformat()})
-    later = graph.invoke({}, _config("next-day"))
-
-    assert later["__interrupt__"][0].value["drafts"][0]["ticket_id"] == "T-2001"
-    assert store.get(flagged_ns(), "T-2001").value["thread_id"] == "next-day"
+@pytest.mark.parametrize("said", ["yes", 1, None, {"yes": True}])
+def test_an_answer_that_isnt_one_leaves_the_question_open(here, said):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    assert door.may_write(LEE, number, said) == "unusable"
+    assert desk.sent == []
+    assert door.may_write(LEE, number, True) == "sent"
 
 
-# --- draft_checkins ----------------------------------------------------------
+def test_a_second_answer_changes_nothing(here):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    assert door.may_write(LEE, number, False) == "no"
+    assert door.may_write(LEE, number, True) == "not waiting"
+    assert watch.answered(number, True, "lee") == "not waiting"
+    assert door.may_write(LEE, 999, True) == "not waiting"
+    assert desk.sent == []
 
 
-def test_draft_checkins_builds_one_draft_per_at_risk_ticket():
-    result = draft_checkins({"at_risk": [T2001]}, _runtime(InMemoryStore()))
-
-    [draft] = result["drafts"]
-    assert draft["ticket_id"] == "T-2001"
-    assert draft["customer_id"] == "C-2"
-    assert "T-2001" in draft["message"]
+# --- What may have changed between the question and the yes -------------------------
 
 
-def test_draft_checkins_claims_the_ticket_for_its_own_thread():
-    """The flag is written at draft time, not send time: the gate can sit
-    while the scan runs hourly. The claim names its owner and its time."""
-    store = InMemoryStore()
-
-    draft_checkins({"at_risk": [T2001]}, _runtime(store, "th-9"))
-
-    claim = store.get(flagged_ns(), "T-2001").value
-    assert (claim["status"], claim["thread_id"]) == ("drafted", "th-9")
-    assert claim_holds(claim, datetime.now(UTC))
-
-
-# --- checked_decision / per_draft / checkin_refusal -------------------------
+@pytest.mark.parametrize("change", ["close", "wrote_again"])
+def test_a_ticket_that_changed_isnt_written_about(here, change):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    getattr(desk, change)("T-1")
+    assert door.may_write(LEE, number, True) == "changed"
+    assert desk.sent == []
+    watch.look()  # if she still waits, there's a new question, with the new facts
+    still = [q["tickets"][0]["version"] for q in door.questions(LEE)]
+    assert still == ([2] if change == "wrote_again" else [])
 
 
-@pytest.mark.parametrize(
-    "decision, expected",
-    [
-        (APPROVE, {"type": "approve", "message": "original T-2001"}),
-        (
-            {"type": "edit", "ticket_id": "T-2001", "edited_message": "Still T-2001."},
-            {"type": "edit", "message": "Still T-2001."},
-        ),
-        (REJECT, {"type": "reject"}),
-        (
-            {"type": "rejected", "ticket_id": "T-2001"},
-            {"type": "refused", "reason": "refused: unknown decision 'rejected'"},
-        ),
-        (
-            {"ticket_id": "T-2001"},
-            {"type": "refused", "reason": "refused: unknown decision None"},
-        ),
-        (None, NO_DECISION),
-        ("approve", NO_DECISION),
-    ],
-)
-def test_checked_decision_sends_only_a_known_valid_decision(decision, expected):
-    checked = checked_decision(DRAFT, decision)
-    checked.pop("by", None)
-
-    assert checked == expected
+def test_a_question_goes_when_its_ticket_is_closed(here):
+    watch, door, desk, _ = here
+    watch.look()
+    desk.close("T-1")
+    watch.look()
+    assert door.questions(LEE) == []
 
 
-@pytest.mark.parametrize(
-    "decision",
-    [
-        {"type": "approve"},  # no echo
-        {"type": "approve", "ticket_id": "T-2002"},  # another ticket
-        {"type": "edit", "ticket_id": "T-2002", "edited_message": "T-2001 hi"},
-    ],
-)
-def test_a_decision_that_does_not_echo_the_shown_ticket_is_refused(decision):
-    checked = checked_decision(DRAFT, decision)
-
-    assert checked["type"] == "refused"
-    assert checked["reason"] == "refused: the decision does not echo T-2001"
+@pytest.mark.parametrize("words", ["Don't email me.", "Please stop emailing me!"])
+def test_a_customer_who_wants_no_email_gets_none(here, words):
+    watch, door, desk, _ = here
+    watch.look()
+    save_wishes(watch.store, "C-2", contact_wishes(words), "T-1")
+    assert door.may_write(LEE, the_only(door), True) == "doesn't want email"
+    later(HOUR)
+    watch.look()
+    assert door.questions(LEE) == [] and desk.sent == []
+    assert "C-2 is waiting, and I can't write: doesn't want email." in watch.on_my_list()
 
 
-@pytest.mark.parametrize(
-    "message, reason",
-    [
-        ("", "refused: the edited message is empty"),
-        ("   ", "refused: the edited message is empty"),
-        (None, "refused: the edited message is empty"),
-        ("T-2001 " + "x" * 600, "refused: the edited message is over 600 characters"),
-        ("Hi, checking in.", "refused: the edited message does not name T-2001"),
-    ],
-)
-def test_an_edited_message_is_revalidated(message, reason):
-    decision = {"type": "edit", "ticket_id": "T-2001", "edited_message": message}
-
-    assert checked_decision(DRAFT, decision)["reason"] == reason
+def test_a_softer_wish_counts_and_a_permission_does_too(here):
+    watch, door, _, _ = here
+    watch.store.put(profile_ns("C-2"), ASK_FIRST, {"value": "Ask me first."}, index=False)
+    watch.look()
+    assert door.questions(LEE) == []
+    watch.store.delete(profile_ns("C-2"), ASK_FIRST)
+    save_wishes(watch.store, "C-2", contact_wishes("You can email me."), "T-1")
+    watch.look()
+    assert len(door.questions(LEE)) == 1
 
 
-def test_per_draft_accepts_only_one_decision_per_draft():
-    assert per_draft([APPROVE, APPROVE], 2) == [APPROVE, APPROVE]
-    assert per_draft([APPROVE], 2) == [None, None]  # short: could be shifted
-    assert per_draft([APPROVE] * 3, 2) == [None, None]
-    assert per_draft(APPROVE, 1) == [None]  # a dict, not a list
+@pytest.mark.parametrize("whom", ["C-2", None])
+def test_a_stop_beats_a_yes(here, whom):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    door.stop(token("sam", "support_agent"), whom)
+    assert door.may_write(LEE, number, True) == "stopped"
+    assert desk.sent == []
+    door.go_on(LEE, whom)
+    watch.look()
+    assert the_only(door) != number  # a new question, so a new yes
 
 
-# --- send_checkins: sends only what the gate's own row approves ------------
+def test_a_question_is_good_for_three_days(here):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    later(2 * DAY)
+    watch.look()
+    assert number in [q["id"] for q in door.questions(LEE)]
+    later(DAY + 1)
+    watch.look()
+    asked = {q["id"]: q["customer"] for q in door.questions(LEE)}
+    assert number not in asked and "C-2" in asked.values()
+    assert door.may_write(LEE, number, True) == "not waiting" and desk.sent == []
 
 
-def test_send_checkins_sends_an_approved_draft_and_flags_it():
-    store = InMemoryStore()
-    runtime = _runtime(store)
-    decision = _gated(runtime, checked_decision(DRAFT, APPROVE))
-
-    send_checkins({"drafts": [DRAFT], "decisions": [decision]}, runtime)
-
-    assert _sent() == [("T-2001", "original T-2001")]
-    assert store.get(flagged_ns(), "T-2001").value == {
-        "status": "sent",
-        "thread_id": "th-1",
-    }
-    [row] = _rows(store, event="checkin_send")
-    assert (row["outcome"], row["approval_key"]) == ("sent", decision["audit_key"])
+# --- When something can't be read, nothing goes out ----------------------------------
 
 
-@pytest.mark.parametrize(
-    "decision",
-    [REJECT, {"type": "refused", "reason": "x"}, {"type": "rejected"}, {}],
-)
-def test_send_checkins_sends_nothing_and_releases_its_claim_otherwise(decision):
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", _claim("th-1"))
-
-    send_checkins({"drafts": [DRAFT], "decisions": [decision]}, _runtime(store))
-
-    assert _sent() == []
-    assert store.get(flagged_ns(), "T-2001") is None
+def broken(*_args, **_kwargs):
+    raise ConnectionError("down")
 
 
-def test_a_run_never_releases_another_threads_claim():
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", _claim("th-other"))
-
-    send_checkins({"drafts": [DRAFT], "decisions": [REJECT]}, _runtime(store))
-
-    assert store.get(flagged_ns(), "T-2001").value["thread_id"] == "th-other"
-
-
-@pytest.mark.parametrize(
-    "decision, reason",
-    [
-        (
-            {"type": "approve", "message": "Click http://evil.example T-2001"},
-            "refused: no check-in approval on record",
-        ),
-        (
-            {"type": "approve", "message": "x", "audit_key": "checkin:made:up"},
-            "refused: no check-in approval on record",
-        ),
-    ],
-)
-def test_a_decision_with_no_row_behind_it_sends_nothing_and_is_recorded(
-    decision, reason
+@pytest.mark.parametrize("what", ["desk", "wishes"])
+def test_what_cant_be_checked_isnt_sent_and_the_clock_tries_again(
+    here, what, monkeypatch
 ):
-    store = InMemoryStore()
-
-    send_checkins({"drafts": [DRAFT], "decisions": [decision]}, _runtime(store))
-
-    assert _sent() == []
-    [row] = _rows(store, event="checkin_send")
-    assert row["outcome"] == reason
-
-
-def test_a_message_changed_after_the_gate_is_refused():
-    store = InMemoryStore()
-    runtime = _runtime(store)
-    decision = _gated(runtime, checked_decision(DRAFT, APPROVE))
-    forged = {**decision, "message": "Click http://evil.example about T-2001"}
-
-    send_checkins({"drafts": [DRAFT], "decisions": [forged]}, runtime)
-
-    assert _sent() == []
-    [row] = _rows(store, event="checkin_send")
-    assert row["outcome"] == "refused: the message is not the one approved"
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    with monkeypatch.context() as down:
+        if what == "desk":
+            down.setattr(desk, "waiting", broken)
+        else:
+            down.setattr(sla_watch, "load_wishes", broken)
+        assert "not done yet" in door.may_write(LEE, number, True)
+        assert desk.sent == []
+    watch.look()
+    assert len(desk.sent) == 1
 
 
-def test_a_row_from_another_thread_or_ticket_authorizes_nothing():
-    store = InMemoryStore()
-    other_thread = _gated(_runtime(store, "th-other"), checked_decision(DRAFT, APPROVE))
-    t2002 = {"ticket_id": "T-2002", "customer_id": "C-2", "message": "original T-2001"}
-    other_ticket = _gated(
-        _runtime(store), {"type": "approve", "message": "original T-2001"}, t2002
+def test_a_yes_doesnt_wait_for_longer_than_a_day(here, monkeypatch):
+    watch, door, desk, _ = here
+    watch.look()
+    with monkeypatch.context() as down:
+        down.setattr(desk, "waiting", broken)
+        door.may_write(LEE, the_only(door), True)
+    later(DAY + 1)
+    watch.look()
+    assert desk.sent == []
+    assert "C-2" in [q["customer"] for q in door.questions(LEE)]
+
+
+def test_a_yes_from_before_a_stop_doesnt_count(here, monkeypatch):
+    watch, door, desk, _ = here
+    Clocked.time = watch.sql("SELECT extract(epoch FROM now())::float8 AS t")[0]["t"]
+    desk.close("T-2")
+    watch.look()
+    with monkeypatch.context() as down:
+        down.setattr(desk, "waiting", broken)
+        door.may_write(LEE, the_only(door), True)
+    door.stop(LEE, "C-2")
+    door.go_on(LEE, "C-2")
+    watch.look()
+    assert desk.sent == []
+
+
+# --- A mail service that says nothing ------------------------------------------------
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_nobody_knows_so_a_person_looks(here, sent, monkeypatch):
+    watch, door, desk, _ = here
+    desk.close("T-2")
+    watch.look()
+    number = the_only(door)
+    with monkeypatch.context() as down:
+        down.setattr(desk, "write", broken)
+        assert "nobody knows" in door.may_write(LEE, number, True)
+    for _ in range(48):
+        later(HOUR)
+        watch.look()
+    assert desk.sent == [] and door.questions(LEE) == []  # not a second try by itself
+    assert f"Nobody knows whether C-2 got check-in {number}." in watch.on_my_list()
+    assert door.may_write(LEE, number, True) == "not waiting"
+    assert door.settle(LEE, number, "yes") is False
+    assert door.settle(LEE, number, sent) is True
+    assert door.settle(LEE, number, not sent) is False
+    watch.look()
+    assert len(door.questions(LEE)) == (0 if sent else 1)
+
+
+def test_settle_cant_end_an_open_question(here):
+    watch, door, _, _ = here
+    watch.look()
+    assert door.settle(LEE, the_only(door), True) is False
+    assert door.settle(LEE, 999, True) is False
+    the_only(door)
+
+
+# --- Killed, at each step ------------------------------------------------------------
+
+
+def killed(act: str, place: str) -> None:
+    line = [sys.executable, "-m", "tests.watch_program", DSN, act, place]
+    assert subprocess.run(line, stdout=subprocess.DEVNULL, timeout=120).returncode == 9
+
+
+@pytest.fixture
+def mails(here):
+    """A mail service that other programs can see, for a desk with one late ticket."""
+    watch, door, desk, _ = here
+    desk.close("T-2")
+    with psycopg.connect(DSN, autocommit=True) as db:
+        db.execute("DROP TABLE IF EXISTS mails")
+        db.execute(MAILS)
+        desk.write = lambda name, who, text: db.execute(SEND, [name, who])
+        yield watch, door, lambda: db.execute("SELECT name FROM mails").fetchall()
+        db.execute("DROP TABLE mails")
+
+
+@pytest.mark.parametrize("place", ["row", "asked"])
+def test_killed_while_it_asks(mails, place):
+    watch, door, sent = mails
+    killed("look", place)
+    watch.look()
+    assert door.may_write(LEE, the_only(door), True) == "sent"
+    assert sent() == [("check-in-1",)]
+
+
+@pytest.mark.parametrize(("place", "then", "at_last"), [("yes", 0, 1), ("mark", 0, 0), ("mail", 1, 1)])
+def test_killed_after_the_yes(mails, place, then, at_last):
+    """Once it's marked as tried, nobody knows, so the clock leaves it to a person."""
+    watch, _, sent = mails
+    watch.look()
+    killed("yes", place)
+    assert len(sent()) == then
+    for hours in (1, 1, 30):  # after a day the yes is too old, and it's still not known
+        watch.look()
+        later(hours * HOUR)
+    watch.look()
+    assert len(sent()) == at_last
+    unknown = "Nobody knows whether C-2 got check-in 1." in watch.on_my_list()
+    assert unknown == (place != "yes")
+
+
+# --- Two at once -------------------------------------------------------------------
+
+
+def at_once(*calls) -> list:
+    """All of them start at the same moment. It returns what each said, or raised."""
+    gate, said = Barrier(len(calls)), [None] * len(calls)
+
+    def run(n: int) -> None:
+        gate.wait()
+        try:
+            said[n] = calls[n]()
+        except Exception as why:
+            said[n] = type(why)
+
+    threads = [Thread(target=run, args=(n,)) for n in range(len(calls))]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    return said
+
+
+def test_two_yeses_at_once(here):
+    watch, door, desk, _ = here
+    for n in range(10):
+        desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}0", 30)}
+        watch.look()
+        yes = lambda number=the_only(door): door.may_write(LEE, number, True)  # noqa: E731
+        said = at_once(yes, yes)
+        assert said.count("sent") == 1 and set(said) <= {"sent", "not waiting", Busy}
+        assert len(desk.sent) == n + 1
+
+
+def test_two_yeses_when_the_claim_is_lost(here, monkeypatch):
+    """The claim belongs to a connection. If that breaks, both may think it's theirs, and
+    the row still lets only one of them through."""
+    watch, door, desk, _ = here
+    monkeypatch.setattr(ClockedWatch, "only_one", lambda *_: ends_with(True))
+    for n in range(10):
+        desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}0", 30)}
+        watch.look()
+        number = the_only(door)
+        at_once(*[lambda: watch.answered(number, True, "lee")] * 3)
+        assert len(desk.sent) == n + 1
+
+
+class ends_with:
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self.value
+
+    def __exit__(self, *_):
+        return False
+
+
+def test_two_clocks_ask_once(here, monkeypatch):
+    watch, door, desk, _ = here
+    for lost in (False, True):
+        if lost:
+            monkeypatch.setattr(ClockedWatch, "only_one", lambda *_: ends_with(True))
+        for n in range(5):
+            desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}{int(lost)}1", 30)}
+            at_once(watch.look, watch.look, watch.look)
+            watch.look()
+            assert door.may_write(LEE, the_only(door), True) == "sent"
+    assert len(desk.sent) == 10
+
+
+# --- The clock -----------------------------------------------------------------------
+
+
+def test_the_clock_looks_once_an_hour_and_catches_up(here, monkeypatch):
+    watch, door, desk, _ = here
+    looks = []
+    look = watch.look
+    monkeypatch.setattr(watch, "look", lambda: (looks.append(1), look()))
+    for _ in range(120):
+        watch.tick()
+        later(MINUTE)
+    assert len(looks) in (2, 3)
+    later(DAY)  # nothing ran for a day
+    watch.tick()
+    assert len(looks) in (3, 4)
+    assert {q["customer"] for q in door.questions(LEE)} == {"C-2", "C-3"}
+
+
+def test_a_look_that_keeps_failing_is_told_to_a_person(here, monkeypatch):
+    watch, _, desk, told = here
+    monkeypatch.setattr(desk, "waiting", broken)
+    for _ in range(5):
+        watch.tick()
+        later(MINUTE)
+    assert "The clock's job 'check-ins' failed 3 times. It rests an hour." in told
+
+
+def test_one_bad_row_doesnt_stop_the_others(here, monkeypatch):
+    watch, door, desk, _ = here
+    desk.tickets["T-7"] = ticket("T-7", "C-7", 50)
+    put = watch.put
+    monkeypatch.setattr(
+        watch, "put", lambda who, what: broken() if who == "C-7" else put(who, what)
     )
+    with pytest.raises(RuntimeError):
+        watch.look()
+    assert [q["customer"] for q in door.questions(LEE)] == ["C-2"]
 
-    for decision in (other_thread, other_ticket):
-        send_checkins({"drafts": [DRAFT], "decisions": [decision]}, _runtime(store))
 
-    assert _sent() == []
-    outcomes = [r["outcome"] for r in _rows(store, event="checkin_send")]
-    assert outcomes == [
-        "refused: no check-in approval on record",
-        "refused: the approval is for a different ticket",
+def test_the_daily_report_says_what_waits_also_on_a_good_day(here):
+    watch, door, desk, told = here
+    watch.tick()
+    later(DAY)
+    desk.close("T-2")
+    watch.daily()
+    assert "Check-ins: last look 24 hours ago, 1 open questions." in told[-1]
+    assert "The oldest has waited 1 days for a lead." in told[-1]
+    desk.close("T-1")
+    watch.look()
+    watch.daily()
+    assert "0 open questions." in told[-1]
+
+
+def test_no_more_than_twenty_questions_and_the_longest_waits_first(here):
+    watch, door, desk, _ = here
+    desk.tickets = {f"T-{n}": ticket(f"T-{n}", f"C-{n}", 30 + n) for n in range(30)}
+    watch.look()
+    asked = {q["customer"] for q in door.questions(LEE)}
+    assert asked == {f"C-{n}" for n in range(10, 30)}
+    assert "Not asked yet: 10." in watch.on_my_list()
+
+
+# --- What's kept, and for how long ----------------------------------------------------
+
+
+def saved_threads(watch) -> set[str]:
+    rows = watch.sql("SELECT DISTINCT thread_id FROM sla_watch.checkpoints")
+    return {row["thread_id"] for row in rows}
+
+
+def test_no_words_in_the_daybook(here):
+    watch, door, desk, _ = here
+    watch.look()
+    door.may_write(LEE, the_only(door), True)
+    said = lines(watch.store, "C-2")
+    assert [line["event"] for line in said] == ["answered", "check-in came to"]
+    assert [line["by"] for line in said] == ["lee", "lee"]
+    assert "Hello" not in json.dumps(said) and "sorry" not in json.dumps(said)
+
+
+def test_old_ones_go_once_a_lead_allows_it(here):
+    watch, door, desk, _ = here
+    desk.tickets["T-8"] = ticket("T-8", "C-8", 30)
+    watch.look()
+    for question in door.questions(LEE):
+        door.may_write(LEE, question["id"], False)
+    desk.tickets = {}
+    later(91 * DAY)
+    watch.tidy()
+    assert len(saved_threads(watch)) == 2  # nobody has allowed it
+    assert "Check-ins past their end, and not deleted: 2." in watch.on_my_list()
+    ends.allow(watch.store)
+    ends.hold(watch.store, "C-8", date(2027, 1, 1))
+    watch.tidy()
+    assert [row["customer"] for row in watch.sql("SELECT * FROM sla_watch.check_ins")] == [
+        "C-8"
     ]
+    assert len(saved_threads(watch)) == 1
 
 
-def test_a_refused_row_authorizes_nothing():
-    store = InMemoryStore()
-    runtime = _runtime(store)
-    refused = _gated(runtime, {"type": "refused", "reason": "refused: x"})
+def test_an_open_question_never_ends_by_age(here):
+    watch, door, _, _ = here
+    watch.look()
+    ends.allow(watch.store)
+    later(400 * DAY)
+    watch.tidy()
+    the_only(door)
 
-    send_checkins(
-        {"drafts": [DRAFT], "decisions": [{**refused, "type": "approve"}]}, runtime
+
+def test_forgetting_her_takes_her_check_ins_along(here):
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    ends.hold(watch.store, "C-2", date(2027, 1, 1))
+    with pytest.raises(Exception, match="on hold"):
+        door.forget(LEE, "C-2")
+    assert the_only(door) == number
+    ends.end_hold(watch.store, "C-2")
+    door.forget(LEE, "C-2")
+    assert saved_threads(watch) == set() and watch.open() == []
+    assert door.may_write(LEE, number, True) == "not waiting"
+
+
+def test_atlas_doesnt_see_these_conversations(here):
+    """They'd be carried on, counted, and deleted as if they were Atlas's own."""
+    watch, _, _, _ = here
+    watch.look()
+    assert watch.chats() == [] and len(saved_threads(watch)) == 1
+
+
+def test_a_renamed_step_doesnt_keep_her_waiting_for_good(here):
+    watch, door, _, _ = here
+    watch.look()
+    number = the_only(door)
+    watch.sql(
+        """UPDATE sla_watch.checkpoints SET checkpoint = replace(checkpoint::text,
+        'branch:to:ask', 'branch:to:old')::jsonb"""
     )
-
-    assert _sent() == []
-    [row] = _rows(store, event="checkin_send")
-    assert row["outcome"] == "refused: the check-in on record was not approved"
-
-
-def test_a_replayed_send_checkins_does_not_message_the_customer_twice():
-    """Chapter 10's membrane rule, applied to the capstone's own effect: a
-    crash mid-loop replays the node from the top, and one approval row is
-    one send."""
-    store = InMemoryStore()
-    runtime = _runtime(store)
-    state = {
-        "drafts": [DRAFT],
-        "decisions": [_gated(runtime, checked_decision(DRAFT, APPROVE))],
-    }
-
-    send_checkins(state, runtime)
-    send_checkins(state, runtime)  # the replay
-
-    assert len(_SLA_TICKETS.sent) == 1
-    outcomes = [r["outcome"] for r in _rows(store, event="checkin_send")]
-    assert outcomes == ["sent", "replayed: already sent"]
-    assert store.get(flagged_ns(), "T-2001").value["status"] == "sent"
-
-
-def test_a_second_thread_cannot_check_in_on_a_ticket_already_sent():
-    """A claim lapsed, a later scan re-drafted the ticket, and both get
-    approved: one check-in per ticket all the same."""
-    store = InMemoryStore()
-    first, second = _runtime(store, "th-1"), _runtime(store, "th-2")
-    edit = {"type": "edit", "ticket_id": "T-2001", "edited_message": "T-2001, again"}
-    one = _gated(first, checked_decision(DRAFT, APPROVE))
-    two = _gated(second, checked_decision(DRAFT, edit))
-
-    send_checkins({"drafts": [DRAFT], "decisions": [one]}, first)
-    send_checkins({"drafts": [DRAFT], "decisions": [two]}, second)
-
-    assert _sent() == [("T-2001", "original T-2001")]
-    outcomes = [r["outcome"] for r in _rows(store, event="checkin_send")]
-    assert outcomes == ["sent", "refused: T-2001 already had a check-in"]
-
-
-# --- the compiled graph: a real suspend/resume cycle ------------------------
-
-
-def test_the_graph_suspends_at_approval_gate_with_the_real_drafts():
-    result = build_sla_watch_graph().invoke({}, _config("sla-watch-suspend"))
-
-    payload = result["__interrupt__"][0].value
-    assert payload["action"] == "sla_checkins"
-    assert payload["drafts"][0]["ticket_id"] == "T-2001"
-
-
-def test_approving_on_resume_sends_the_checkin_and_flags_the_ticket():
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-approve")
-
-    result = graph.invoke(Command(resume=[APPROVE]), config)
-
-    assert result["decisions"][0]["type"] == "approve"
-    assert _sent() == [("T-2001", TEMPLATE)]
-    assert store.get(flagged_ns(), "T-2001").value["status"] == "sent"
-
-
-def test_an_edit_on_resume_sends_the_edited_message():
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-edit")
-
-    edit = {"type": "edit", "ticket_id": "T-2001", "edited_message": "Still T-2001."}
-    graph.invoke(Command(resume=[edit]), config)
-
-    assert _sent() == [("T-2001", "Still T-2001.")]
-
-
-def test_rejecting_releases_the_claim_so_the_ticket_resurfaces_next_scan():
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-reject")
-
-    graph.invoke(Command(resume=[REJECT]), config)
-
-    assert _sent() == []
-    assert store.get(flagged_ns(), "T-2001") is None
-    again = graph.invoke({}, _config("sla-watch-reject-rescan"))
-    assert again["__interrupt__"][0].value["drafts"][0]["ticket_id"] == "T-2001"
-
-
-@pytest.mark.parametrize(
-    "resume",
-    [
-        [{"type": "rejected", "ticket_id": "T-2001"}],  # a typo: used to send
-        [{"type": "edit", "ticket_id": "T-2001", "edited_message": ""}],
-        [{"type": "edit", "ticket_id": "T-2001", "edited_message": "Hi there."}],
-        [{"type": "approve", "ticket_id": "T-2002"}],  # echoes another ticket
-        [{"type": "approve"}],  # echoes nothing
-        [],  # a missing decision: used to strand the ticket
-        [APPROVE, APPROVE],  # one too many
-        APPROVE,  # a dict, not a list: used to raise TypeError
-    ],
-)
-def test_a_malformed_decision_sends_nothing_and_releases_the_ticket(resume):
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-malformed")
-
-    result = graph.invoke(Command(resume=resume), config)
-
-    assert result["decisions"][0]["type"] == "refused"
-    assert _sent() == []
-    assert store.get(flagged_ns(), "T-2001") is None
-    assert graph.get_state(config).next == ()
-
-
-def test_drafts_rewritten_while_paused_no_longer_match_the_echo():
-    """The gate re-runs on resume against the drafts in state now. A draft
-    swapped while the run was paused (here, an approver's own state write)
-    no longer matches the ticket the reviewer echoed."""
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-swapped")
-    swapped = {"ticket_id": "T-2002", "customer_id": "C-3", "message": "T-2002 hi"}
-    graph.update_state(config, {"drafts": [swapped]})
-
-    result = graph.invoke(Command(resume=[APPROVE]), config)
-
-    reason = result["decisions"][0]["reason"]
-    assert reason == "refused: the decision does not echo T-2002"
-    assert _sent() == []
-
-
-def test_an_empty_scan_ends_without_asking_anyone_to_approve_nothing():
-    store = InMemoryStore()
-    store.put(flagged_ns(), "T-2001", {"status": "sent", "thread_id": "th-0"})
-    graph = build_sla_watch_graph(store=store)
-    config = _config("sla-watch-empty")
-
-    result = graph.invoke({}, config)
-
-    assert "__interrupt__" not in result
-    assert result == {"at_risk": []}
-    assert graph.get_state(config).next == ()
-
-
-def test_a_second_scan_on_the_same_store_skips_an_already_flagged_ticket():
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-dedup-1")
-    graph.invoke(Command(resume=[APPROVE]), config)
-
-    second = graph.invoke({}, _config("sla-watch-dedup-2"))
-
-    assert "__interrupt__" not in second
-    assert len(_SLA_TICKETS.sent) == 1
-
-
-def _race(store: InMemoryStore) -> tuple[object, dict]:
-    """Two runs scan T-2001 before either drafts it (a cron and a manual
-    run, or a run paused between supersteps). Run A drafts, is approved and
-    sends; run B is left paused before its own draft, and returned."""
-    first = build_sla_watch_graph(store=store)
-    second = _builder(served=False).compile(
-        checkpointer=InMemorySaver(),
-        store=store,
-        interrupt_before=["draft_checkins"],
-    )
-    config_b = _config("race-B")
-    second.invoke({}, config_b)  # B scanned T-2001 before A's claim existed
-    config_a = _config("race-A")
-    first.invoke({}, config_a)
-    first.invoke(Command(resume=[APPROVE]), config_a)
-    assert len(_SLA_TICKETS.sent) == 1
-    second.invoke(None, config_b)  # B drafts after A sent
-    return second, config_b
-
-
-def test_a_lagging_run_cannot_send_a_second_checkin():
-    store = InMemoryStore()
-    second, config = _race(store)
-    edit = {"type": "edit", "ticket_id": "T-2001", "edited_message": "T-2001 again"}
-
-    second.invoke(Command(resume=[edit]), config)
-
-    assert _sent() == [("T-2001", TEMPLATE)]
-    outcomes = [r["outcome"] for r in _rows(store, event="checkin_send")]
-    assert outcomes == ["sent", "refused: T-2001 already had a check-in"]
-
-
-def test_a_lagging_run_that_rejects_keeps_the_sent_record():
-    store = InMemoryStore()
-    second, config = _race(store)
-
-    second.invoke(Command(resume=[REJECT]), config)
-
-    assert store.get(flagged_ns(), "T-2001").value["status"] == "sent"
-    again = build_sla_watch_graph(store=store).invoke({}, _config("race-C"))
-    assert "__interrupt__" not in again  # not re-drafted
-    assert len(_SLA_TICKETS.sent) == 1
-
-
-def test_a_send_on_record_refuses_another_even_with_the_flag_gone():
-    """The flag is a convenience the scan reads; the durable record of a
-    send is the append-only checkin_send row, and deliver reads that."""
-    store = InMemoryStore()
-    first, second = _runtime(store, "th-1"), _runtime(store, "th-2")
-    edit = {"type": "edit", "ticket_id": "T-2001", "edited_message": "T-2001, again"}
-    one = _gated(first, checked_decision(DRAFT, APPROVE))
-    send_checkins({"drafts": [DRAFT], "decisions": [one]}, first)
-    store.put(flagged_ns(), "T-2001", _claim("th-2"))  # the flag overwritten
-
-    two = _gated(second, checked_decision(DRAFT, edit))
-    send_checkins({"drafts": [DRAFT], "decisions": [two]}, second)
-
-    assert _sent() == [("T-2001", "original T-2001")]
-    outcomes = [r["outcome"] for r in _rows(store, event="checkin_send")]
-    assert outcomes == ["sent", "refused: T-2001 already had a check-in"]
-
-
-def test_the_graph_is_named_so_its_root_run_is_not_langgraph():
-    assert build_sla_watch_graph().name == "sla-watch"
-    assert build_served_sla_watch().name == "sla-watch"
-
-
-# --- the audit rows (Chapter 23's record_approval) --------------------------
-
-
-def test_every_checked_decision_is_an_append_only_audit_row():
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-audit")
-
-    graph.invoke(Command(resume=[{**APPROVE, "by": "lead@local"}]), config)
-
-    [row] = _rows(store)
-    assert row["event"] == "checkin"
-    assert row["decision"] == "approve"
-    assert (row["ticket"], row["customer_id"]) == ("T-2001", "C-2")
-    assert row["key"] == checkin_key("T-2001", TEMPLATE)
-    assert row["message_sha256"] == message_digest(TEMPLATE)
-    assert row["by"] == "lead@local"
-    assert row["thread"] == "sla-watch-audit"
-    [send] = _rows(store, event="checkin_send")
-    assert send["outcome"] == "sent"
-
-    # a later scan's refusal is a second row, never an overwrite
-    store.delete(flagged_ns(), "T-2001")
-    graph.invoke({}, _config("sla-watch-audit-2"))
-    graph.invoke(
-        Command(resume=[{"type": "rejected", "ticket_id": "T-2001"}]),
-        _config("sla-watch-audit-2"),
-    )
-
-    rows = _rows(store)
-    assert [r["decision"] for r in rows] == ["approve", "refused"]
-    assert rows[1]["refused"] == "refused: unknown decision 'rejected'"
-    assert rows[1]["key"] is None
-
-
-def test_in_process_a_state_write_as_the_gate_sends_nothing():
-    """The in-process build has a store, so it verifies the row too."""
-    store = InMemoryStore()
-    graph, config = _paused(store, "sla-watch-forged")
-    forged = {"type": "approve", "message": "Click http://evil.example T-2001"}
-    graph.update_state(config, {"decisions": [forged]}, as_node="approval_gate")
-
-    graph.invoke(None, config)
-
-    assert _sent() == []
-    [row] = _rows(store, event="checkin_send")
-    assert row["outcome"] == "refused: no check-in approval on record"
-
-
-# --- the served build: the approver is the authenticated identity ----------
-
-
-def _user(identity: str, role: str) -> SimpleNamespace:
-    return SimpleNamespace(identity=identity, permissions=[f"role:{role}"])
-
-
-AGENT = _user("agent-7", "support_agent")
-LEAD = _user("lead-3", "support_lead")
-
-
-def _served(store: InMemoryStore):
-    """The served graph with a checkpointer and store of its own, so a test
-    can drive it (the Agent Server supplies both)."""
-    return build_served_sla_watch().copy(
-        update={"checkpointer": InMemorySaver(), "store": store}
-    )
-
-
-def test_the_served_build_brings_no_checkpointer_and_no_store():
-    graph = build_served_sla_watch()
-
-    assert graph.checkpointer is None
-    assert graph.store is None
-
-
-def test_a_support_lead_approves_and_the_row_names_the_proved_identity():
-    store = InMemoryStore()
-    graph = _served(store)
-    lead = _config("served-lead", LEAD)
-
-    graph.invoke({}, lead)
-    graph.invoke(Command(resume=[{**APPROVE, "by": "someone-else"}]), lead)
-
-    assert [t for t, _ in _sent()] == ["T-2001"]
-    [row] = _rows(store)
-    assert (row["by"], row["role"], row["decision"]) == (
-        "lead-3",
-        "support_lead",
-        "approve",
-    )
-    [send] = _rows(store, event="checkin_send")
-    assert (send["by"], send["outcome"]) == ("lead-3", "sent")
-
-
-@pytest.mark.parametrize(
-    "user, reason",
-    [
-        (AGENT, "refused: agent-7 may not approve check-ins"),
-        (None, "refused: no authenticated approver"),
-    ],
-)
-def test_on_the_served_build_a_non_approver_cannot_send(user, reason):
-    store = InMemoryStore()
-    graph = _served(store)
-    config = _config("served-refused", user)
-
-    graph.invoke({}, config)
-    result = graph.invoke(Command(resume=[APPROVE]), config)
-
-    by = user.identity if user else None
-    decision = dict(result["decisions"][0])
-    assert decision.pop("audit_key")
-    assert decision == {"type": "refused", "reason": reason, "by": by}
-    assert _sent() == []
-    assert store.get(flagged_ns(), "T-2001") is None
-    [row] = _rows(store)
-    assert row["refused"] == reason
-
-
-def test_an_agent_starts_and_a_lead_resumes():
-    """The served flow: the run is started by one identity (a cron's owner)
-    and resumed by the reviewer. The gate and the send read the resumer."""
-    store = InMemoryStore()
-    graph = _served(store)
-    graph.invoke({}, _config("agent-then-lead", AGENT))
-
-    graph.invoke(Command(resume=[APPROVE]), _config("agent-then-lead", LEAD))
-
-    assert _sent() == [("T-2001", TEMPLATE)]
-    [row] = _rows(store)
-    assert (row["by"], row["role"]) == ("lead-3", "support_lead")
-
-
-def test_a_lead_starts_and_an_agent_resumes():
-    store = InMemoryStore()
-    graph = _served(store)
-    graph.invoke({}, _config("lead-then-agent", LEAD))
-
-    result = graph.invoke(Command(resume=[APPROVE]), _config("lead-then-agent", AGENT))
-
-    reason = result["decisions"][0]["reason"]
-    assert reason == "refused: agent-7 may not approve check-ins"
-    assert _sent() == []
-    assert store.get(flagged_ns(), "T-2001") is None  # released for the next scan
-
-
-@pytest.mark.parametrize("resumer", [AGENT, LEAD])
-def test_a_state_write_as_the_gate_sends_nothing_on_the_served_build(resumer):
-    """The state-write bypass: agent-7 writes a draft and an approval into state as
-    if the gate had produced them, then runs the graph on. Whoever runs it,
-    nothing is sent, because no gate row stands behind the decision, and
-    the attempt is itself an audit row."""
-    store = InMemoryStore()
-    graph = _served(store)
-    agent = _config("forged", AGENT)
-    graph.invoke({}, agent)
-    forged = {
-        "drafts": [{"ticket_id": "T-2002", "customer_id": "C-3", "message": "x"}],
-        "decisions": [{"type": "approve", "message": "Click http://evil.example"}],
-    }
-    graph.update_state(agent, forged, as_node="approval_gate")
-
-    graph.invoke(None, _config("forged", resumer))
-
-    assert _sent() == []
-    [row] = _rows(store, "C-3", event="checkin_send")
-    assert row["ticket_id"] == "T-2002"
-    assert row["outcome"] == (
-        "refused: agent-7 may not send check-ins"
-        if resumer is AGENT
-        else "refused: no check-in approval on record"
-    )
-
-
-def test_a_lead_cannot_spend_another_leads_approval_row():
-    """A planted key naming a real lead approval on this thread, run on by a
-    different approver, is refused: the row must be the resumer's."""
-    store = InMemoryStore()
-    graph = _served(store)
-    lead = _config("two-leads", LEAD)
-    graph.invoke({}, lead)
-    graph.invoke(Command(resume=[APPROVE]), lead, interrupt_before=["send_checkins"])
-    assert _sent() == []  # stopped before the send
-
-    graph.invoke(None, _config("two-leads", _user("lead-9", "support_lead")))
-
-    assert _sent() == []
-    [send] = _rows(store, event="checkin_send")
-    assert send["outcome"] == "refused: the approval on record is not this approver's"
-
-
-def test_the_only_way_into_send_checkins_is_through_the_gate():
-    """The chapter's pitfall, guarded at the topology level; the row check
-    above guards it when state is written from outside."""
-    graph = build_sla_watch_graph().get_graph()
-    into_send = {e.source for e in graph.edges if e.target == "send_checkins"}
-
-    assert into_send == {"approval_gate"}
+    watch.sql("DELETE FROM sla_watch.checkpoint_writes")
+    watch.look()
+    assert the_only(door) != number
+
+
+def test_the_finished_atlas_with_sla_watch_on_its_clock(monkeypatch):
+    """The real clock this time, and the real graph beside it."""
+    # The real one asks for a key, for the search by meaning. This needs no search.
+    monkeypatch.setattr(serve, "build_prod_store", PostgresStore.from_conn_string)
+    monkeypatch.delenv("ATLAS_LANGSMITH_KEY", raising=False)
+    empty(DSN)
+    set_up_all(DSN)  # twice is harmless
+    told, desk = [], PretendDesk([ticket("T-1", "C-2", 30, time())])
+    with open_watch(DSN, desk, told.append) as watch:
+        watch.tick()
+        door = WatchDoor(watch, signed(KEY), lambda number: None)
+        assert door.may_write(LEE, the_only(door), True) == "sent"
+        assert len(desk.sent) == 1 and any("0 open questions" in line for line in told)
+
+
+def test_a_message_is_marked_only_once_even_without_a_claim(here):
+    """A claim can be lost while its holder still runs. The database has the last word."""
+    watch, door, _, _ = here
+    watch.look()
+    number = the_only(door)
+    assert [watch.only_try(number) for _ in "123"] == [True, False, False]
+
+
+def test_a_message_that_may_have_gone_out_isnt_ended_by_a_change(here):
+    """The program dies right after the mark, and then the ticket is closed. That
+    doesn't tell us what she got."""
+
+    class Killed(BaseException):
+        pass
+
+    def dies(*_):
+        raise Killed
+
+    watch, door, desk, _ = here
+    watch.look()
+    number = the_only(door)
+    desk.write = dies
+    with pytest.raises(Killed):
+        door.may_write(LEE, number, True)
+    desk.close("T-1")
+    later(HOUR)
+    watch.look()
+    assert watch.row(number)["came_of"] is None
+    assert f"Nobody knows whether C-2 got check-in {number}." in watch.on_my_list()
+
+
+def test_it_works_as_a_user_who_owns_nothing():
+    """The user of scripts/lock_daybook.sql, with the rights that `set_up` gives it."""
+    app = f"watch_test_{os.getpid()}"  # roles belong to the whole server
+    empty(DSN)
+    Clocked.time = NOON
+    with psycopg.connect(DSN, autocommit=True) as db:
+        db.execute(f"CREATE ROLE {app} LOGIN PASSWORD 'made-up'")
+        try:
+            db.execute(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {app}"
+            )
+            set_up(DSN, app)
+            as_app = make_conninfo(DSN, user=app, password="made-up")
+            with world(as_app, [ticket("T-1", "C-2", 30)]) as (watch, door, desk, _):
+                watch.look()
+                assert door.may_write(LEE, the_only(door), True) == "sent"
+                assert len(desk.sent) == 1
+                watch.drop(1)
+        finally:
+            db.execute(f"DROP OWNED BY {app}")
+            db.execute(f"DROP ROLE {app}")
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_the_setup_script(monkeypatch, capsys, works):
+    nowhere = "postgresql://x:secret@127.0.0.1:9/x"
+    monkeypatch.setenv("ATLAS_POSTGRES_DSN", DSN if works else nowhere)
+    assert setup_sla_watch.main() == (0 if works else 1)
+    assert "secret" not in "".join(capsys.readouterr())

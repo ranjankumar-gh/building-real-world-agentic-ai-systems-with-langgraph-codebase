@@ -50,7 +50,6 @@ ONE_WORLD = RLock()  # the swap is for the whole process, so one world at a time
 SERVICES = {  # what acts, under the name that its module gives it
     "charge_refund": effects.charge_refund,
     "find_refund": effects.find_refund,
-    "_SLA_TICKETS": tools._SLA_TICKETS,
 }
 BOOKS = [(effects, "_REFUNDS"), (effects, "_LEDGER"), (naive, "_REFUNDS")]
 BOOKS += [(tools, "_TICKETS")]
@@ -63,19 +62,15 @@ class World:
         self.changed: list[str] = []
         self.paid: dict[str, str] = {}
         self.tickets = {"T-1001": {"status": "open", "priority": "normal", "notes": []}}
-        self.check_ins = CheckIns(self.changed)
         self.services = {
             "charge_refund": self.charge_refund,
             "find_refund": self.paid.get,
-            "_SLA_TICKETS": self.check_ins,
         }
         self.acts: dict[str, Callable] = {
             "set_ticket_status": self.set_ticket_status,
-            "send_checkin": self.check_ins.send_message,
         }
         self.looks: dict[str, Callable] = {
             "lookup_ticket": self.lookup_ticket,
-            "list_at_risk_tickets": self.check_ins.at_risk,
         }
 
     def charge_refund(self, key: str, ticket_id: str, amount: float) -> str:
@@ -94,19 +89,6 @@ class World:
         self.tickets[ticket_id]["status"] = status
         self.changed.append(f"{ticket_id} is {status}")
         return f"Ticket {ticket_id} set to {status}."
-
-
-class CheckIns(tools._SLATicketBackend):
-    """Chapter 27's service, on a pile of its own. What it sends is a change too."""
-
-    def __init__(self, changed: list[str]) -> None:
-        super().__init__([dict(t) for t in tools._SLA_TICKETS._tickets])
-        self.changed = changed
-
-    def send_message(self, key: str, ticket_id: str, message: str) -> str:
-        if key not in self._receipts:
-            self.changed.append(f"check-in for {ticket_id}")
-        return super().send_message(key, ticket_id, message)
 
 
 class Locked(dict):

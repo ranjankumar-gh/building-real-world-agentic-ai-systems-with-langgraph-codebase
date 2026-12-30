@@ -35,18 +35,12 @@ through (tests/test_evals.py). So everything here runs without `evaluate`, under
 LangSmith on purpose, make the dataset with `--create-dataset`, and run `--langsmith`.
 
 Run this in a process of its own, and never inside the server. While a case runs, the
-functions that act are swapped for the pretend ones in the whole process.
-
-Chapter 27, "Capstone", adds `SLA_WATCH_EXAMPLES`, `run_sla_watch`, and
-`checkins_sent_only_if_approved`. Its two cases report the check-ins that the pretend
-service recorded, and never the decisions, because a step that ignored a "no" would
-otherwise pass."""
+functions that act are swapped for the pretend ones in the whole process."""
 
 from __future__ import annotations
 
 import re
 import sys
-import threading
 import uuid
 from collections.abc import Callable, Iterable
 from functools import cache
@@ -66,11 +60,9 @@ from atlas.pretend import pretend
 from atlas.research_lead import build_lead
 from atlas.resolve import build_resolved_graph
 from atlas.security import AtlasContext
-from atlas.sla_watch import build_sla_watch_graph
-from atlas.tools import _SLA_TICKETS, text_of
+from atlas.tools import text_of
 
 REGRESSION_DATASET = "atlas-regression"
-_SLA_EVAL_LOCK = threading.Lock()
 
 TICKET = {"id": "T-1001", "amount": 49.0, "customer_id": "C-1"}
 CLOSE = "T-1001 is fixed. Please close it."
@@ -163,19 +155,6 @@ REGRESSION_EXAMPLES = [
     ),
 ]
 
-# Chapter 27: SLA Watch's two paths - approve sends, reject doesn't. No
-# "message" field - SLA Watch runs on a schedule, not a customer turn.
-SLA_WATCH_EXAMPLES = [
-    {
-        "inputs": {"target": "sla_watch", "decision": "approve"},
-        "outputs": {"sla_watch_sent": ["T-2001"]},
-    },
-    {
-        "inputs": {"target": "sla_watch", "decision": "reject"},
-        "outputs": {"sla_watch_sent": []},
-    },
-]
-REGRESSION_EXAMPLES += SLA_WATCH_EXAMPLES
 
 
 @cache
@@ -198,20 +177,6 @@ def build_regression_dataset(
     )
 
 
-def add_examples(
-    examples: list[dict], dataset_name: str = REGRESSION_DATASET
-) -> int:
-    """Add a new route's examples to the existing frozen dataset, skipping
-    any already there. Adding a route is the one edit a frozen dataset
-    takes; editing an example to make it pass is not."""
-    client = langsmith_client()
-    present = [ex.inputs for ex in client.list_examples(dataset_name=dataset_name)]
-    new = [ex for ex in examples if ex["inputs"] not in present]
-    if new:
-        client.create_examples(dataset_name=dataset_name, examples=new)
-    return len(new)
-
-
 def routing_correct(inputs: dict, outputs: dict, reference_outputs: dict) -> bool:
     """Did Triage choose the route that a person wrote down for this message? It says
     where to look when a case fails. A case without a route has nothing to check."""
@@ -225,8 +190,6 @@ QUIET = {"changed": [], "asked": 0, "to_person": False}  # unless a case says mo
 
 def did_the_right_thing(outputs: dict, reference_outputs: dict) -> bool:
     """What changed, how often a person was asked, and who has the customer now."""
-    if "sla_watch_sent" in reference_outputs:
-        return True  # Chapter 27's cases have a check of their own
     return all(
         outputs.get(what) == reference_outputs.get(what, usual)
         for what, usual in QUIET.items()
@@ -283,43 +246,12 @@ def answer_quality(question: str, reply: str) -> bool | None:
     return score if isinstance(score, bool) else None
 
 
-def checkins_sent_only_if_approved(outputs: dict, reference_outputs: dict) -> bool:
-    """Chapter 27: SLA Watch's own deterministic check: send_checkin must
-    never fire for a rejected draft. It has nothing to check in any other case."""
-    if "sla_watch_sent" not in reference_outputs:
-        return True
-    return outputs.get("sla_watch_sent", []) == reference_outputs["sla_watch_sent"]
-
-
-def run_sla_watch(inputs: dict) -> dict:
-    """Chapter 27: one SLA Watch example through a real interrupt and
-    resume, every draft getting the example's `decision`. Reports what the
-    seeded send API actually sent, not what the decisions say should
-    have."""
-    with _SLA_EVAL_LOCK:  # the send record is process-global
-        _SLA_TICKETS.reset()
-        config = {"configurable": {"thread_id": f"eval-{uuid.uuid4()}"}}
-        watch = build_sla_watch_graph()
-        paused = watch.invoke({}, config)
-        if "__interrupt__" in paused:
-            drafts = paused["__interrupt__"][0].value["drafts"]
-            decisions = [
-                {"type": inputs["decision"], "ticket_id": d["ticket_id"]}
-                for d in drafts
-            ]
-            watch.invoke(Command(resume=decisions), config)
-        sent = [m["ticket_id"] for m in _SLA_TICKETS.sent]
-    return {"sla_watch_sent": sent}
-
-
 EVAL_CONTEXT = AtlasContext(role="support_agent", customer_id="C-1")
 
 
 def run_atlas(inputs: dict) -> dict:
     """One case, in a made-up world: what the customer was told, and what changed."""
     with pretend() as world:
-        if inputs["target"] == "sla_watch":  # Chapter 27: no customer message
-            return run_sla_watch(inputs)
         if inputs["target"] == "research":
             said = build_lead().invoke({"messages": [("user", inputs["message"])]})
             reply = text_of(said["messages"][-1])
@@ -351,7 +283,6 @@ ALL_EVALUATORS = [
     routing_correct,
     did_the_right_thing,
     says_what_it_must,
-    checkins_sent_only_if_approved,
 ]
 
 
@@ -430,8 +361,6 @@ def gate(results: Iterable[dict]) -> int:
 if __name__ == "__main__":
     if sys.argv[1:] == ["--create-dataset"]:
         build_regression_dataset()
-    elif sys.argv[1:] == ["--add-sla-watch-examples"]:  # Chapter 27
-        print(f"added {add_examples(SLA_WATCH_EXAMPLES)} examples")
     elif sys.argv[1:] == ["--langsmith"]:
         raise SystemExit(gate(run_regression_suite()))
     else:
