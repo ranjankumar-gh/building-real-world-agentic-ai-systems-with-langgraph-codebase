@@ -52,7 +52,6 @@ from tests.test_resolve_mounted import (  # noqa: F401  (two are fixtures)
     finished_atlas,
     goes_down,
     on,
-    real_model,
     seeds,
 )
 from tests.test_shared_point import Scripted, call, scripted

@@ -65,8 +65,9 @@ def goes_down(*replies: Any) -> Any:
 
 
 def mount_with(model: Any) -> Any:
-    agent_module.model = model
-    return mount_resolve_agent()
+    with pytest.MonkeyPatch.context() as patch:  # and the real model goes back after
+        patch.setattr(agent_module, "model", model)
+        return mount_resolve_agent()
 
 
 def finished_atlas(
@@ -82,11 +83,6 @@ def finished_atlas(
     return builder.compile(
         checkpointer=saver or InMemorySaver(), store=store or InMemoryStore()
     )
-
-
-@pytest.fixture(autouse=True)
-def real_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_module, "model", agent_module.model)  # put it back after
 
 
 def on(thread: str) -> dict:

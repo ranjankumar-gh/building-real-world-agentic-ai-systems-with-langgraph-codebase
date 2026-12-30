@@ -16,7 +16,6 @@ from tests.test_resolve_mounted import (
     TICKET,
     WHO,
     finished_atlas,
-    real_model,  # noqa: F401
     scripted,
     seeds,  # noqa: F401
 )

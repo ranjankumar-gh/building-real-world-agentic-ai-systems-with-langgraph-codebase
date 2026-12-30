@@ -33,7 +33,6 @@ from tests.test_resolve_mounted import PENDING, finished_atlas, on
 from tests.test_shared_point import Scripted
 from tests.versions import CHANGES
 
-tools._OWNERS["T-1001"] = "C-7"
 TABLES = (
     "CREATE TABLE IF NOT EXISTS paid (key text PRIMARY KEY, receipt text)",
     "CREATE TABLE IF NOT EXISTS asked (key text)",
@@ -123,6 +122,7 @@ def say(what: object) -> None:
 
 def main() -> None:
     dsn, pools, do = sys.argv[1], [], {}
+    tools._OWNERS["T-1001"] = "C-7"
     middleware.summarizer._summary_model = Scripted(messages=iter([]), seen=[])
     keep = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}
     with ConnectionPool(dsn, kwargs=keep, max_size=10, open=True) as saves:

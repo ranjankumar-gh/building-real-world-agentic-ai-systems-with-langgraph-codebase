@@ -24,6 +24,7 @@ capturing session; nothing here changes what they assert.
 import ipaddress
 import os
 import socket
+from copy import deepcopy
 
 import pytest
 
@@ -31,6 +32,22 @@ REFUSED_ENDPOINT = "http://127.0.0.1:9"  # nothing listens on the discard port
 OFFLINE = not os.environ.get("LANGSMITH_API_KEY")
 
 blocked: list[str] = []
+
+
+@pytest.fixture(autouse=True)
+def pretend_shop():
+    """Put the pretend tickets and payments back after each test. The whole process
+    shares them, so a test that closes T-1001 would change what a later file finds."""
+    from atlas import effects, naive, tools
+
+    books = (tools._TICKETS, tools._OWNERS, effects._REFUNDS, effects._LEDGER, naive._REFUNDS)
+    before = deepcopy(books)
+    yield
+    for book, was in zip(books, before):
+        book.clear()
+        book.update(was)
+    naive.refund_calls.clear()
+    tools._SLA_TICKETS.reset()
 
 
 def _is_local(host: object) -> bool:

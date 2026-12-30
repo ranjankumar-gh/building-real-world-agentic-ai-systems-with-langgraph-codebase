@@ -35,7 +35,6 @@ from tests.test_resolve_mounted import (
     finished_atlas,
     goes_down,
     on,
-    real_model,  # noqa: F401
     scripted,
     seeds,  # noqa: F401
 )
