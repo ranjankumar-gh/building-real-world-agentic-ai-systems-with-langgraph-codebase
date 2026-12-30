@@ -73,6 +73,7 @@ from langgraph.store.base import BaseStore, IndexConfig, Item
 from langgraph.store.memory import InMemoryStore
 
 from atlas.middleware import redact_email
+from atlas.models import claude
 
 if typing.TYPE_CHECKING:  # annotations only: langmem stays a lazy import
     from langmem.knowledge.extraction import MemoryStoreManager
@@ -280,7 +281,7 @@ def build_langmem_pipeline(
     from langmem import ReflectionExecutor, create_memory_store_manager
 
     manager = create_memory_store_manager(
-        "claude-sonnet-5",
+        claude(),
         namespace=("customer", "{customer_id}", "langmem"),
         store=store,
     )

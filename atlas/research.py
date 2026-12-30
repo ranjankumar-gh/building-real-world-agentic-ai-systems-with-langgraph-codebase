@@ -120,6 +120,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Overwrite, RetryPolicy, Send
 
 from atlas.middleware import call_limit
+from atlas.models import claude
 from atlas.security import WITHHELD, screen_untrusted
 from atlas.tools import search_kb, text_of, web_search_tool
 
@@ -174,7 +175,7 @@ class SupervisorState(AgentState):
 
 
 supervisor = create_agent(
-    model="claude-sonnet-5",
+    model=claude(),
     tools=[
         make_handoff("web_research", "Delegate a web-search sub-task."),
         make_handoff("doc_research", "Delegate an internal-docs sub-task."),
@@ -202,7 +203,7 @@ def report(specialist: str, finding: str) -> HumanMessage:
 def web_research(state: ResearchState) -> dict:
     """A specialist node: reads its SCOPED assignment, not the transcript."""
     agent = create_agent(
-        model="claude-sonnet-5",
+        model=claude(),
         tools=[web_search_tool],
         middleware=[call_limit],  # the graph's step limit doesn't reach in here
         name="web-research",
@@ -225,7 +226,7 @@ def doc_research(state: ResearchState) -> dict:
     distinct trace name, so a trace tree does not read as the same
     specialist calling itself twice."""
     agent = create_agent(
-        model="claude-sonnet-5",
+        model=claude(),
         tools=[search_kb],
         middleware=[call_limit],
         name="doc-research",

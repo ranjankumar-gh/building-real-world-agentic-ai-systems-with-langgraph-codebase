@@ -65,11 +65,11 @@ from langchain.agents.middleware import (
     ToolErrorMiddleware,
     hook_config,
 )
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from atlas.models import claude
 from atlas.tools import READS
 
 log = logging.getLogger("atlas")
@@ -109,7 +109,7 @@ def redact_email(text: str) -> str:
 
 # --- History summarization: bound context growth, keep recent turns. -------
 summarizer = SummarizationMiddleware(
-    model=init_chat_model("claude-sonnet-5"),
+    model=claude(),
     trigger=("tokens", 4000),  # summarize once history crosses 4k tokens
     keep=("messages", 20),  # always keep the 20 most recent messages verbatim
 )

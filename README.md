@@ -107,15 +107,17 @@ without one - they are not required for the rest of the suite to pass.
   `DEV_IDENTITIES` are made up, and `verify_token` is what a real login replaces.
 - **Chapter 24, Patterns from Production.** `atlas/ends.py` says how long each kind of thing is
   kept, or why it has no end, and `Copy.sweep` deletes what's over, once a day. It's off until a
-  lead has called `Door.allow_cleaning`. Until then, the daily report counts what would go. The days
-  are guesses: set your own first, because a yes is only good for the days that were set then.
+  lead has called `Door.allow_cleaning`. Until then, the daily report counts what would go, and
+  `Door.past_its_end` gives a lead the list. The days are guesses: set your own first, because a yes is only good for the days that were set then.
   `Door.hold` keeps everything of one customer until `Door.end_hold`. The daily report asks about
   the hold when its day has come, and it names who's stopped, who has asked to be forgotten and is
-  still here, and what has no end. After you've put back a backup, turn the cleaning off, and take the
-  holds and the stops from the daybook, before you start Atlas. The search of the help pages gives up
+  still here, and what has no end. After you've put back a backup, turn the cleaning off, and put
+  back the holds, the stops, and the open requests from the daybook, before you start Atlas. The search of the help pages gives up
   after ten seconds. The monthly count of tokens has a row for each call. The store that `run_research`
   could keep its findings in is gone. `tests/test_ends.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the
   tables there, and is skipped without it.
+  Every model that Atlas uses comes from `atlas/models.py`, which gives up after ten minutes of
+  silence. The client tries three times, so one silent call takes half an hour.
 
 ## Reading paths
 

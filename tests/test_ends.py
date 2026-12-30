@@ -257,13 +257,52 @@ def test_what_was_deleted_is_in_the_daybook_as_numbers(door):
     end(here, ADA, here.message(ADA, "My name is Ada Smith"))
     later(400)
     here.copy.sweep()
-    [line] = lines(here.store, "C-7")
     counts = {"budget": 1, "conversation": 1, "spend": 1, "to_read": 1}
-    assert line.pop("at") and line == {
-        "event": "cleaned", "by": "the clock", "deleted": counts
-    }
+    first, second = lines(here.store, "C-7")
+    assert first.pop("at") <= second.pop("at")
+    assert first == {"event": "wants to clean", "by": "the clock", "over": counts}
+    assert second == {"event": "cleaned", "by": "the clock", "deleted": counts}
     here.copy.sweep()
-    assert len(lines(here.store, "C-7")) == 1
+    assert len(lines(here.store, "C-7")) == 2
+
+
+@pytest.mark.parametrize("event", ["wants to clean", "cleaned"])
+def test_without_the_first_line_nothing_is_deleted(door, monkeypatch, event):
+    here, said = door("Hello.", "Hello."), []
+    for one in (ADA, BEN):
+        end(here, one, here.message(one, "Hi"))
+    later(400)
+    real = ends.write_line
+
+    def no_daybook(store, customer_id, what, *more, **facts):
+        if (customer_id, what) == ("C-7", event):
+            raise OSError("the disk is full")
+        real(store, customer_id, what, *more, **facts)
+
+    monkeypatch.setattr(ends, "write_line", no_daybook)
+    here.copy.send = said.append
+    here.copy.sweep()
+    left = {s.metadata["customer_id"] for s in here.copy.atlas.checkpointer.list(None)}
+    assert left == ({"C-7"} if event == "wants to clean" else set())
+    assert said == ["Couldn't be read or deleted: the daybook, for C-7 (OSError)."]
+
+
+def test_a_name_that_a_model_picked_is_not_in_a_message(door, monkeypatch):
+    here, said = door(), []
+    name = "/findings/ada-smith-is-ill.md"
+    here.store.put(("customer", "C-7", "research"), name, {"content": ["x"]})
+    later(400)
+    where = "customer/C-7/research: a name of its own"
+    assert here.past_its_end(LEAD) == {"C-7": [where]}
+
+    def full(*args):
+        raise OSError(f"can't delete {name}")
+
+    monkeypatch.setattr(here.store, "delete", full)
+    here.copy.send = said.append
+    here.copy.sweep()
+    assert said == [f"Couldn't be read or deleted: {where} (OSError)."]
+    assert "smith" not in daily(here) + str(lines(here.store, "C-7"))
 
 
 @pytest.mark.parametrize("who", ["the clock", "forget"])
@@ -381,7 +420,7 @@ def test_a_part_of_the_report_that_fails_does_not_keep_the_others(door, monkeypa
     here = door()
     here.stop(AGENT, "C-7")
 
-    def broken(atlas):
+    def broken(*about):
         raise ValueError("a save from a version that's gone")
 
     monkeypatch.setattr("atlas.serve.longest_wait", broken)
@@ -481,6 +520,37 @@ def test_the_changes_of_a_conversation_that_is_gone_go_too(door):
     later(20)
     here.copy.sweep()
     assert [r.key for r in here.store.search(changes_ns("C-7"))] == [f"{chat}:c1"]
+
+
+def test_a_lead_can_read_the_list_before_saying_yes(closed_door):
+    here = closed_door("Hello.", "Hello.")
+    mine, his = (here.message(one, "Hi, I'm Ada Smith") for one in (ADA, BEN))
+    end(here, ADA, mine), end(here, BEN, his)
+    assert here.past_its_end(LEAD) == {}
+    later(400)
+    here.hold(LEAD, "C-8", SOON)
+    with pytest.raises(NotAllowed):
+        here.past_its_end(AGENT)
+    listed = here.past_its_end(LEAD)
+    assert list(listed) == ["C-7"] and f"conversation {mine}" in listed["C-7"]
+    assert len(listed["C-7"]) == 4 and "Smith" not in str(listed)
+    assert len(chats(here)) == 2
+
+
+def test_one_that_cannot_be_read_does_not_hide_who_waits(closed_door):
+    """The cleaning is off. Two wait for a colleague, and nobody can read the third."""
+    here = closed_door("Hello.")
+    broken = here.message(BEN, "Hi")
+    end(here, BEN, broken)
+    waits, _ = asked_for_money(here)
+    later(2)
+    with psycopg.connect(DSN, autocommit=True) as db:
+        bad = "UPDATE checkpoint_blobs SET blob = %s, type = 'msgpack' WHERE thread_id = %s"
+        db.execute(bad, [b"\xc1", broken])
+    said = daily(here)
+    assert "longest wait for a person, in hours is 48" in said, said
+    assert f"These conversations can't be read: {broken}." in said
+    here.copy.pick_up()  # and the clock can still look for abandoned runs
 
 
 def test_a_reason_for_conversations_keeps_them_and_nothing_breaks(door, monkeypatch):

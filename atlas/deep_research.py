@@ -81,6 +81,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from atlas.memory import SAFE_ID, build_dev_store
+from atlas.models import claude
 from atlas.research import (
     SECONDS,
     NoAnswer,
@@ -381,7 +382,7 @@ register_harness_profile(
 )
 
 deep_research_agent = create_deep_agent(
-    model="anthropic:claude-sonnet-5",
+    model=claude(),
     system_prompt=LEAD,
     subagents=subagents,
     middleware=[

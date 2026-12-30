@@ -57,7 +57,6 @@ constraints this chapter adds.
 """
 
 from langchain.agents import create_agent
-from langchain.chat_models import init_chat_model
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.graph.state import CompiledStateGraph
@@ -77,6 +76,7 @@ from atlas.middleware import (
     pii,
     summarizer,
 )
+from atlas.models import claude
 from atlas.security import AtlasContext, InjectionGuard, RoleAuthorityGate
 from atlas.tools import lookup_ticket, search_kb, set_ticket_status
 from atlas.tracing import trace_config
@@ -102,7 +102,7 @@ def build_resolve_agent_from_model_id(model_id: str = "claude-sonnet-5"):
 # (token caps, timeouts). This is the module's live default. Claude Sonnet 5
 # thinks by default and rejects `temperature`. `max_tokens` covers the thinking
 # and the answer together, so a cap sized for the answer alone can cut it off.
-model = init_chat_model("claude-sonnet-5", max_tokens=16_000)
+model = claude(max_tokens=16_000)
 
 # Chapter 12: BUDGET (history=4000, retrieved=2000) lives in atlas/context.py, and
 # atlas/graph.py's `triage` and `retrieve` read the same one.
@@ -271,7 +271,7 @@ async def build_resolve_agent() -> CompiledStateGraph:
     )
     mcp_tools = agreed_tools(await client.get_tools())
     return create_agent(
-        model="claude-sonnet-5",
+        model=claude(),
         tools=RESOLVE_TOOLS + mcp_tools,
         system_prompt=RESOLVE_PROMPT,
         context_schema=AtlasContext,  # Chapter 23: the same gates as

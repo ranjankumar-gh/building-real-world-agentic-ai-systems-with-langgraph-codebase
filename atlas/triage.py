@@ -32,9 +32,10 @@ from langchain.agents.structured_output import (
     ProviderStrategy,
     StructuredOutputValidationError,
 )
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field
+
+from atlas.models import claude
 
 log = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ TRIAGE_PROMPT = (
 
 # The step tries three times, so the client under it doesn't. `max_tokens` covers
 # the thinking as well as the form.
-triage_model = init_chat_model("claude-sonnet-5", max_tokens=16_000, max_retries=0)
+triage_model = claude(max_tokens=16_000, max_retries=0)
 
 triage_agent = create_agent(
     model=triage_model,

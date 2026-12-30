@@ -55,6 +55,7 @@ from atlas.memory import (
     whole_sentences,
 )
 from atlas.middleware import redact_email
+from atlas.models import claude
 from atlas.security import scan_for_injection
 from atlas.tools import text_of
 
@@ -78,7 +79,7 @@ class Suggestions(BaseModel):
 
 
 extractor = create_agent(
-    model="claude-sonnet-5",
+    model=claude(),
     tools=[],
     response_format=ProviderStrategy(Suggestions),
     system_prompt=(

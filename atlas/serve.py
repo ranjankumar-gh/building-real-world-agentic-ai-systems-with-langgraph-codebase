@@ -314,7 +314,7 @@ class Copy:
     def pick_up(self) -> None:
         """Carry on every run that stopped and that no copy is working on."""
         tries, now = Tries(self.atlas.store), self.now()
-        for _, chat, why in waiting(self.atlas):
+        for _, chat, why in waiting(self.atlas, self.chats(), {}):  # `daily` names the rest
             if why == "unfinished":
                 stopped = self.atlas.get_state(on(chat))
                 if tries.too_soon(stopped.config["configurable"]["checkpoint_id"], now):
@@ -363,7 +363,11 @@ class Copy:
         self.send("\n".join(lines))
 
     def numbers(self) -> list[str]:
-        return [report({WAIT: longest_wait(self.atlas)})]
+        unread: dict[str, Exception] = {}
+        lines = [report({WAIT: longest_wait(self.atlas, None, self.chats(), unread)})]
+        if unread:
+            lines.append(f"These conversations can't be read: {', '.join(sorted(unread))}.")
+        return lines
 
     def not_read(self) -> list[str]:
         stuck = given_up(self.atlas.store, Tries(self.atlas.store))
@@ -391,9 +395,8 @@ class Copy:
         if kinds := ends.without_an_end(store):
             lines.append(f"Nobody has said how long to keep: {', '.join(kinds)}.")
         if not ends.may_clean(store):
-            found, _ = ends.old_things(self.atlas, now, self.quiet_chats(now))
-            free = [who for who in found if not ends.is_kept(store, who)]
-            old = ends.by_kind(thing for who in free for thing in found[who])
+            found = self.over(now)
+            old = ends.by_kind(thing for things in found.values() for thing in things)
             counts = [f"{name} {n}" for name, n in old.items()]
             lines.append(
                 "The cleaning is off until a lead allows it. "
@@ -417,6 +420,18 @@ class Copy:
         """For notes, one conversation at a time over all copies, so she always has two
         places left for herself, and `forget` waits until the reading is over."""
         read_quiet(self.atlas, tries=tries, place=self.place)
+
+    def over(self, now: datetime) -> ends.Things:
+        """What the cleaning would delete, by customer."""
+        found, _ = ends.old_things(self.atlas, now, self.quiet_chats(now))
+        store = self.atlas.store
+        return {who: what for who, what in found.items() if not ends.is_kept(store, who)}
+
+    def chats(self) -> list[str]:
+        """The number of every conversation, whether or not it can be read."""
+        with self.claims.connection() as db:
+            names = db.execute("SELECT DISTINCT thread_id FROM checkpoints")
+            return [row[0] for row in names]
 
     def quiet_chats(self, now: datetime) -> list[str]:
         """Conversations whose last save is past the end. The database looks only at the

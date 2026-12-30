@@ -60,6 +60,7 @@ from openevals.llm import create_llm_as_judge
 
 from atlas.graph_approved import decide, hear
 from atlas.live import how_it_stands
+from atlas.models import claude
 from atlas.planted import QUESTION
 from atlas.pretend import pretend
 from atlas.research_lead import build_lead
@@ -249,8 +250,6 @@ def says_what_it_must(outputs: dict, reference_outputs: dict) -> bool:
     )
 
 
-JUDGE_MODEL = "anthropic:claude-sonnet-5"
-
 ONLINE_CORRECTNESS_PROMPT = """\
 You are grading a customer-support reply. There is no reference answer.
 Score it correct only if it answers what the customer asked, contradicts
@@ -269,7 +268,7 @@ tell to be wrong.
 online_judge = create_llm_as_judge(
     prompt=ONLINE_CORRECTNESS_PROMPT,
     feedback_key="online-correctness",
-    model=JUDGE_MODEL,
+    judge=claude(),
 )
 
 

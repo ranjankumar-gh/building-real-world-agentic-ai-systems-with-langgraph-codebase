@@ -16,7 +16,6 @@ from langchain.agents.structured_output import (
     ProviderStrategy,
     StructuredOutputValidationError,
 )
-from langchain.chat_models import init_chat_model
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite, RetryPolicy
 from pydantic import BaseModel, Field
@@ -30,6 +29,7 @@ from atlas.graph_branching import (
     route_after_retrieve,
     route_from_triage,
 )
+from atlas.models import claude
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ TRIAGE_PROMPT = (
     "Choose 'escalate' if they ask for a person, or if neither of those fits."
 )
 
-triage_model = init_chat_model("claude-sonnet-5", max_tokens=16_000, max_retries=0)
+triage_model = claude(max_tokens=16_000, max_retries=0)
 triage_agent = create_agent(
     model=triage_model,
     tools=[],

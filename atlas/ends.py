@@ -19,22 +19,25 @@ Four things keep the cleaning away, and `take_out` asks about all of them again 
 before it deletes:
 
 - Nobody has allowed it yet. It's off until a lead says yes (`Door.allow_cleaning`), and
-  the daily report counts what's past its end. The yes is for the days that were in the
-  code then. Change one, and Atlas asks again.
+  the daily report counts what's past its end. `Door.past_its_end` gives a lead the list.
+  The yes is for the days that were in the code then. Change one, and Atlas asks again.
 - The customer is stopped, or everybody is (Chapter 23).
 - The customer is on hold: a lead needs what Atlas has about her, for a dispute, say
   (`Door.hold`). A hold has a day to look again. It doesn't end by itself.
 - One of her runs is going. `Copy.sweep` (`atlas/serve.py`) first takes all of her places,
   as an erasure does. If it can't, she's left for tomorrow.
 
-Whatever is deleted leaves one line in the daybook, with how many of each kind. It's
-written after the deletion, so a program that's killed in between leaves none.
+Two lines go in the daybook for each customer: one before, with how many of each kind are
+over, and one after, with how many were deleted. If the first can't be written, nothing is
+deleted. A first line without a second means that it was cut off.
 
 What this doesn't do:
 
 - After you've put back a backup, the yes in it counts, and a hold that's younger than the
-  backup is gone. Before you start any copy, call `Door.allow_cleaning(token, on=False)`,
-  take the holds from the daily duplicate of the daybook, and only then allow it again.
+  backup is gone, and so is a request to be forgotten. Before you start any copy, call
+  `Door.allow_cleaning(token, on=False)`. Find the holds and the open requests in the
+  daily duplicate of the daybook, and call `Door.hold` or `Door.forget` again for each.
+  Only then allow the cleaning again.
 - A conversation that wasn't started through `atlas/live.py`, and that has no ticket, has
   nobody's name on it. So no hold protects it.
 - There's one hold for each customer. A second one takes the place of the first.
@@ -80,6 +83,9 @@ ENDS: dict[str, int | str] = {  # days since the last write, or why there's no s
     "sla_watch": "Chapter 27: a ticket that's gone from here is flagged again",
 }
 FOR_GOOD = {*CHANNELS, ASK_FIRST}  # her wishes: notes without an end, on purpose
+
+
+NAMED_BY_A_MODEL = {"research", "langmem"}  # it could put her words in the name
 
 
 def check(ends: dict[str, int | str]) -> None:
@@ -172,7 +178,8 @@ def old_things(
 def called(thing: Item | str) -> str:
     if isinstance(thing, str):
         return f"conversation {thing}"
-    return f"{'/'.join(thing.namespace)}: {thing.key}"
+    key = "a name of its own" if kind(thing.namespace) in NAMED_BY_A_MODEL else thing.key
+    return f"{'/'.join(thing.namespace)}: {key}"
 
 
 def by_kind(things: Iterable[Item | str]) -> dict[str, int]:
@@ -192,6 +199,11 @@ def take_out(
     store, gone, wrong = atlas.store, [], {}
     if not may_clean(store) or is_kept(store, customer_id):
         return {}
+    line = store, customer_id or None
+    try:
+        write_line(*line, "wants to clean", "the clock", over=by_kind(things))
+    except Exception as exc:  # no line, so nothing is deleted
+        return {f"the daybook, for {customer_id or 'everybody'}": exc}
     for thing in things:
         try:
             if isinstance(thing, str):
@@ -205,9 +217,10 @@ def take_out(
                     gone.append(row)
         except Exception as exc:
             wrong[called(thing)] = exc
-    if gone:
-        counts = by_kind(gone)
-        write_line(store, customer_id or None, "cleaned", "the clock", deleted=counts)
+    try:
+        write_line(*line, "cleaned", "the clock", deleted=by_kind(gone))
+    except Exception as exc:
+        wrong[f"the daybook, for {customer_id or 'everybody'}"] = exc
     return wrong
 
 

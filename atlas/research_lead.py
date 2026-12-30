@@ -47,6 +47,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from atlas.context import is_summary
 from atlas.middleware import call_limit, redact_email
+from atlas.models import claude
 from atlas.security import UNTRUSTED_NOTE, screen_untrusted
 from atlas.tools import search_kb, text_of, web_search_tool
 
@@ -122,14 +123,14 @@ def helper_rules() -> list[AgentMiddleware]:
 
 
 docs_helper = create_agent(
-    model="claude-sonnet-5",
+    model=claude(),
     tools=[search_kb],
     system_prompt=REPORT,
     middleware=helper_rules(),
     name="doc-research",
 )
 web_helper = create_agent(
-    model="claude-sonnet-5",
+    model=claude(),
     tools=[web_search_tool],
     system_prompt=REPORT,
     middleware=helper_rules(),
@@ -184,7 +185,7 @@ LEAD = (
 
 def build_lead(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
     return create_agent(
-        model="claude-sonnet-5",
+        model=claude(),
         tools=[ask_docs, ask_web],
         system_prompt=LEAD,
         middleware=[

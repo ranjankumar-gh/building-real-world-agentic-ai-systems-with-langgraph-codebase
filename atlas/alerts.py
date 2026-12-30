@@ -23,6 +23,7 @@ will call you" is missed, and a customer who's told that something takes a perso
 minutes is listed. It reads only the conversations of the graph that it's handed.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -172,18 +173,31 @@ def why_waiting(saved: StateSnapshot) -> str | None:
     return None
 
 
-def waiting(atlas: CompiledStateGraph) -> list[tuple[datetime, str, str]]:
-    """Since when, which conversation, and why: the longest wait comes first."""
+def waiting(
+    atlas: CompiledStateGraph,
+    names: Iterable[str] | None = None,
+    unread: dict[str, Exception] | None = None,
+) -> list[tuple[datetime, str, str]]:
+    """Since when, which conversation, and why: the longest wait comes first. A saver
+    can't list its conversations past one that it can't read. So pass the names, if you
+    have them, and a dict that takes those that can't be read. Without one, it raises."""
     found = []
-    saves = atlas.checkpointer.list(None)
-    for name in {save.config["configurable"]["thread_id"] for save in saves}:
+    if names is None:
+        saves = atlas.checkpointer.list(None)
+        names = {save.config["configurable"]["thread_id"] for save in saves}
+    for name in names:
         since = reason = None
-        for saved in atlas.get_state_history({"configurable": {"thread_id": name}}):
-            why = why_waiting(saved)  # newest first, back to the last time she was fine
-            if why is None:
-                break
-            since, reason = saved.created_at, reason or why
-        if since:
+        try:
+            for saved in atlas.get_state_history({"configurable": {"thread_id": name}}):
+                why = why_waiting(saved)  # newest first, back to when she was fine
+                if why is None:
+                    break
+                since, reason = saved.created_at, reason or why
+        except Exception as exc:
+            if unread is None:
+                raise
+            unread[name] = exc
+        if since:  # also when only an older save can't be read
             found.append((datetime.fromisoformat(since), name, reason))
     return sorted(found)
 
@@ -197,8 +211,13 @@ def reply(atlas: CompiledStateGraph, config: dict, text: str) -> None:
     atlas.update_state(config, said, as_node="remember")
 
 
-def longest_wait(atlas: CompiledStateGraph, now: datetime | None = None) -> float:
+def longest_wait(
+    atlas: CompiledStateGraph,
+    now: datetime | None = None,
+    names: Iterable[str] | None = None,
+    unread: dict[str, Exception] | None = None,
+) -> float:
     """In hours, for `SIGNALS`. Nobody waiting is a wait of 0, and that's a number."""
-    if not (line := waiting(atlas)):
+    if not (line := waiting(atlas, names, unread)):
         return 0.0
     return ((now or datetime.now(UTC)) - line[0][0]).total_seconds() / 3600

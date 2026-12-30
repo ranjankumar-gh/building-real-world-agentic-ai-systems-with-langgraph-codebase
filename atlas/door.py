@@ -33,7 +33,7 @@ import logging
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from time import time
 
 from atlas import ends
@@ -183,6 +183,12 @@ class Door:
         who = self.let_in(token, LEAD if on else STAFF)
         self.write(None, "allowed the cleaning" if on else "stopped the cleaning", who)
         (ends.allow if on else ends.disallow)(self.store)
+
+    def past_its_end(self, token: str) -> dict[str, list[str]]:
+        """What the cleaning would delete, by customer: names and numbers, no contents."""
+        self.let_in(token, LEAD)
+        found = self.copy.over(datetime.fromtimestamp(self.copy.now(), UTC))
+        return {who: [ends.called(thing) for thing in found[who]] for who in sorted(found)}
 
     def write(self, customer_id: str | None, event: str, who: Pass, **facts) -> None:
         write_line(self.store, customer_id, event, who.name, **facts)
