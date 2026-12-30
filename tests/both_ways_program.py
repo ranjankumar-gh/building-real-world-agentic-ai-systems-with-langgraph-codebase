@@ -72,8 +72,8 @@ def main(dsn: str, way: str, act: str, name: str, die: str = "") -> None:
         if way == "bare":
             if act == "start":
                 job_graph.begin(graph, name, WORDS)
-            else:
-                print(job_graph.resume(graph, name, yes, act))
+            elif act != "look":  # it only opens the shop, and nothing happens
+                print(job_graph.resume(graph, name, yes, act).get("reply"))
         elif act == "start":
             print(job_graph.start(graph, db, name, WORDS))
         elif act == "pick_up":

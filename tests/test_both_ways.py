@@ -7,6 +7,8 @@ tables they clear."""
 import os
 import subprocess
 import sys
+from threading import Thread
+from time import sleep
 
 import pytest
 
@@ -25,14 +27,15 @@ KILLED = 9
 @pytest.fixture
 def db():
     with psycopg.connect(DSN, autocommit=True) as db:
-        db.execute("DROP TABLE IF EXISTS jobs, calls, paid")
+        db.execute("DROP TABLE IF EXISTS jobs, calls, paid, tries")
         db.execute(job_plain.TABLE)
+        db.execute(job_graph.TRIES)
         db.execute(SERVICE)
         with PostgresSaver.from_conn_string(DSN) as saver:
             saver.setup()
         db.execute("TRUNCATE checkpoints, checkpoint_blobs, checkpoint_writes")
         yield db
-        db.execute("DROP TABLE jobs, calls, paid")
+        db.execute("DROP TABLE jobs, calls, paid, tries")
 
 
 def go(*args: str, program: str = "both_ways_program") -> subprocess.Popen:
@@ -133,7 +136,192 @@ def test_two_programs_pick_up_at_once(db, way):
     assert calls(db, "pay") == 2  # one from the dead program, and one more
 
 
+class Way:
+    """Both versions in this program, with the same names. `read` and `pay` can be
+    replaced."""
+
+    def __init__(self, way, db, saver, read=None, pay=None):
+        self.db = db
+        read = read or (lambda words: {"amount": 20})
+        pay = pay or (lambda name, wants: "$20 is on its way.")
+        if way == "plain":
+            self.it, self.job = job_plain, ()
+            self.steps = (job_plain.the_steps(read, pay),)
+        else:
+            self.it, self.steps = job_graph, ()
+            self.job = (job_graph.build(read, pay, saver),)
+
+    def start(self, name):
+        return self.it.start(*self.job, self.db, name, "Hi", *self.steps)
+
+    def answer(self, name, yes=True):
+        return self.it.answer(*self.job, self.db, name, yes, "Kim", *self.steps)
+
+    def pick_up(self, but=None):
+        if self.steps:
+            steps = {k: v for k, v in self.steps[0].items() if k != but}
+            return self.it.pick_up(self.db, steps)
+        steps = tuple(step for step in ("read", "pay") if step != but)
+        return self.it.pick_up(*self.job, self.db, steps)
+
+    def standing_still(self, days=3):
+        return self.it.standing_still(*self.job, self.db, days)
+
+
+@pytest.fixture
+def saver():
+    with PostgresSaver.from_conn_string(DSN) as saver:
+        yield saver
+
+
+@both
+def test_a_connection_that_could_lose_a_payment_is_refused(db, saver, way):
+    with psycopg.connect(DSN) as careless:
+        job = Way(way, careless, saver)
+        for do in (job.start, job.answer):
+            with pytest.raises(ValueError, match="autocommit"):
+                do("t1")
+        if way == "plain":
+            with pytest.raises(ValueError, match="autocommit"):
+                job_plain.work(careless, "t1", {})
+    with db.transaction(), pytest.raises(ValueError, match="autocommit"):
+        Way(way, db, saver).answer("t1")
+
+
+@both
+def test_an_answer_waits_while_somebody_looks_at_the_job(db, saver, way):
+    """The colleague's yes isn't lost, and isn't left for the clock, because another
+    program has the job in its hands for a moment."""
+    job = Way(way, db, saver)
+    job.start("t1")
+    said = []
+    with psycopg.connect(DSN, autocommit=True) as other:
+        with other.transaction():
+            other.execute("SELECT 1 FROM jobs WHERE id = 't1' FOR UPDATE")
+            lock = "SELECT pg_advisory_xact_lock(hashtextextended('t1', 0))"
+            other.execute(lock)
+            colleague = Thread(target=lambda: said.append(job.answer("t1")))
+            colleague.start()
+            sleep(0.5)
+            assert said == []
+        colleague.join(20)
+    assert said == [True]
+    assert record(db, way, "t1")["reply"] == "$20 is on its way."
+
+
+def test_the_winner_waits_for_its_own_row(db, saver, caplog):
+    """A loser's look can hold the row after the winner has written its yes. In
+    `work`, "SKIP LOCKED" would pass the winner's own job by."""
+    job = Way("plain", db, saver)
+    db.execute("INSERT INTO jobs VALUES ('t1', 'pay', '{\"wants\": {}}')")
+    with psycopg.connect(DSN, autocommit=True) as other:
+        with other.transaction():
+            other.execute("SELECT 1 FROM jobs WHERE id = 't1' FOR UPDATE")
+            db.execute("SET lock_timeout = '5s'")
+            job.pick_up()
+            assert not caplog.records  # the clock passed by, and didn't wait
+            db.execute("SET lock_timeout = 0")
+            winner = Thread(target=job_plain.work, args=(db, "t1", *job.steps))
+            winner.start()
+            sleep(0.5)
+        winner.join(20)
+    assert record(db, "plain", "t1")["reply"] == "$20 is on its way."
+
+
+@both
+def test_a_step_that_always_fails_is_tried_three_times(db, saver, way):
+    tried = []
+
+    def read(words):
+        tried.append(words)
+        raise RuntimeError("no")
+
+    job = Way(way, db, saver, read=read)
+    with pytest.raises(RuntimeError):
+        job.start("t1")
+    assert job.standing_still() == []
+    for _ in range(5):
+        job.pick_up()
+    assert len(tried) == 3
+    assert job.standing_still() == ["t1"]
+
+
+@both
+def test_a_program_that_dies_each_time_is_counted_too(db, saver, way):
+    assert run(way, "start", "t1", "reading")[0] == KILLED
+    for _ in range(4):
+        run(way, "pick_up", "-", "reading")
+    assert calls(db, "read") == 3
+    assert Way(way, db, saver).standing_still() == ["t1"]
+
+
+def test_an_answer_that_postgres_cant_store_counts_as_a_try(db, saver):
+    tried = []
+
+    def read(words):
+        tried.append(words)
+        return {"order": "A-17\x00"}
+
+    job = Way("plain", db, saver, read=read)
+    with pytest.raises(psycopg.Error):
+        job.start("t1")
+    for _ in range(5):
+        job.pick_up()
+    assert len(tried) == 3
+    assert job.standing_still() == ["t1"]
+
+
+@both
+def test_a_job_that_nobody_has_answered_is_named(db, saver, way):
+    job = Way(way, db, saver)
+    job.start("t1")
+    job.start("t2")
+    job.answer("t2", yes=False)
+    assert job.standing_still() == []
+    assert job.standing_still(days=0) == ["t1"]
+
+
+@both
+def test_the_clock_can_leave_a_payment_alone(db, saver, way):
+    """For a service that doesn't know names: a person looks before it's paid again."""
+    asked = []
+
+    def pay(name, wants):
+        asked.append(name)
+        raise ConnectionError("and nobody knows whether it's paid")
+
+    job = Way(way, db, saver, pay=pay)
+    job.start("t1")
+    with pytest.raises(ConnectionError):
+        job.answer("t1")
+    for _ in range(3):
+        job.pick_up(but="pay")
+    assert len(asked) == 1
+    assert job.standing_still(days=0) == ["t1"]
+
+
 # --- LangGraph with nothing added ------------------------------------------------
+
+
+def alone(saver, name: str):
+    graph = job_graph.build(lambda words: {}, lambda name, wants: "", saver)
+    return graph.get_state(job_graph.on(name))
+
+
+@pytest.mark.parametrize("die, place", [("reading", "read"), ("paid", "pay")])
+def test_alone_a_stopped_job_is_saved_and_stays_stopped(db, saver, die, place):
+    """The library has no search for such a job. Another program can open the same
+    graph on the same database, and nothing happens."""
+    if die == "reading":
+        assert run("bare", "start", "t1", die)[0] == KILLED
+    else:
+        run("bare", "start", "t1")
+        assert run("bare", "yes", "t1", die)[0] == KILLED
+    assert run("bare", "look", "-") == (0, "")
+    assert alone(saver, "t1").next == (place,)
+    assert calls(db, place) == 1
+    assert paid(db) == (20 if die == "paid" else 0)
+    assert "reply" not in alone(saver, "t1").values
 
 
 def test_alone_it_takes_a_yes_and_a_no(db):
@@ -151,10 +339,24 @@ def test_alone_it_takes_a_yes_and_a_no(db):
     raise AssertionError(said)
 
 
-def test_alone_a_second_message_starts_the_job_again(db):
+def test_alone_a_second_message_starts_the_job_again(db, saver):
+    """The colleague's question is dropped, and there's a new one."""
     run("bare", "start", "t1")
+    before = alone(saver, "t1").interrupts[0].id
     run("bare", "start", "t1")
     assert calls(db, "read") == 2
+    assert alone(saver, "t1").interrupts[0].id != before
+
+
+def test_alone_a_renamed_step_takes_the_yes_and_pays_nothing(db, saver, monkeypatch):
+    run("bare", "start", "t1")
+    monkeypatch.setattr(job_graph, "StateGraph", Renamed)
+    paid = []
+    graph = job_graph.build(lambda w: {}, lambda n, w: paid.append(n), saver)
+    left = job_graph.resume(graph, "t1", True, "Kim")  # it doesn't raise
+    assert "reply" not in left
+    assert graph.get_state(job_graph.on("t1")).next == ()  # like a finished one
+    assert paid == []
 
 
 # --- Then the job grows ----------------------------------------------------------
@@ -182,18 +384,20 @@ class Renamed(job_graph.StateGraph):
 
 @both
 def test_the_place_where_it_waits_gets_a_new_name(db, way, monkeypatch):
-    """Neither version goes on with the job, and neither raises. The colleague is told
-    that nothing is waiting, and the next look for dead jobs passes over it."""
+    """Neither version goes on with the job. The colleague is told that nothing is
+    waiting, the clock passes over it, and it's named as standing still."""
     run(way, "start", "t1")
     if way == "plain":
         steps = job_plain.the_steps(lambda words: {}, lambda name, wants: "paid")
         db.execute("UPDATE jobs SET place = 'approve'")  # what the other release wrote
         assert not job_plain.answer(db, "t1", True, "Kim", steps)
         job_plain.pick_up(db, steps)
+        assert job_plain.standing_still(db, days=0) == ["t1"]
     else:
         monkeypatch.setattr(job_graph, "StateGraph", Renamed)
         with PostgresSaver.from_conn_string(DSN) as saver:
             graph = job_graph.build(lambda w: {}, lambda n, w: "paid", saver)
             assert not job_graph.answer(graph, db, "t1", True, "Kim")
             job_graph.pick_up(graph, db)
+            assert job_graph.standing_still(graph, db, days=0) == ["t1"]
     assert "reply" not in record(db, way, "t1")

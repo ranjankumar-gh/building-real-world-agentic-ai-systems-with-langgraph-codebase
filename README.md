@@ -120,11 +120,13 @@ without one - they are not required for the rest of the suite to pass.
   Every model that Atlas asks for an answer comes from `atlas/models.py`, which gives up after ten
   minutes of silence. The client tries three times, so one silent call takes half an hour. The search
   of a customer's notes gets ten seconds and two tries, and then Atlas answers without them.
-- **Chapter 25, Choosing Your Stack.** One small job, twice: `atlas/job_plain.py` does it with a table,
-  and `atlas/job_graph.py` with LangGraph. Neither is part of Atlas. `tests/test_both_ways.py` kills the
-  programs of both at the same places, and it needs `ATLAS_POSTGRES_TEST_DSN`, whose saved
-  conversations it deletes. `scripts/count_lines.py` counts lines of code, in files or, with
-  `--atlas`, in all of Atlas. The function that recommended a stack from two answers is gone.
+- **Chapter 25, Choosing Your Stack.** One small job, twice: `atlas/job_plain.py` keeps it in a list,
+  which is one table, and `atlas/job_graph.py` does it with LangGraph. Neither is part of Atlas. Read
+  the limits at the top of `atlas/job_plain.py` before you copy it. `tests/test_both_ways.py` kills
+  the programs of both at the same places, and does the same to LangGraph with nothing added. It
+  needs `ATLAS_POSTGRES_TEST_DSN`, whose saved conversations it deletes. `scripts/count_lines.py`
+  counts lines of code, in files or, with `--atlas`, in all of Atlas. The function that recommended a
+  stack from two answers is gone.
 
 ## Reading paths
 
