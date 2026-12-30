@@ -51,8 +51,8 @@ def test_audit_gate_records_a_successful_tool_call_after_it_runs():
 
     assert result.content == "Ticket T-1001 set to pending."
     before, record = lines(store, "C-1")
-    assert (before["call"], before["result_status"]) == ("call-1", "started")
-    assert record["call"] == "call-1"
+    assert before["result_status"] == "started"
+    assert record["call"] == before["call"] != "call-1"  # ours, not the provider's
     assert record["tool"] == "set_ticket_status"
     assert record["args"] == {"ticket_id": "T-1001", "status": "pending"}
     assert record["role"] == "support_agent"
@@ -92,8 +92,31 @@ def test_two_calls_with_one_id_are_two_lines_and_words_stay_out():
     AuditGate(store).wrap_tool_call(asked, lambda _: ToolMessage("", tool_call_id="1"))
 
     rows = lines(store, "C-1")
-    assert [r["args"].get("ticket_id") for r in rows] == ["T-1001", "T-1002", None]
-    assert "Ada" not in str(rows)
+    assert [r["args"].get("ticket_id") for r in rows] == ["T-1001", None, None]
+    assert "Ada" not in str(rows)  # and a number that the ticket system doesn't know
+
+
+def test_no_name_that_the_model_made_up_gets_into_a_line():
+    """The name of a tool, of an argument, and of the call come from outside, too."""
+    store, ada = InMemoryStore(), "Ada Smith of 5 Elm Street"
+    args = {ada: "x", "ticket_id": "4111-1111-1111-1111", "status": "Ada", "note": ada}
+    asked = _request(ada, args, "support_agent", "C-1")
+    asked.tool_call["id"] = f"call {ada}"
+    AuditGate(store).wrap_tool_call(asked, lambda _: ToolMessage(ada, tool_call_id="1"))
+    [first, second] = store.search(audit_ns("C-1"))
+    assert "Ada" not in f"{first} {second}"
+    assert "4111" not in f"{first} {second}"
+    assert (first.value["tool"], first.value["args"]) == ("unknown", {})
+
+
+def test_what_somebody_sent_back_as_the_slip_is_facts_or_nothing():
+    store = InMemoryStore()
+    slip = {"ticket_id": "T-1", "customer_id": "Ada Smith, 5 Elm Street", "amount": 49.0}
+    record_approval(store, "C-1", "t", "cp", {"shown": {**slip, "note": "Ada"}})
+    [row] = lines(store, "C-1")
+    assert row["shown"] == {
+        "ticket_id": "T-1", "customer_id": "(left out)", "amount": 49.0
+    }
 
 
 def test_audit_gate_keeps_customers_in_separate_namespaces():
@@ -431,7 +454,7 @@ def test_an_over_cap_charge_routes_to_refund_failed(charged):
     assert out.get("refund_done") is not True
     assert out["error"] == "refund not confirmed; needs manual review"
     [row] = _rows(g, event="refund")
-    assert row["by"] == "lead-3" and row["outcome"].startswith("provider refused")
+    assert row["by"] == "lead-3" and row["outcome"] == "provider refused"
 
 
 def test_goto_refund_by_a_lead_without_an_approval_charges_nothing(charged):
@@ -721,7 +744,7 @@ def test_a_planted_key_naming_another_threads_real_row_charges_nothing(charged):
 
     assert charged == []
     assert _refund_rows(g, "C-91") == [
-        ("lead-3", "T-2002", 400.0, "provider refused: 400.00 exceeds the original"),
+        ("lead-3", "T-2002", 400.0, "provider refused"),
         ("lead-3", "T-2002", None, NO_ROW),
     ]
 

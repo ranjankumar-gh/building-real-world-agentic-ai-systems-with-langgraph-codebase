@@ -161,6 +161,9 @@ def erase_customer(
             store.delete(audit_ns(customer_id), item.key)
             report.items_deleted += 1
 
+    # When she was allowed again: only a yes of hers needed that, and those are gone.
+    gone(store.delete, revocation_ns(customer_id), "allowed")
+
     # A revocation is an operator's decision about authority, not customer
     # data. Deleting it would hand authority back, which only a human does
     # (atlas/containment.py), so it is always kept and always reported.

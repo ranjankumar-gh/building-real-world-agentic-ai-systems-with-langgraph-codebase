@@ -39,7 +39,7 @@ they were never the same record."""
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, get_args
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
@@ -48,8 +48,8 @@ from langgraph.store.base import BaseStore, Item
 from langgraph.types import Command
 
 from atlas.memory import SAFE_ID
-from atlas.security import graph_store
-from atlas.tools import READS
+from atlas.security import NOT_HERS, ROLE_TOOL_PERMISSIONS, graph_store
+from atlas.tools import READS, TicketStatus, ticket_owner
 
 EVERYBODY = "*"  # no customer's number can be this: see SAFE_ID
 
@@ -60,19 +60,32 @@ def audit_ns(customer_id: str) -> tuple[str, ...]:
 
 
 STARTED = "started"  # with no second line, nobody knows whether it was done
-KEPT = ("ticket_id", "status")  # what a line may say about a call
+REFUSED = "refused: not hers"  # a ticket or a conversation of somebody else
+TOOLS = set().union(*ROLE_TOOL_PERMISSIONS.values())
 
 
 def bare(args: dict[str, Any]) -> dict[str, str]:
-    """These lines outlive an erasure, so no words may get in: only a value of KEPT
-    that looks like a number or a status. The model fills in the arguments, and it
-    could put a sentence anywhere."""
-    return {
-        key: str(value)
-        if key in KEPT and len(str(value)) <= 40 and SAFE_ID.fullmatch(str(value))
-        else "(left out)"
-        for key, value in args.items()
-    }
+    """These lines outlive an erasure, so no words may get in. The model picks the
+    arguments, and it could put a sentence anywhere, also in a name. So a line has a
+    number that the ticket system knows, a status that Atlas has, and nothing else."""
+    kept = {}
+    if ticket_owner(str(args.get("ticket_id"))) is not None:
+        kept["ticket_id"] = str(args["ticket_id"])
+    if args.get("status") in get_args(TicketStatus):
+        kept["status"] = args["status"]
+    return kept
+
+
+def fact(value: Any) -> Any:
+    """What somebody sent back as a number or an ID, if it can be one."""
+    number = isinstance(value, int | float) or value is None
+    return value if number or SAFE_ID.fullmatch(str(value)) else "(left out)"
+
+
+def came_of(response: ToolMessage | Command) -> str:
+    if isinstance(response, ToolMessage) and response.content == NOT_HERS:
+        return REFUSED
+    return getattr(response, "status", "command")
 
 
 def _ns(customer_id: str | None) -> tuple[str, ...]:
@@ -113,15 +126,15 @@ class AuditGate(AgentMiddleware):
         self.store = store  # only for an agent run with no store of its own
 
     def _entry(
-        self, request: ToolCallRequest, status: str
+        self, request: ToolCallRequest, mine: str, status: str
     ) -> tuple[tuple[str, ...], str, dict[str, Any]]:
         context, call = request.runtime.context, request.tool_call
         return (
             audit_ns(context.customer_id),
-            f"{call['id']}:{uuid4().hex}",  # never on top of another line
+            f"{mine}:{status}",  # never on top of another line
             {
-                "call": call["id"],
-                "tool": call["name"],
+                "call": mine,
+                "tool": call["name"] if call["name"] in TOOLS else "unknown",
                 "args": bare(call["args"]),
                 "role": context.role,
                 "result_status": status,
@@ -134,12 +147,11 @@ class AuditGate(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        store = graph_store(request.runtime, self.store)
+        store, mine = graph_store(request.runtime, self.store), uuid4().hex
         if request.tool_call["name"] not in READS:  # if this fails, nothing is done
-            store.put(*self._entry(request, STARTED), index=False)
+            store.put(*self._entry(request, mine, STARTED), index=False)
         response = handler(request)
-        status = getattr(response, "status", "command")
-        store.put(*self._entry(request, status), index=False)
+        store.put(*self._entry(request, mine, came_of(response)), index=False)
         return response
 
     async def awrap_tool_call(
@@ -147,12 +159,11 @@ class AuditGate(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        store = graph_store(request.runtime, self.store)
+        store, mine = graph_store(request.runtime, self.store), uuid4().hex
         if request.tool_call["name"] not in READS:
-            await store.aput(*self._entry(request, STARTED), index=False)
+            await store.aput(*self._entry(request, mine, STARTED), index=False)
         response = await handler(request)
-        status = getattr(response, "status", "command")
-        await store.aput(*self._entry(request, status), index=False)
+        await store.aput(*self._entry(request, mine, came_of(response)), index=False)
         return response
 
 
@@ -176,7 +187,7 @@ def record_approval(
     key = f"{event}:{thread_id}:{checkpoint_id}:{uuid4().hex}"
     if shown := record.get("shown"):  # the slip has her words on it, too
         fields = ("ticket_id", "customer_id", "amount")
-        record = {**record, "shown": {field: shown.get(field) for field in fields}}
+        record = {**record, "shown": {field: fact(shown.get(field)) for field in fields}}
     store.put(
         audit_ns(customer_id or "unknown"),
         key,

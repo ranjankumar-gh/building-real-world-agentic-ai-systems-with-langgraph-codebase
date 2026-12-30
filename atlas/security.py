@@ -92,6 +92,9 @@ ROLE_TOOL_PERMISSIONS: dict[str, set[str]] = {
 APPROVER_ROLES: frozenset[str] = frozenset({"support_lead"})
 
 
+NOT_HERS = "This customer has no ticket with that number."
+
+
 class RoleAuthorityGate(AgentMiddleware):
     """Blocks a tool call the caller's ROLE isn't permitted to make - a
     dimension AuthorityGate (Ch8) never checked - and a call about a ticket
@@ -109,7 +112,7 @@ class RoleAuthorityGate(AgentMiddleware):
         elif ticket_owner(str(call["args"]["ticket_id"])) == who.customer_id:
             return None
         else:  # the same words for a wrong number and for somebody else's
-            why = "This customer has no ticket with that number."
+            why = NOT_HERS
         return ToolMessage(
             why,
             tool_call_id=request.tool_call["id"],

@@ -95,9 +95,11 @@ without one - they are not required for the rest of the suite to pass.
   every model call, tool, and refund of a run: has somebody stopped this customer, or everybody
   (`atlas/containment.py`), and is there money left for her today (`atlas/cost.py`)? `Copy` wraps its
   runs in it. A graph that you call yourself isn't guarded, unless you do the same with `guarded`.
-  `atlas/audit.py` writes a line before each change and one after, without the customer's words, and
-  `scripts/lock_daybook.sql` makes Postgres refuse to change or delete one. `Door.forget` erases a
-  customer. `tests/test_door.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the tables there, and is
+  `atlas/audit.py` writes a line before each change and one after, and one when somebody else's ticket
+  was asked for. A line has no text from the customer, a model, or the payment service.
+  `scripts/lock_daybook.sql` makes Postgres refuse to change or delete a line. Run it as the owner of
+  the tables, and let Atlas connect as `atlas_app`, which gets exactly the rights that it needs. A
+  yes to a refund that's older than a stop is asked again. `Door.forget` erases a customer. `tests/test_door.py` needs `ATLAS_POSTGRES_TEST_DSN`, empties the tables there, and is
   skipped without it.
   `atlas/auth.py` is a login for the Agent Server, which goes around all of `Door` and `guarded`. It
   isn't switched on, so that a local server needs no token: add

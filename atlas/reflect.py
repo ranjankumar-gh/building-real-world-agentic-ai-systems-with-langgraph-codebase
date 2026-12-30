@@ -33,7 +33,8 @@ don't survive.
 import logging
 import re
 from collections import Counter
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import uuid4
@@ -251,11 +252,15 @@ def every_job(store: BaseStore) -> list[Item]:
 
 
 def read_quiet(
-    atlas: Pregel, quiet: timedelta = QUIET, tries: MutableMapping[str, int] = failed
+    atlas: Pregel,
+    quiet: timedelta = QUIET,
+    tries: MutableMapping[str, int] = failed,
+    place: Callable[[str], AbstractContextManager[bool]] = lambda who: nullcontext(True),
 ) -> int:
     """For a scheduler, every few minutes, one at a time. Returns how many jobs are
     left, because a list that grows is the sign that something is wrong. With several
-    programs, give it `tries` that all of them can count in (Chapter 22's `Tries`)."""
+    programs, give it `tries` that all of them can count in (Chapter 22's `Tries`), and a
+    `place` among her runs, so that an erasure waits for this one, too (Chapter 23)."""
     for job in every_job(atlas.store):
         waited = datetime.now(UTC) - datetime.fromisoformat(job.value["said_on"])
         if waited < quiet or tries.get(job.value["id"], 0) >= TRIES:
@@ -263,16 +268,19 @@ def read_quiet(
         if not may_spend(atlas.store, job.namespace[1]):  # it can wait (Chapter 23)
             continue
         name = job.value["id"]
-        tries[name] = tries.get(name, 0) + 1  # before, so that a kill counts, too
-        try:
-            with guarded(atlas.store, job.namespace[1], job.key):
-                reflect(atlas, job.namespace[1], job.key)
-        except (Stopped, TooMuch):
-            tries[name] = tries[name] - 1  # nothing is wrong with it, so it waits
-        except Exception:
-            log.exception("couldn't read %s, try %d", job.key, tries[name])
-        else:
-            tries[name] = 0
+        with place(job.namespace[1]) as free:
+            if not free:  # her own messages come first, and so does an erasure
+                continue
+            tries[name] = tries.get(name, 0) + 1  # before, so that a kill counts, too
+            try:
+                with guarded(atlas.store, job.namespace[1], job.key):
+                    reflect(atlas, job.namespace[1], job.key)
+            except (Stopped, TooMuch):
+                tries[name] = tries[name] - 1  # nothing is wrong with it, so it waits
+            except Exception:
+                log.exception("couldn't read %s, try %d", job.key, tries[name])
+            else:
+                tries[name] = 0
     return len(every_job(atlas.store))
 
 

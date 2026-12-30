@@ -191,17 +191,15 @@ def _writes_state(ctx: Auth.types.AuthContext, value: Any) -> bool:
     this same shape.
 
     This test rests on the runtime's request shape, verified by probe on
-    langgraph-api 0.14.0 with langgraph-runtime-inmem 0.34.2 only. Any value
-    that carries a `metadata` key passes it - a state write that arrives as
-    `{"thread_id": ..., "metadata": {}}` is let through as if it were a
-    metadata patch - so a runtime that sends `metadata` with a state write
-    gets past it. It is defense in depth only: `refund` verifies the gate's
+    langgraph-api 0.14.0 with langgraph-runtime-inmem 0.34.2 only. A value with
+    something in `metadata` passes it as a metadata patch, so a runtime that
+    sends that along with a state write gets past it. It is defense in depth only: `refund` verifies the gate's
     own audit row, so a state write that got through would still charge
     nothing."""
     return (
         getattr(ctx, "resource", "threads") == "threads"  # a cron update is not one
         and ctx.action == "update"
-        and "metadata" not in value
+        and not value.get("metadata")  # an empty patch changes nothing, so refuse it
         and not value.get("action")
         and role_of(ctx.user) not in APPROVER_ROLES
     )

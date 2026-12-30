@@ -14,7 +14,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langgraph.store.base import BaseStore
 
-from atlas.audit import EVERYBODY
+from atlas.audit import EVERYBODY, audit_ns
 from atlas.security import graph_store
 
 
@@ -49,8 +49,19 @@ def is_revoked(store: BaseStore, subject: str | None) -> bool:
 
 
 def give_back(store: BaseStore, subject: str) -> None:
-    """The way back. A person decides it, and `atlas/door.py` writes down who."""
+    """The way back. A person decides it, and `atlas/door.py` writes down who. The mark
+    stays, and it's written first: a yes from before the stop doesn't count any more."""
+    store.put(revocation_ns(subject), "allowed", {}, index=False)
     store.delete(revocation_ns(subject), "revocation")
+
+
+def is_old(store: BaseStore, customer_id: str | None, approval_key: str) -> bool:
+    """Was she, or everybody, stopped and allowed again after this yes? Both times are
+    the database's, so it doesn't matter whose clock is wrong."""
+    yes = store.get(audit_ns(customer_id or "unknown"), approval_key)
+    subjects = [EVERYBODY] + ([customer_id] if customer_id else [])
+    marks = [store.get(revocation_ns(s), "allowed") for s in subjects]
+    return any(mark and mark.updated_at >= yes.created_at for mark in marks)
 
 
 class RevocationGate(AgentMiddleware):

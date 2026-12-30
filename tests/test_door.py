@@ -25,6 +25,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from atlas import agent as agent_module
+from atlas import door as door_module
+from atlas import graph as graph_module
 from atlas import cost, effects, guard, middleware, reflect, serve, tools
 from atlas.audit import audit_ns, lines
 from atlas.containment import is_revoked, revoke
@@ -51,16 +53,17 @@ SOLD = {
 PAID = "Refund of $49.00 issued for T-1001."
 SEEN = {"ticket_id": "T-1001", "customer_id": "C-7", "amount": 49.0}
 YES = {"type": "approve", "shown": SEEN}
+KEEP = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}
 
 
 @pytest.fixture
 def saves() -> Iterator[ConnectionPool]:
-    keep = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}
-    with ConnectionPool(DSN, kwargs=keep, max_size=10, open=True) as pool:
+    with ConnectionPool(DSN, kwargs=KEEP, max_size=10, open=True) as pool:
         PostgresSaver(pool).setup()
         PostgresStore(pool).setup()
         with pool.connection() as db:
             db.execute("DROP TRIGGER IF EXISTS daybook ON store")
+            db.execute("DROP TRIGGER IF EXISTS daybook_whole ON store")
             db.execute(
                 "TRUNCATE checkpoints, checkpoint_writes, checkpoint_blobs, store CASCADE"
             )
@@ -115,7 +118,9 @@ def asked_for_money(door: Door) -> tuple[str, str]:
 def test_only_a_pass_that_the_login_signed_gets_in(door):
     here, (body, seal) = door(), ADA.split(".")
     other = token_for(KEY, Pass("C-8", "customer")).split(".")[0]
-    for bad in ("", "C-7", ADA + "0", f"{other}.{seal}", "x.y", "x.\u00e9", "a.b.c"):
+    almost = [f"{body[:5]}{c}{body[5:]}.{seal}" for c in "! ="] + [f"{body}=.{seal}"]
+    wrong = ["", "C-7", ADA + "0", f"{other}.{seal}", "x.y", "x.\u00e9", "a.b.c"]
+    for bad in [*wrong, *almost, None, b"x", 5]:
         with pytest.raises(NotAllowed):
             here.message(bad, "Hello")
     with pytest.raises(NotAllowed):
@@ -137,6 +142,9 @@ def test_she_reaches_her_own_conversations_and_tickets_and_no_others(door):
     for number in ("T-1001", "T-9999"):  # hers, and one that doesn't exist
         with pytest.raises(NotTheirs):
             here.message(BEN, "Refund this", about=number)
+    rows = lines(here.store, "C-8")  # three tries, and not what he typed
+    assert [row["event"] for row in rows] == ["refused: not hers"] * 3
+    assert "T-" not in json.dumps(rows)
 
 
 def test_the_amount_comes_from_the_ticket_system(door):
@@ -176,6 +184,47 @@ def test_a_yes_has_to_bring_back_what_was_shown(door):
     assert here.answer(LEAD, chat, question, YES) == "not waiting"
 
 
+@pytest.mark.parametrize("extra", [{"decisions": []}, {"decisions": [{"type": "approve"}]}])
+def test_the_question_says_which_rules_an_answer_has_to_meet(door, extra):
+    """An answer about money that looks like one about a tool gets no other rules."""
+    here = door()
+    chat, question = asked_for_money(here)
+    mixed = {"type": "approve", "by": "ceo", "note": "ceo said so", **extra}
+    assert here.answer(LEAD, chat, question, mixed) == "unusable"
+    assert effects._LEDGER == {}
+    assert here.answer(LEAD, chat, question, {**mixed, "shown": SEEN}) == "finished"
+    rows = lines(here.store, "C-7")
+    assert "ceo" not in json.dumps(rows)
+    assert [r["by"] for r in rows if r.get("event") == "refund"] == ["lead-3"]
+
+
+def test_an_answer_about_a_tool_that_looks_like_one_about_money(door):
+    here = door(
+        call("set_ticket_status", ticket_id="T-1001", status="resolved"), "Done."
+    )
+    chat = here.message(ADA, "Close it", about="T-1001")
+    end(here, ADA, chat)
+    [question] = here.copy.atlas.get_state(on(chat)).interrupts
+    assert here.answer(LEAD, chat, question.id, {**YES, "decisions": 5}) == "unusable"
+    assert here.answer(LEAD, chat, question.id, YES) == "unusable"
+    assert tools._TICKETS["T-1001"]["status"] == "open"
+    yes = {**YES, "decisions": [{"type": "approve"}]}
+    assert here.answer(LEAD, chat, question.id, yes) == "finished"
+    assert tools._TICKETS["T-1001"]["status"] == "resolved"
+
+
+def test_a_ticket_that_changed_hands_isnt_paid(door):
+    here = door()
+    chat, question = asked_for_money(here)
+    here.ticket_of = {"T-1001": {**SOLD["T-1001"], "customer_id": "C-8"}}.get
+    assert here.answer(LEAD, chat, question, YES) == "not hers any more"
+    here.ticket_of = {}.get
+    assert here.answer(LEAD, chat, question, YES) == "not hers any more"
+    assert effects._LEDGER == {}
+    no = {"type": "reject", "shown": SEEN}  # so the question doesn't wait forever
+    assert here.answer(LEAD, chat, question, no) == "finished"
+
+
 # --- A model that has been talked into it ----------------------------------------------
 
 
@@ -192,9 +241,9 @@ def test_a_fooled_model_doesnt_reach_another_customers_ticket(door):
     assert tools._TICKETS["T-2002"]["status"] == "open"
     status = [(r["tool"], r["result_status"]) for r in lines(here.store, "C-7")]
     assert status == [
-        ("lookup_ticket", "error"),
+        ("lookup_ticket", "refused: not hers"),
         ("set_ticket_status", "started"),
-        ("set_ticket_status", "error"),
+        ("set_ticket_status", "refused: not hers"),
     ]
 
 
@@ -300,6 +349,93 @@ def test_a_stop_reaches_the_step_that_pays(door):
         serve.decide(here.copy.atlas, on(chat), question, said)
     assert effects._LEDGER == {}
     assert "person" in here.copy.atlas.get_state(on(chat)).values["messages"][-1].text
+
+
+DIES = pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+
+
+@DIES
+@pytest.mark.parametrize("whom", ["C-7", None])
+def test_a_yes_from_before_the_stop_doesnt_pay_after_it(door, monkeypatch, whom):
+    """The copy dies between the yes and the payment. Then somebody stops her, and a
+    day later a lead allows her again: the old yes is asked again."""
+    here = door()
+    chat, question = asked_for_money(here)
+
+    def dies(*args: Any) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_module, "charge_refund", dies)
+        with pytest.raises(KeyboardInterrupt):
+            here.answer(LEAD, chat, question, YES)
+    time.sleep(0.5)
+    assert here.copy.stands(chat) == "unfinished"
+    here.stop(AGENT, whom)
+    here.copy.pick_up()
+    assert here.copy.stands(chat) == "unfinished"
+    here.go_on(LEAD, whom)
+    here.copy.pick_up()
+    end(here, ADA, chat)
+    assert effects._LEDGER == {}
+    time.sleep(0.5)
+    [again] = here.copy.atlas.get_state(on(chat)).interrupts
+    assert again.id != question
+    outcomes = [r["outcome"] for r in lines(here.store, "C-7") if "outcome" in r]
+    assert outcomes == ["asked again: stopped after the yes"]
+    assert here.answer(LEAD, chat, question, YES) == "not waiting"
+    assert here.answer(LEAD, chat, again.id, YES) == "finished"
+    assert len(effects._LEDGER) == 1
+
+
+@DIES
+def test_a_refund_that_was_paid_before_the_stop_isnt_asked_about_again(door, monkeypatch):
+    here = door()
+    chat, question = asked_for_money(here)
+    pays = graph_module.charge_refund
+
+    def pays_and_dies(*args: Any) -> None:
+        pays(*args)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_module, "charge_refund", pays_and_dies)
+        with pytest.raises(KeyboardInterrupt):
+            here.answer(LEAD, chat, question, YES)
+    time.sleep(0.5)
+    here.stop(AGENT, "C-7")
+    here.go_on(LEAD, "C-7")
+    here.copy.pick_up()
+    assert end(here, ADA, chat) == PAID
+    assert len(effects._LEDGER) == 1
+
+
+def test_a_stop_works_while_nothing_can_be_written_down(door, monkeypatch):
+    here, real = door(), PostgresStore.put
+
+    def put(self: Any, ns: tuple, *args: Any, **kwargs: Any) -> None:
+        if ns[0] == "audit":
+            raise ConnectionError("no daybook")
+        real(self, ns, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresStore, "put", put)
+        here.stop(AGENT, "C-7")
+        assert is_revoked(here.store, "C-7")
+        with pytest.raises(ConnectionError):
+            here.go_on(LEAD, "C-7")  # the other way around: no line, no change
+        assert is_revoked(here.store, "C-7")
+    here.go_on(LEAD, "C-7")
+    events = [row["event"] for row in lines(here.store, "C-7")]
+    assert events == ["wants to allow again", "allowed again"]
+
+
+def test_a_stop_that_failed_isnt_written_down_as_one(door, monkeypatch):
+    here = door()
+    monkeypatch.setattr(door_module, "revoke", lambda *args: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        here.stop(AGENT, "C-7")
+    assert lines(here.store, "C-7") == []
 
 
 def test_an_empty_field_doesnt_stop_or_free_everybody(door):
@@ -515,21 +651,54 @@ def test_her_words_dont_get_into_the_daybook(door):
 
 def test_the_database_can_refuse_to_change_the_daybook(door, saves):
     """scripts/lock_daybook.sql, for whoever has only the program's password."""
-    here = door("Hello.")
+    here = door("Hello.", "Hello.")
     lock = Path(__file__).parents[1] / "scripts" / "lock_daybook.sql"
     here.stop(AGENT, "C-7")
     with psycopg.connect(DSN, autocommit=True) as owner_of_the_table:
+        owner_of_the_table.execute("DROP ROLE IF EXISTS atlas_app")
+        owner_of_the_table.execute("CREATE ROLE atlas_app LOGIN")
         owner_of_the_table.execute(lock.read_text(encoding="utf-8"))
-    here.go_on(LEAD, "C-7")  # a new line, and the stop is no line, so it can go
-    [first, _] = here.store.search(audit_ns("C-7"))
+        owner_of_the_table.execute("SET ROLE atlas_app")
+        owner_of_the_table.execute("SELECT 1 FROM store")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            owner_of_the_table.execute("TRUNCATE store CASCADE")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            owner_of_the_table.execute("DROP TRIGGER daybook ON store")
+        owner_of_the_table.execute("RESET ROLE")  # not even the owner, by mistake
+        for change in (
+            "TRUNCATE store CASCADE",
+            "UPDATE store SET prefix = 'audit.C-7' WHERE prefix = 'containment.C-7'",
+            "UPDATE store SET prefix = 'containment.C-9' WHERE prefix = 'audit.C-7'",
+        ):
+            with pytest.raises(psycopg.errors.RaiseException, match="only grows"):
+                owner_of_the_table.execute(change)
+    assert is_revoked(here.store, "C-7")
+    here.go_on(LEAD, "C-7")  # new lines, and the stop is no line, so it can go
+    [first, *_] = here.store.search(audit_ns("C-7"))
     with pytest.raises(psycopg.errors.RaiseException, match="only grows"):
         here.store.put(first.namespace, first.key, {"event": "nothing"})
     with pytest.raises(psycopg.errors.RaiseException, match="only grows"):
         here.store.delete(first.namespace, first.key)
     end(here, ADA, here.message(ADA, "Hi"))
     here.forget(LEAD, "C-7")  # and an erasure doesn't need to touch it
+    as_atlas = {**KEEP, "options": "-c role=atlas_app"}  # and it needs no more rights
+    with ConnectionPool(DSN, kwargs=as_atlas, max_size=5, open=True) as pool:
+        with pool.connection() as db:
+            assert db.execute("SELECT current_user AS u").fetchone()["u"] == "atlas_app"
+        kept = {"checkpointer": PostgresSaver(pool), "store": PostgresStore(pool)}
+        less = Door(
+            Copy(here.copy.atlas.copy(update=kept), here.copy.claims, str),
+            here.prove,
+            SOLD.get,
+        )
+        assert end(less, ADA, less.message(ADA, "Hi", about="T-1001")) == "Hello."
+        time.sleep(0.5)
+        assert len(less.forget(LEAD, "C-7").threads_deleted) == 1
     with saves.connection() as db:
         db.execute("DROP TRIGGER daybook ON store")
+        db.execute("DROP TRIGGER daybook_whole ON store")
+        db.execute("DROP OWNED BY atlas_app")
+        db.execute("DROP ROLE atlas_app")
 
 
 # --- "Please forget me" ----------------------------------------------------------------
@@ -611,6 +780,75 @@ def test_forget_waits_until_her_runs_are_over(door):
     assert list(here.watch(ADA, chat)) == [NOTHING]
 
 
+def test_forget_waits_until_a_reading_for_notes_is_over(door, monkeypatch):
+    """The reading would write what it cost after everything of hers was deleted."""
+    here = door("Hello.")
+    end(here, ADA, here.message(ADA, "My lamp flickers.", about="T-1001"))
+    time.sleep(0.5)
+    started, go = threading.Event(), threading.Event()
+
+    def reads(atlas: Any, customer_id: str, chat: str) -> None:
+        started.set()
+        assert go.wait(20)
+        scripted(priced("Nothing.")).invoke("Read this")
+
+    monkeypatch.setattr(reflect, "reflect", reads)
+    monkeypatch.setattr(
+        serve, "read_quiet", lambda *a, **k: reflect.read_quiet(*a, reflect.timedelta(0), **k)
+    )
+    tries = Tries(here.store)
+    reading = threading.Thread(target=here.copy.read, args=(tries,))
+    reading.start()
+    assert started.wait(20)
+    with pytest.raises(Busy):
+        here.forget(LEAD, "C-7")
+    with here.copy.claim() as take:  # and she has two places left for herself
+        assert [take(place) for place in serve.places("C-7")].count(True) == 2
+    go.set()
+    reading.join()
+    time.sleep(0.5)
+    here.forget(LEAD, "C-7")
+    left = {item.namespace for item in here.store.search((), limit=1000)}
+    assert {ns for ns in left if "C-7" in ns} == {audit_ns("C-7")}
+
+
+def test_a_reading_waits_while_all_of_her_places_are_taken(door, monkeypatch):
+    here, read = door("Hello."), []
+    end(here, ADA, here.message(ADA, "My lamp flickers.", about="T-1001"))
+    time.sleep(0.5)
+    monkeypatch.setattr(reflect, "reflect", lambda *who: read.append(who))
+    tries = Tries(here.store)
+
+    def tick() -> None:
+        reflect.read_quiet(here.copy.atlas, reflect.timedelta(0), tries, here.copy.place)
+
+    with here.copy.claim() as take:
+        assert all(take(place) for place in serve.places("C-7"))
+        for _ in range(4):
+            tick()
+    assert (read, reflect.given_up(here.store, tries)) == ([], [])  # no try used up
+    with monkeypatch.context() as patch:  # nor when this copy has no connection left
+        patch.setattr(here.copy, "claims", Full())
+        tick()
+    assert read == []
+    tick()
+    assert len(read) == 1
+
+
+class Full:
+    def connection(self) -> Any:
+        raise serve.PoolTimeout("none left")
+
+
+def test_nobody_is_erased_when_the_field_is_empty(door):
+    here = door("Hello.")
+    end(here, ADA, here.message(ADA, "Hi"))  # a conversation without a ticket
+    for bad in (None, "", "*"):
+        with pytest.raises(ValueError, match="customer"):
+            here.forget(LEAD, bad)
+    assert lines(here.store, None) == []
+
+
 def test_no_run_starts_while_shes_being_forgotten(door):
     here = door("Hello.")
     with here.copy.claim() as take:
@@ -618,6 +856,19 @@ def test_no_run_starts_while_shes_being_forgotten(door):
         with pytest.raises(Busy):
             here.message(ADA, "Hi")
         assert end(here, BEN, here.message(BEN, "Hi")) == "Hello."
+
+
+def test_what_the_payment_service_says_stays_out_of_the_daybook(door, monkeypatch):
+    def refuses(*args: Any) -> None:
+        raise effects.RefundRefused("the card of Ada Smith, 5 Elm Street, was closed")
+
+    monkeypatch.setattr(graph_module, "charge_refund", refuses)
+    here = door()
+    chat, question = asked_for_money(here)
+    here.answer(LEAD, chat, question, YES)
+    rows = lines(here.store, "C-7")
+    assert "Ada" not in json.dumps(rows)
+    assert "provider refused" in [row.get("outcome") for row in rows]
 
 
 def test_an_open_refund_comes_first(door):

@@ -33,7 +33,8 @@ and `watch`, a loop calls `tick`, and whatever stops the program calls `leave`.
 - a customer can have three runs at a time, over all copies. Each run is `guarded`
   (Chapter 23): it stops at a person's word, and at a limit on her bill for the day.
 - `forget` erases one customer. It takes all three of her places first, so nothing of
-  hers can be running while it deletes, or start before it's done.
+  hers can be running while it deletes, or start before it's done. Reading for notes
+  takes one of them, too.
 - `lost` is for before a release: which conversations can the new version not read?
 
 What this doesn't do. It isn't a web server, and it believes any `customer_id` and any
@@ -341,6 +342,23 @@ class Copy:
             lines.append(f"Couldn't be read for notes: {', '.join(stuck)}.")
         self.send("\n".join(lines))
 
+    @contextmanager
+    def place(self, customer_id: str) -> Iterator[bool]:
+        """One of her three, for work that can wait. False if none is free, or if this
+        copy has no connection left."""
+        with ExitStack() as held:
+            try:
+                take = held.enter_context(self.claim())
+            except PoolTimeout:
+                yield False
+                return
+            yield any(take(place) for place in places(customer_id))
+
+    def read(self, tries: Tries) -> None:
+        """For notes, one conversation at a time over all copies, so she always has two
+        places left for herself, and `forget` waits until the reading is over."""
+        read_quiet(self.atlas, tries=tries, place=self.place)
+
     def judge(self) -> None:
         with guarded(self.atlas.store, None):  # nobody's bill, and everybody's stop
             run_quality_monitor()
@@ -350,7 +368,7 @@ class Copy:
         tries = Tries(self.atlas.store)
         jobs = [
             ("pick up", MINUTE, self.pick_up),
-            ("read", 5 * MINUTE, lambda: read_quiet(self.atlas, tries=tries)),
+            ("read", 5 * MINUTE, lambda: self.read(tries)),
             ("report", DAY, self.daily),
         ]
         if ls.utils.tracing_is_enabled():  # it reads traces, and it's paid by the call

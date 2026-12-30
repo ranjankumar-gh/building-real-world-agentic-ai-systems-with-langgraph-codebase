@@ -203,10 +203,11 @@ from langgraph.types import Command, Overwrite, RetryPolicy, TimeoutPolicy
 
 from atlas.audit import approval_on_record, charged_rows, record_approval
 from atlas.auth import role_of
+from atlas.containment import is_old
 from atlas.context import BUDGET, select_docs, trim_history
 from atlas.effects import RefundError, RefundRefused, charge_refund, idempotency_key
 from atlas.graph_approved import approval_gate
-from atlas.graph_refund import escalate, hand_over
+from atlas.graph_refund import escalate, hand_over, look_up
 from atlas.helpers import compose_answer, search_kb
 from atlas.memory import (
     as_note,
@@ -483,7 +484,7 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
 
     def authorized_refund(
         state: AtlasState, config: RunnableConfig, runtime: Runtime
-    ) -> dict | Command[Literal["escalate"]]:
+    ) -> dict | Command[Literal["escalate", "approval_gate"]]:
         approval = state.get("approval") or {}
         ticket = state.get("ticket") or {}
         thread_id = config["configurable"]["thread_id"]
@@ -511,6 +512,14 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
         )  # <7>
         if earlier and earlier[0]["amount"] != amount:
             refusal = f"refused: already refunded {earlier[0]['amount']:.2f}"
+        old = runtime.store is not None and refusal is None and not earlier
+        if old and is_old(runtime.store, customer_id, approval["audit_key"]):
+            # Somebody stopped this after the yes. Unless it's paid, ask again.
+            if look_up({**ticket, "amount": amount}) is None:
+                _audit(runtime, config, customer_id,
+                       {**row, "outcome": "asked again: stopped after the yes"},
+                       event="refund")
+                return Command(goto="approval_gate")
         if refusal is not None:
             _audit(runtime, config, customer_id,
                    {**row, "amount": None, "outcome": refusal}, event="refund")
@@ -520,13 +529,14 @@ def make_authorized_refund(served: bool) -> Callable[..., dict | Command]:
             )
         try:
             out = refund({**state, "ticket": {**ticket, "amount": amount}})
-        except RefundRefused as exc:  # <8>
+        except RefundRefused:  # <8>
+            log.exception("the refund for %s was refused", ticket["id"])
             _audit(runtime, config, customer_id,
-                   {**row, "outcome": f"provider refused: {exc}"}, event="refund")
+                   {**row, "outcome": "provider refused"}, event="refund")
             return refund_failed(state, refused=True)
         except RefundError as exc:
             _audit(runtime, config, customer_id,
-                   {**row, "outcome": f"failed: {exc}"}, event="refund")
+                   {**row, "outcome": f"failed: {type(exc).__name__}"}, event="refund")
             raise  # retried by the node's RetryPolicy, then refund_failed
         outcome = "replayed: already charged" if earlier else "charged"
         _audit(runtime, config, customer_id, {**row, "outcome": outcome},
@@ -632,7 +642,8 @@ def row_refusal(record: dict | None, ticket: dict, thread_id: str | None) -> str
 #    the provider refuses a known name that asks for another amount.
 # 8. The provider's cap (`RefundRefused`) can never succeed on retry, so the
 #    node compensates on the spot with `refund_failed`, the same result the
-#    error handler gives a `RefundError` once its retries run out.
+#    error handler gives a `RefundError` once its retries run out. The service's
+#    own words go to the log, which expires: they can be about the customer.
 # 9. Every outcome is on record, success included: a charge with no row
 #    would be a money movement the audit log cannot account for.
 
@@ -654,7 +665,7 @@ def refund_failed(state: AtlasState, refused: bool = False) -> Command:
     # No receipt, so nobody here can say whether the refund was made. It says
     # that much to the customer, and a person looks the refund up by its key.
     sorry = "I couldn't confirm your refund, so a person will check it."
-    if refused:  # the service said no, so it wasn't made (the audit row has why)
+    if refused:  # the service said no, so it wasn't made (the log has why)
         sorry = "I can't make that refund, so a person will help."
     return Command(
         update={

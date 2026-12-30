@@ -431,13 +431,12 @@ def test_an_ordinary_cron_create_and_update_are_allowed() -> None:
         assert result == {"owner": "agent-7"}
 
 
-def test_a_state_write_carrying_empty_metadata_passes_the_hook() -> None:
-    """Documented gap (defense in depth only): the hook tells a state write
-    from a metadata patch by the `metadata` key alone. `refund`'s audit-row
-    check is what holds if a runtime sends one."""
+def test_an_empty_metadata_field_doesnt_make_a_state_write_a_patch() -> None:
     value = {"thread_id": "t-1", "metadata": {}}
 
-    assert _hook(AGENT_USER, "update", value) == {"owner": "agent-7"}
+    with pytest.raises(Auth.exceptions.HTTPException) as refused:
+        _hook(AGENT_USER, "update", value)
+    assert refused.value.status_code == 403
 
 
 # --- Chapter 27: only an approver starts SLA Watch ---------------------------
