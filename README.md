@@ -16,18 +16,19 @@ with the contents, the online appendices (A-G), and where to buy the Kindle and 
 
 ## Tags
 
-The book's v1.2 printing matches the
-[`code-v1.2`](https://github.com/ranjankumar-gh/building-real-world-agentic-ai-systems-with-langgraph-codebase/tree/code-v1.2)
-tag. Check it out to run the code as the book prints it:
+| You have | Check out |
+| --- | --- |
+| The v1.3 printing | [`code-v1.3`](https://github.com/ranjankumar-gh/building-real-world-agentic-ai-systems-with-langgraph-codebase/tree/code-v1.3) |
+| The v1.2 printing | [`code-v1.2.2`](https://github.com/ranjankumar-gh/building-real-world-agentic-ai-systems-with-langgraph-codebase/tree/code-v1.2.2), which is `code-v1.2` with three fixes to the masking of email addresses in traces (see [ERRATA.md](ERRATA.md)) |
+
+The copyright page says which printing you have. Every listing in the v1.3 printing is the code at `code-v1.3`:
 
 ```
-git checkout code-v1.2
+git checkout code-v1.3
 ```
 
-Each chapter and appendix also has its own git tag, matching the book's own chapter slugs (e.g.
-`ch01-agent-reliability-problem`). Those tags are historical: they mark each increment as the
-first printing built it, so a chapter whose code changed in the v1.2 revision no longer matches its
-tag. Use `code-v1.2` for the code the book prints.
+The tags named after chapters, such as `ch01-agent-reliability-problem`, show each step as the first printing built it. They
+don't match the v1.2 or the v1.3 printing.
 
 ## Running the tests
 
@@ -135,7 +136,7 @@ without one - they are not required for the rest of the suite to pass.
   `uv add` and the tests there. LangGraph, LangChain, and LangSmith often have to move together.
   `atlas/deploy/upgrade_check.py` is gone, because it moved one package at a time, and `agentevals`
   is gone from the dependencies, because nothing here used it.
-- **Chapter 27, From a Request to a System You Can Answer For.** `atlas/sla_watch.py` looks once an
+- **Chapter 27, Ten Questions Before You Build.** `atlas/sla_watch.py` looks once an
   hour for customers who have waited longer than a day, asks a lead for each of them, and sends one
   fixed message after a yes. There's no model in it. Open Atlas with `open_watch` in place of
   `open_copy`, and use `WatchDoor` where `Door` was. `atlas/desk.py` has the two functions that you
@@ -157,9 +158,6 @@ without one - they are not required for the rest of the suite to pass.
 | Architecture path | Tech lead choosing a stack | 1-3, 15-18, 21-26 |
 | Multi-agent path | Practitioner with a single-agent baseline | 5, 12, 15-18, 21, 23 |
 | Migration path | LangGraph/LangChain 0.x user | 2, Appendix B, Appendix C, then 4-11, 22, 26 |
-
-Each chapter's end state is a tag named for its file stem - `git tag --list` prints them all, and
-`git checkout ch09-persistence-checkpointing` gets you Atlas exactly as that chapter left it.
 
 A path is a route, not a self-contained subset: chapters name the code they build on, and a path
 occasionally sends you back one chapter for a module it assumes. The book's preface carries the
