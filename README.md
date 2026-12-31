@@ -3,13 +3,11 @@
 Companion repository for *Building Real-World Agentic AI Systems with LangGraph*. Builds one
 running project, **Atlas**, incrementally across the book's chapters.
 
-Atlas starts as a customer-support assistant and later grows a research extension that justifies a
-multi-agent boundary: a supervisor with a web specialist and an internal-docs specialist, which
-Chapter 18 rebuilds as a Deep Research Agent. All backends (knowledge base, ticket API, research
-corpus) ship as small seeded, in-memory fakes inline in the module that owns them
-(`_KB`/`_TICKETS` in `atlas/tools.py`, `_REFUNDS`/`_LEDGER` in `atlas/effects.py`, plus the
-Chapter 1/2 stand-ins in `atlas/naive.py`/`atlas/hello.py`) - everything here runs locally, with no
-external accounts.
+Atlas is a customer-support assistant for an online store. Later chapters add research: a lead with two
+helpers (Chapter 16), the same built by hand (Chapter 17), and a separate research agent on Deep Agents
+(Chapter 18). Chapter 27 adds SLA Watch, a small program without a model. The knowledge base, the ticket
+system, and the refund service are small stand-ins in the modules that own them, so the tests run on
+your machine without an account.
 
 **The book:** [langgraph.ranjankumar.in](https://langgraph.ranjankumar.in/) - the landing page,
 with the contents, the online appendices (A-G), and where to buy the Kindle and paperback editions.
