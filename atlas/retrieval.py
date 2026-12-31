@@ -26,8 +26,8 @@ Nothing here touches the provider until the first search: importing the
 module, or constructing an `EmbeddedKB`, needs no key. Every provider call
 goes through `EmbeddedKB._embed`, which turns any provider failure into
 `KnowledgeBaseUnavailable`, the error Chapter 6's `retrieve` node records
-and escalates on; a raw provider exception would instead be retried by
-`retrieve`'s `RetryPolicy` and then fail the run.
+and escalates on; a raw provider exception would instead be tried three
+times by `retrieve`'s `RetryPolicy`, and then a person gets the customer.
 
 Reuses Chapter 13's `text-embedding-3-small` (1536 dimensions): keep one
 embedding model across write and query.
