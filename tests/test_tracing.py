@@ -12,6 +12,7 @@ back from a real project) is skip-guarded on `LANGSMITH_API_KEY` rather than
 mocked: mocking the service itself would prove nothing about whether the
 real integration works."""
 
+import asyncio
 import importlib.util
 import os
 import re
@@ -364,11 +365,18 @@ def test_a_traced_run_is_readable_back_from_a_live_langsmith_project(monkeypatch
 
     client.flush()
 
+    async def read_runs(project_id: str) -> list:
+        found = client.runs.query(
+            project_ids=[project_id], selects=["NAME", "INPUTS", "OUTPUTS"]
+        )
+        return [run async for run in found]
+
     runs = []
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         try:
-            runs = list(client.list_runs(project_name=project))
+            found = client.read_project(project_name=project)
+            runs = asyncio.run(read_runs(str(found.id)))
         except Exception:
             runs = []  # project not visible yet; ingestion still catching up
         if runs:

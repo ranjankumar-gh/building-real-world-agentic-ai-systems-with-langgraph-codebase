@@ -86,6 +86,14 @@ v1.2 code on the newer releases, these change:
 - **`PostgresStore` prefixes.** Since `langgraph-checkpoint-postgres` 3.1.1, a search for customer 12
   no longer matches customer 123.
 
+- **LangSmith's `list_runs`.** LangSmith's cloud switches it off on February 15, 2027, whatever version of
+  the client you have. `atlas/monitor.py` in v1.2 uses it, and v1.3 uses `client.runs.query`.
+  `create_feedback` now wants the project's ID as `session_id`.
+- **A verdict keeps a trace for longer.** With langsmith 0.18.2, `create_feedback` asks LangSmith to keep the whole trace
+  for longer, unless you pass `extend_trace_retention=False`. v1.3's monitor passes it, and v1.2's doesn't.
+- **The MCP adapters.** The repository of `langchain-mcp-adapters` is archived, so it gets no more fixes. Its
+  successor, `langchain.mcp`, was still a beta in December 2026.
+
 A newer release behaving differently is expected, not an erratum, unless the book's stated behaviour
 was wrong for the pinned version.
 
