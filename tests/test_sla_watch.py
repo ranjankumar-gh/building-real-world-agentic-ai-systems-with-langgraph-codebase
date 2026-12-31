@@ -581,6 +581,28 @@ def test_a_manager_who_never_answers_is_asked_about_everybody_in_turn(here):
     assert {f"C-{n}" for n in range(10)} <= second and len(second) == 20
 
 
+@pytest.mark.parametrize("yes", [True, False])
+def test_the_report_names_who_waits_in_her_quiet_week(here, yes):
+    watch, door, desk, _ = here
+    desk.close("T-2")
+    watch.look()
+    [question] = door.questions(LEE)
+    who = question["customer"]
+    door.may_write(LEE, question["id"], yes)
+    for ticket_id in list(desk.tickets):
+        desk.close(ticket_id)
+    line = f"{who} is waiting, and I don't ask: her quiet week."
+    assert line not in watch.on_my_list()
+    desk.tickets["T-9"] = ticket("T-9", who, 30)
+    watch.look()
+    assert door.questions(LEE) == []
+    assert line in watch.on_my_list()
+    later(7 * DAY + HOUR)
+    assert line not in watch.on_my_list()
+    watch.look()
+    assert [q["customer"] for q in door.questions(LEE)] == [who]
+
+
 def test_a_clock_that_was_put_back(here):
     watch, _, _, _ = here
     later(9 * DAY)

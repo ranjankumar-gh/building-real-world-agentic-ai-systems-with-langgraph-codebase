@@ -45,7 +45,8 @@ What this doesn't do:
 - In the moment between the last look and the message, a ticket can still be closed.
 - A day is 24 hours, on Sundays too, and all of this is in UTC. What "waits for us" means
   is up to your ticket system (`atlas/desk.py`).
-- Customers whom it may not write to are in the daily report, and need a person.
+- Customers whom it may not write to are in the daily report, and need a person. So are
+  those who are waiting in the quiet week after a message or a no.
 - `forget` also deletes when she was last written to, and that she wants no messages. If
   the ticket system still has her waiting, the next look asks about her, and after a yes
   she's written to, even if the last message was an hour ago.
@@ -280,13 +281,16 @@ class Watch(Copy):
         return found
 
     def may_ask(self, customer: str) -> bool:
-        if self.open(customer):
+        if self.open(customer) or self.is_quiet(customer):
             return False
+        full = sum(not row["tried"] for row in self.open()) >= AT_MOST
+        return not full and self.keep_away(customer) is None
+
+    def is_quiet(self, customer: str) -> bool:
+        """Was there a message, or a no, within the last week?"""
         lately = """SELECT 1 FROM sla_watch.check_ins WHERE customer = %s
             AND came_of IN ('sent', 'no') AND ended > %s"""
-        quiet = self.sql(lately, customer, self.now() - QUIET)
-        full = sum(not row["tried"] for row in self.open()) >= AT_MOST
-        return not quiet and not full and self.keep_away(customer) is None
+        return bool(self.sql(lately, customer, self.now() - QUIET))
 
     def put(self, customer: str, tickets: list[Waiting]) -> list[str]:
         """A new question, unless one is open. The database sees to that."""
@@ -375,9 +379,12 @@ class Watch(Copy):
             return [*lines, missing]
         away = {who: why for who in late if (why := self.keep_away(who))}
         lines += [f"{who} is waiting, and I can't write: {away[who]}." for who in away]
+        asked = {row["customer"] for row in rows}
+        rest = [who for who in late if who not in asked and who not in away]
+        quiet = [who for who in rest if self.is_quiet(who)]
+        lines += [f"{who} is waiting, and I don't ask: her quiet week." for who in quiet]
         if len(open_) >= AT_MOST:
-            asked = {row["customer"] for row in rows}
-            lines.append(f"Not asked yet: {len(late.keys() - asked - away.keys())}.")
+            lines.append(f"Not asked yet: {len(rest) - len(quiet)}.")
         return lines
 
     def looked(self) -> str:
